@@ -1,0 +1,103 @@
+name: Zrawl CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zrawl-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repository:
+    name: Repository checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject leftover merge conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<<|>>>>>>>) '; then
+            echo "::error::merge conflict markers found"; exit 1
+          fi
+      - name: Run the Python tests of the repository scripts
+        run: python3 -m unittest discover -s tests -v
+      - name: Check that the documents match the repository
+        run: python3 scripts/check_docs.py
+      - name: Check licenses and that the committed SBOM is current
+        run: |
+          python3 scripts/sbom.py
+          git diff --exit-code -- SBOM.cdx.json
+
+  zig:
+    name: Zig / Ubuntu 24.04
+    runs-on: ubuntu-24.04
+    # 依存のキャッシュがないときは BoringSSL と curl のビルドから始まる。
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # setup-zig は版が読めないと黙って最新版を入れるので、ここで確かめる。依存のキャッシュのキーにも使う。
+      - name: Read the Zig version from build.zig.zon
+        id: zig
+        run: |
+          version="$(sed -n 's/^ *\.minimum_zig_version = "\(.*\)",$/\1/p' build.zig.zon)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig.outputs.version }}
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils build-essential bzip2 ca-certificates cmake curl git \
+            ninja-build openssl patch perl unzip
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zrawl-zig-deps
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('scripts/fetch-zig-deps.sh') }}
+      - name: Prepare SQLite, lexbor and libcurl-impersonate without libidn2
+        run: ./scripts/fetch-zig-deps.sh --build-no-idn2 --jobs 4
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src
+      - name: Reject LGPL code in the static library
+        run: zig build check-no-lgpl --summary all
+      - name: Test
+        run: zig build test --summary all
+      - name: Build the release binary
+        run: |
+          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.17 --summary all
+          ./zig-out/bin/zrawl --help
+      - name: Check that the release binary is portable and clean
+        run: |
+          bin=zig-out/bin/zrawl
+          fail() { echo "::error::$1"; exit 1; }
+
+          needed="$(LC_ALL=C readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
+          echo "$needed"
+          grep -qxF libc.so.6 <<< "$needed" || fail "readelf listed no libc"
+          extra="$(grep -vxE 'libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|ld-linux-x86-64\.so\.2' <<< "$needed" || true)"
+          [ -z "$extra" ] || fail "unexpected shared libraries: $extra"
+
+          newest="$(LC_ALL=C readelf --version-info "$bin" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)"
+          echo "newest glibc symbol version: $newest"
+          [ -n "$newest" ] || fail "no glibc symbols"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.17 | sort -V | tail -n 1)" = GLIBC_2.17 ] || fail "needs $newest"
+
+          strings -a "$bin" > "$RUNNER_TEMP/strings.txt"
+          grep -q 'SQLite format 3' "$RUNNER_TEMP/strings.txt" || fail "strings found no SQLite"
+          if grep -E '/(home|Users)/[^/ ]+/|/root/|idn2_|uninorm_|libunistring' "$RUNNER_TEMP/strings.txt"; then
+            fail "personal paths or LGPL code in the binary"
+          fi
+      # シンボルの版の検査だけでは、起動できることまでは分からない。centos:7 は glibc 2.17。
+      - name: Run the release binary on glibc 2.17
+        run: python3 tests/container_smoke.py

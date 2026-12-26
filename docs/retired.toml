@@ -1,0 +1,62 @@
+# 使うのをやめたものの一覧。`scripts/check_docs.py` が、ここに載せた名前が
+# コードや文書に残っていないことを確かめる。
+#
+#   pattern  正規表現(大文字と小文字は区別しない)
+#   decision やめると決めた記録
+#   allow    経緯や古いデータの読み取りのため、名前が残ってよいファイル
+#
+# docs/DECISIONS.md と CHANGELOG.md は当時の記録なので、どの名前も調べない。
+
+# 直すまでの間だけ、やめた名前と場所の実在を調べないファイル。空に保つ。
+legacy = []
+
+[[retired]]
+pattern = "obscura"
+decision = "D-073"
+allow = []
+
+[[retired]]
+pattern = "(?<![/\\w])Plan\\.md"
+decision = "D-074"
+allow = []
+
+[[retired]]
+pattern = "docs/compat/|audit_parity|check_evidence|inventory_upstream|parity-generated|\\boracle/[a-z_0-9]+\\.py"
+decision = "D-075"
+allow = []
+
+# 旧 Rust 版のコードと、Cargo の手順。
+[[retired]]
+pattern = "Cargo\\.(toml|lock)\\b|cargo-safe|modal_cargo|build_static_libxml2|\\bcargo (\\+\\w+ )?(build|test|run|fmt|clippy|nextest|audit|metadata)\\b"
+decision = "D-079"
+allow = []
+
+# 旧 Rust 版の名前。比べる相手として挙げる設計の原則だけに残す。
+[[retired]]
+pattern = "rust_?scrapling|\\brscr"
+decision = "D-079"
+allow = ["docs/PRINCIPLES.md"]
+
+# クラウドビルドの設定。
+[[retired]]
+pattern = "MODAL_PYTHON"
+decision = "D-079"
+allow = []
+
+# 旧 Rust 版のサイト、拡張、パッケージ、コンテナ、作業の手順。
+[[retired]]
+pattern = "extensions/limitbreak|packaging/(npm|pypi)|pr-precheck|\\bjustfile\\b|^Dockerfile$"
+decision = "D-080"
+allow = []
+
+# 旧 Rust 版の計測、導入、統合の道具と、旧ブランドの画像。
+[[retired]]
+pattern = "assets/brand|bench/agent_eval/\\w+\\.(py|sh|toml)|phase0_suite|research_arena|diagnose_cold|compare_corpus|docs/schema/|\\b(check_docs_cli_schema|pin_chrome_for_testing|third_party_licenses)\\.py|scripts/(chrome_e2e_matrix|external_detection|install|pre_pr|quick_checks|release_smoke|train|verify)\\.(sh|ps1)"
+decision = "D-080"
+allow = []
+
+# 旧 Rust 版の計測、試験の資料、補助のスクリプト。
+[[retired]]
+pattern = "(?<![\\w/-])(bench|fixtures)/|\\b(e2e_local|compare_repro_builds|readme_steps|stress_local)\\.py|\\bclean_targets\\.sh|\\breal_url_gate\\b"
+decision = "D-085"
+allow = []

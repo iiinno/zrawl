@@ -1,0 +1,120 @@
+Zrawl
+Copyright and license terms of the project code are in LICENSE.
+
+The zrawl binary statically links the libraries below.
+scripts/fetch-zig-deps.sh pins their versions and checks the license files of
+lexbor, QuickJS-NG and libcurl-impersonate against the upstream ones.
+
+lexbor 3.0.0 (https://github.com/lexbor/lexbor), Apache License 2.0
+(licenses/lexbor-Apache-2.0.txt). Its number conversion code is based on NGINX
+NJS, BSD 2-Clause; that notice is in the same file. The upstream NOTICE reads:
+
+   Lexbor.
+
+   Copyright 2018-2020 Alexander Borisov
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+libcurl-impersonate 2.5.0 (https://github.com/lexiforest/curl-impersonate),
+Copyright (c) 2026 curl_cffi developers, MIT License
+(licenses/libcurl-impersonate-MIT.txt). Its static library contains, with
+upstream patches to curl, BoringSSL, brotli, nghttp3 and ngtcp2:
+
+- curl 8.23.0, Copyright (c) 1996 - 2026, Daniel Stenberg and many
+  contributors, curl license (licenses/curl.txt)
+- BoringSSL at 156c7b75ae9b8c3b3f847acf264f17594c3859fb, Apache License 2.0
+  (licenses/boringssl-Apache-2.0.txt), including Fiat Cryptography,
+  Copyright 2015-2020 the fiat-crypto authors, Apache License 2.0
+- nghttp2 1.63.0, Copyright (c) 2012, 2014, 2015, 2016 Tatsuhiro Tsujikawa and
+  nghttp2 contributors, MIT License (licenses/nghttp2-MIT.txt)
+- nghttp3 1.15.0, Copyright (c) 2019 nghttp3 contributors, MIT License
+  (licenses/nghttp3-MIT.txt)
+- ngtcp2 1.20.0, Copyright (c) 2016 ngtcp2 contributors, MIT License
+  (licenses/ngtcp2-MIT.txt)
+- brotli 1.2.1, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors,
+  MIT License (licenses/brotli-MIT.txt)
+- c-ares 1.34.9, Copyright (c) 1998 Massachusetts Institute of Technology,
+  Copyright (c) 2007 - 2023 Daniel Stenberg with many contributors, MIT License
+  (licenses/c-ares-MIT.txt)
+- zlib 1.4, (C) 1995-2026 Jean-loup Gailly and Mark Adler, zlib License
+  (licenses/zlib.txt)
+- Zstandard 1.6.0, Copyright (c) Meta Platforms, Inc. and affiliates,
+  BSD 3-Clause License (licenses/zstd-BSD-3-Clause.txt)
+- the LLVM C++ runtime (libc++, libc++abi, libunwind) bundled with Zig 0.17.1,
+  Copyright (c) 2009-2019 by the contributors listed in CREDITS.TXT, Apache
+  License 2.0 with LLVM Exceptions
+  (licenses/llvm-Apache-2.0-with-LLVM-exception.txt)
+
+SQLite 3.55.0 (https://sqlite.org/), public domain. Its authors have dedicated
+the code to the public domain (https://sqlite.org/copyright.html), so there is
+no license text to include.
+
+QuickJS-NG 0.19.0 (https://github.com/quickjs-ng/quickjs), Copyright (c)
+2017-2026 Fabrice Bellard, 2017-2024 Charlie Gordon, 2023-2026 Ben Noordhuis,
+2023-2026 Saúl Ibarra Corretgé, MIT License (licenses/quickjs-ng-MIT.txt). Its
+Unicode tables come from Unicode data files under this license:
+
+   UNICODE LICENSE V3
+
+   COPYRIGHT AND PERMISSION NOTICE
+
+   Copyright © 1991-2026 Unicode, Inc.
+
+   NOTICE TO USER: Carefully read the following legal agreement. BY
+   DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+   SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+   TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+   DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of data files and any associated documentation (the "Data Files") or
+   software and any associated documentation (the "Software") to deal in the
+   Data Files or Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, and/or sell
+   copies of the Data Files or Software, and to permit persons to whom the
+   Data Files or Software are furnished to do so, provided that either (a)
+   this copyright and permission notice appear with all copies of the Data
+   Files or Software, or (b) this copyright and permission notice appear in
+   associated Documentation.
+
+   THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+   THIRD PARTY RIGHTS.
+
+   IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+   BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+   OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+   WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+   ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+   FILES OR SOFTWARE.
+
+   Except as contained in this notice, the name of a copyright holder shall
+   not be used in advertising or otherwise to promote the sale, use or other
+   dealings in these Data Files or Software without prior written
+   authorization of the copyright holder.
+
+Zig 0.17.1 (https://ziglang.org/), Copyright (c) Zig contributors, MIT License
+(licenses/zig-MIT.txt). Its standard library and compiler-rt are compiled into
+the zrawl binary.
+
+The PDF reader in src/pdf/ is derived from zpdf at
+7ea345807c88e85085b88acee438854ebfd16548 (https://github.com/Lulzx/zpdf),
+CC0 1.0 Universal (licenses/zpdf-CC0-1.0.txt). The files taken from it say so in
+their first line and have been changed. CC0 grants no patent license: its
+section 4(a) leaves any patent rights of the author untouched.
+
+The prebuilt upstream libcurl-impersonate archive also contains libidn2 and
+libunistring (LGPL-3.0-or-later or GPL-2.0-or-later). It is for local
+development only. Distributed zrawl binaries must be linked with the
+library that scripts/fetch-zig-deps.sh --build-no-idn2 builds, which omits both.

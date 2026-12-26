@@ -1,0 +1,10 @@
+__pycache__/
+*.db
+
+# ビルド生成物と、文章検査の作業ファイル
+.zig-cache/
+zig-out/
+.yomiyasu/
+
+# 手元だけに置く作業場所
+/_workspace/

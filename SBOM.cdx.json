@@ -1,0 +1,286 @@
+{
+ "bomFormat": "CycloneDX",
+ "specVersion": "1.5",
+ "version": 1,
+ "metadata": {
+  "component": {
+   "type": "application",
+   "name": "zrawl",
+   "version": "0.1.0"
+  }
+ },
+ "components": [
+  {
+   "type": "library",
+   "name": "lexbor",
+   "version": "3.0.0",
+   "purl": "pkg:github/lexbor/lexbor@v3.0.0",
+   "licenses": [
+    {
+     "expression": "Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked; built by scripts/fetch-zig-deps.sh"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "libcurl-impersonate",
+   "version": "2.5.0",
+   "purl": "pkg:github/lexiforest/curl-impersonate@v2.5.0",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked; built by scripts/fetch-zig-deps.sh --build-no-idn2, without libidn2 and libunistring"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "curl",
+   "version": "8.23.0",
+   "purl": "pkg:github/curl/curl@curl-8_23_0",
+   "licenses": [
+    {
+     "expression": "curl"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "boringssl",
+   "version": "156c7b75ae9b8c3b3f847acf264f17594c3859fb",
+   "purl": "pkg:github/google/boringssl@156c7b75ae9b8c3b3f847acf264f17594c3859fb",
+   "licenses": [
+    {
+     "expression": "Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "nghttp2",
+   "version": "1.63.0",
+   "purl": "pkg:github/nghttp2/nghttp2@v1.63.0",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "nghttp3",
+   "version": "1.15.0",
+   "purl": "pkg:github/ngtcp2/nghttp3@v1.15.0",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "ngtcp2",
+   "version": "1.20.0",
+   "purl": "pkg:github/ngtcp2/ngtcp2@v1.20.0",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "brotli",
+   "version": "1.2.1",
+   "purl": "pkg:github/google/brotli@v1.2.1",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "c-ares",
+   "version": "1.34.9",
+   "purl": "pkg:github/c-ares/c-ares@v1.34.9",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "zlib",
+   "version": "1.4",
+   "purl": "pkg:github/madler/zlib@v1.4",
+   "licenses": [
+    {
+     "expression": "Zlib"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "zstd",
+   "version": "1.6.0",
+   "purl": "pkg:github/facebook/zstd@v1.6.0",
+   "licenses": [
+    {
+     "expression": "BSD-3-Clause"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "statically linked inside libcurl-impersonate.a; built by scripts/fetch-zig-deps.sh --build-no-idn2"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "llvm-cxx-runtime",
+   "version": "bundled with Zig 0.17.1",
+   "purl": "pkg:generic/llvm-cxx-runtime",
+   "licenses": [
+    {
+     "expression": "Apache-2.0 WITH LLVM-exception"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "libc++, libc++abi and libunwind, statically linked inside libcurl-impersonate.a"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "zig",
+   "version": "0.17.1",
+   "purl": "pkg:generic/zig@0.17.1",
+   "licenses": [
+    {
+     "expression": "MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "standard library and compiler-rt, compiled into the binary"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "sqlite",
+   "version": "3.55.0",
+   "purl": "pkg:generic/sqlite@3.55.0",
+   "licenses": [
+    {
+     "expression": "blessing"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "amalgamation from scripts/fetch-zig-deps.sh, compiled into the binary"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "quickjs-ng",
+   "version": "0.19.0",
+   "purl": "pkg:github/quickjs-ng/quickjs@v0.19.0",
+   "licenses": [
+    {
+     "expression": "MIT AND Unicode-3.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "source from scripts/fetch-zig-deps.sh, compiled into the binary"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "zpdf",
+   "version": "7ea345807c88e85085b88acee438854ebfd16548",
+   "purl": "pkg:github/Lulzx/zpdf@7ea345807c88e85085b88acee438854ebfd16548",
+   "licenses": [
+    {
+     "expression": "CC0-1.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "inclusion",
+     "value": "modified source in src/pdf/, compiled into the binary"
+    }
+   ]
+  }
+ ]
+}

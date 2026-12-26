@@ -1,0 +1,178 @@
+# Zrawl
+
+Zrawl turns a URL into Markdown, plain text or JSON. It is one Linux command-line program written in Zig. Most pages need no browser and take a few megabytes of memory.
+
+- **It reads what you give it.** Web pages, PDF, Word, Excel and PowerPoint files, X and Bluesky posts, Reddit threads, YouTube and Stack Exchange pages work without a login, an API key or another tool.
+- **It starts Chrome only when it has to.** In our 40-page test, Chrome ran for 4 pages. The median page took 0.40 seconds and 5.5 MiB.
+- **It does not report a failure as a success.** A challenge page or an empty body comes back as a typed failure such as `blocked` or `thin`.
+- **It returns only what you need.** `--query`, `--outline`, `--section` and `--select` cut a page down before it reaches a person or an AI agent.
+
+## How it works
+
+Zrawl tries five steps in order and stops at the first one that returns the whole body.
+
+| Step | What it does | Chrome |
+|---|---|---|
+| 1. Public API | Reads known sites, such as X and Reddit, through public endpoints | No |
+| 2. HTTP | Fetches the page with a browser-like TLS and HTTP/2 connection. Also reads embedded data, PDF and Office files | No |
+| 3. JavaScript | Runs the page's own scripts in an embedded QuickJS-NG, with limits of 64 MiB, 500 ms and 8 requests | No |
+| 4. Browser | Opens the page in headless Chrome | Yes |
+| 5. Headed browser | Opens the page in Chrome outside headless mode. No window appears on your screen | Yes |
+
+## Results
+
+Measured on 2026-12-26 on one Linux x86_64 machine. Memory is the peak of the whole process group, Chrome included. [docs/STATUS.md](docs/STATUS.md) has the conditions, the full tables and the goals that were missed.
+
+| Test | Result |
+|---|---|
+| 40 everyday pages, one at a time | 38 of 40 read, 2 typed failures, 0 false successes. Chrome ran for 4 pages. Highest peak 354.8 MiB |
+| 100 URLs in one `--stdin` run | 96 read, 4 typed failures, 0 false successes. 42.0 seconds. Peak 418.6 MiB |
+| 35 real PDF files | 34 read, 0 false successes |
+
+Main-content extraction, scored on two third-party data sets:
+
+| Data set | Pages | Zrawl F1 | Best other result we compared |
+|---|---:|---:|---|
+| article-extraction-benchmark | 181 | 0.9778 | 0.9739 (rs_trafilatura) |
+| WCXB, test split | 511 | 0.8973, 0 false successes | 0.893 (rs-trafilatura) |
+| WCXB, dev split | 1,497 | 0.8793, 20 false successes | 0.859 (rs-trafilatura) |
+
+The rs-trafilatura values for WCXB come from the data set's README. We did not measure them again. The scripts and the URL lists of these tests are not in this repository.
+
+## Quick start
+
+Zrawl builds and runs on Linux x86_64 only. There is no prebuilt binary yet. You need:
+
+- Zig 0.17.1 at `~/.local/bin/zig`, or its path in `ZIG_BIN`
+- `git`, `curl`, `cmake`, `make`, `cc`, `ninja`, `perl`, `patch`, `unzip`, `bzip2`, `openssl`, `flock` and `nm`
+- Chrome, Chromium or Brave, for the pages that need a browser
+
+```sh
+./scripts/fetch-zig-deps.sh --build-no-idn2
+./scripts/zig-safe build -Doptimize=ReleaseFast
+./zig-out/bin/zrawl auto https://example.com/
+```
+
+The first command builds the pinned C libraries into `~/.cache/zrawl-zig-deps`. Keep `--build-no-idn2` for any binary you distribute. Without it the script downloads an archive that contains libidn2 and libunistring, which are LGPL/GPL.
+
+`scripts/zig-safe` runs one build at a time with a 4 GB memory limit. A release binary runs on glibc 2.17 or later. SQLite is compiled in.
+
+## Examples
+
+```sh
+zrawl auto https://example.com/                       # Markdown
+zrawl auto https://example.com/ --json                # one JSON object with metadata
+zrawl auto https://example.com/report.pdf             # a PDF or Office file as Markdown
+zrawl auto --stdin --public-only < urls.txt           # many URLs, one JSON object per line
+
+zrawl auto https://example.com/ --outline             # numbered headings with sizes
+zrawl auto https://example.com/ --query "pricing"     # only the related sections
+zrawl auto https://example.com/ --select "main table" # only the matching elements
+zrawl auto https://example.com/ --links               # the links of the page
+
+zrawl map https://example.com/ --limit 500            # URLs of the site, without a browser
+zrawl auto https://example.com/ --proxy socks5h://127.0.0.1:1080
+zrawl auto https://example.com/me --state-file s.json # keep a session between runs
+zrawl daemon status                                   # the shared background Chrome
+zrawl daemon stop
+```
+
+The exit code is 0 for success, 1 for a failed fetch and 2 for wrong arguments. For web search, the intended companion is RustXNG. Pass its result URLs to `zrawl auto --stdin`.
+
+## Options
+
+| Option | Effect |
+|---|---|
+| `--format md\|json\|text` | Output format. `--md`, `--json` and `--text` also work |
+| `--tier auto\|http\|browser\|headed` | Which way to fetch. The default is `auto` |
+| `--stdin` | Read one URL per line and fetch up to 4 at once. Results arrive in the order they finish |
+| `--outline`, `--section N`, `--query TEXT` | Return part of the page |
+| `--select CSS` | Return only the elements that match a CSS selector. It fails with `select_no_match` if nothing matches. It turns the cache off |
+| `--links` | List the links of the page. With `--json` they come with the body in `links`. It turns the cache off |
+| `--keep-title` | Put the page title at the top of the body as a heading |
+| `--max-chars N` | Limit the length of the body |
+| `--prefer-markdown` | Ask the site for Markdown when it offers it |
+| `--max-age-hours N` | Omitted: use the cache. Positive: only if that fresh. `0`: fetch again. `-1`: cache only |
+| `--timeout-ms N` | Limit per page. The default is 30000 |
+| `--cache-dir PATH`, `--no-cache` | Move the cache, or neither read nor write it |
+| `--public-only` | Refuse connections to non-public addresses, and cached pages that were fetched without this check. It cannot be combined with a proxy |
+| `--allow-private` | Cancel `--public-only`, for example to use a proxy |
+| `--proxy URL` | Go through an `http`, `https`, `socks5` or `socks5h` proxy. Repeat it to rotate. A proxy that refuses, fails or does not answer is skipped for 60 seconds. The default is the comma-separated `ZRAWL_PROXIES` |
+| `--header "Name: value"`, `--cookie "a=1; b=2"` | Send extra headers or cookies. Both turn the cache off |
+| `--state-file PATH` | Read cookies from this file and write them back after each page. The format is Playwright's `storageState`. It turns the cache off and cannot be combined with `--cookie` |
+| `--no-js` | Skip the step that runs page scripts without a browser |
+| `--no-daemon` | Do not use the shared background Chrome |
+| `--wait-for SELECTOR` | Start in the browser and wait for a CSS selector. It fails with `timeout` if nothing matches. It turns the cache off |
+
+`zrawl auto --help` prints the full list, in Japanese. `zrawl map` collects URLs from the links on the page and from the sitemaps of the site. It never starts a browser.
+
+`--json` also reports the description, author, dates, canonical URL, language, site name and page type when the page states them. A failure has its type in `error_kind`.
+
+## Safety
+
+- **Untrusted URLs.** Use `--public-only` whenever the URLs come from search results, web pages or an AI agent. It stops them from reaching your local network. It also never returns a cached page that an earlier run fetched without the option. It fetches that page again, or fails if the address is internal.
+- **Secrets on the command line.** Other users of the machine can see command-line arguments. Put a proxy password in `ZRAWL_PROXIES` instead of `--proxy`.
+- **Batches.** With `--stdin`, `--header` and `--cookie` go to every site in the list.
+- **State files.** A state file holds login cookies. Zrawl writes it with mode 0600, replaces it atomically and refuses a symbolic link. Do not let two commands write the same file at once, because the last one wins.
+
+[SECURITY.md](SECURITY.md) describes what Zrawl protects and how to report a vulnerability.
+
+## What Zrawl keeps between runs
+
+- **Pages and cookies.** The cache holds pages and the cookies that a site issued after a browser check. `--no-cache` turns it off.
+- **Public JSON addresses.** When a page that needed Chrome took most of its text from a public JSON address, Zrawl reads that address directly for the next 7 days, without your headers or cookies. If the answer has changed too much, it forgets the address. `--no-cache` turns this off too.
+- **A background Chrome.** The first page that needs a browser starts one, and later commands share it. It exits after 60 seconds without use. Use `--no-daemon` to start a separate Chrome each time. `--stdin` and `--tier headed` always use their own.
+
+Set `ZRAWL_CHROME_PATH` to choose the browser.
+
+## Known limits
+
+**Platform.** Only Linux x86_64 is supported.
+
+**Outside services.** Some readers depend on services that Zrawl does not control. When one fails, Zrawl tries the next step or returns a typed failure.
+
+| Site | What it reads | What can break it |
+|---|---|---|
+| X | `api.fxtwitter.com`, then `api.vxtwitter.com` for posts. Both are third-party mirrors that are not run by X, and they see which post or profile you ask for | The mirror stops, changes its format or limits requests |
+| Reddit | The JSON of `old.reddit.com`, with the user agents of link-preview bots (`Twitterbot`, `facebookexternalhit`, `Discordbot`) | Reddit stops answering those user agents, or limits requests |
+| Stack Exchange | The official API without a key | 300 requests a day for each IP address. A question takes two |
+
+These readers do not receive your `--header`, `--cookie` and `--state-file` values. Add `--tier browser` to open the page itself with them.
+
+**Bot checks.** Zrawl does not click interactive challenges or solve CAPTCHAs. A page behind one fails with `blocked`. Checks by DataDome, for example on Reuters and G2, pass on some runs and not on others.
+
+**Missed goals.** Version 0.1.0 does not meet three of its own goals:
+
+| Goal | Measured |
+|---|---|
+| 95% of the pages that need no Chrome finish within 2.5 seconds | 3.53 seconds. An X post and a Reddit thread with 22,710 comments took longer |
+| At most 6 of 20 hard sites need Chrome on the first visit | 7. On the second visit it was 3 |
+| No false success in WCXB | 20 of 1,497 pages in the dev split, 0 of 511 in the test split |
+
+**Memory.** One heavy page in Chrome can use more than 512 MiB. Reuters used 558 MiB when an earlier version read it. All 12 later attempts were `blocked`, so we do not know whether it stays under 512 MiB now.
+
+**Partial content.**
+
+- X search, X lists and Reddit search need a login and always fail.
+- Long Reddit threads and X conversations are not read to the end. The last line of the output then says how many comments or replies it holds.
+- A list page that is read from its Atom or RSS feed holds only the entries of that feed. For a Qiita tag page that was 4 of 20.
+- Shop, list and summary pages may return only a part of the text.
+
+**Files.** PDFs that need a password, scans and damaged files fail with `unsupported_type`. When only some pages are scans, the output ends with a note that says how many. Zrawl does not read images.
+
+**Proxies and sessions.** The browser steps cannot use `https` proxies and get only the cookies for the requested URL. Saved `localStorage` is kept but not used.
+
+**Language.** The help text, the error messages and the notes that Zrawl adds to the output are in Japanese.
+
+## Develop
+
+```sh
+./scripts/zig-safe build test
+python3 scripts/check_docs.py
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the steps for a change. The design documents are in Japanese. Start with [docs/PRINCIPLES.md](docs/PRINCIPLES.md), and see [docs/README.md](docs/README.md) for the list.
+
+## License
+
+The project code is BSD-3-Clause ([LICENSE](LICENSE)). The binary statically links lexbor, libcurl-impersonate with BoringSSL and other libraries, QuickJS-NG and SQLite. The PDF reader is derived from zpdf. No GPL or LGPL code is linked. [NOTICE](NOTICE) lists every component, `licenses/` holds the license texts, and `SBOM.cdx.json` is the software bill of materials.

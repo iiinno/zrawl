@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# zig を cgroup v2 メモリ制限 + 排他ロック付きで安全に実行するラッパー
+# 使い方: scripts/zig-safe build [args...]
+set -euo pipefail
+
+ZIG_BIN="${ZIG_BIN:-$HOME/.local/bin/zig}"
+[ -x "$ZIG_BIN" ] || { echo "zig-safe: zig not found at $ZIG_BIN" >&2; exit 127; }
+
+LOCK_FILE="${ZIG_SAFE_LOCK:-/tmp/zrawl-zig-build.lock}"
+MEM_MAX="${ZIG_SAFE_MEM:-4G}"
+TIMEOUT_SEC="${ZIG_SAFE_TIMEOUT:-300}"
+
+exec 9>"$LOCK_FILE"
+flock 9
+
+if command -v systemd-run >/dev/null 2>&1; then
+  exec systemd-run --user --scope --quiet \
+    -p "MemoryMax=$MEM_MAX" \
+    -p "MemorySwapMax=0" \
+    -- timeout "$TIMEOUT_SEC" nice -n 10 "$ZIG_BIN" "$@"
+else
+  exec timeout "$TIMEOUT_SEC" nice -n 10 "$ZIG_BIN" "$@"
+fi
