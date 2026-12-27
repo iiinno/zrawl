@@ -257,8 +257,18 @@ pub const Client = struct {
         return error.ConnectFailed;
     }
 
+    /// Windows は、読み残しのあるソケットを閉じると、送り終えた命令まで相手に捨てさせる。相手が閉じるまで読み捨てる。
+    fn closeSocket(s: sys.Socket) void {
+        defer sys.close(s);
+        sys.shutdownSend(s);
+        const until = sys.monotonicMs() + 200;
+        var rest: [4096]u8 = undefined;
+        var fds = [_]sys.pollfd{.{ .fd = s, .events = sys.POLL.IN, .revents = 0 }};
+        while (sys.poll(&fds, @intCast(@max(until - sys.monotonicMs(), 0))) > 0) if (sys.recv(s, &rest) <= 0) return;
+    }
+
     pub fn deinit(c: *Client) void {
-        if (is_windows) sys.close(c.stream) else c.stream.close(c.io);
+        if (is_windows) closeSocket(c.stream) else c.stream.close(c.io);
         c.decoder.deinit();
         c.out.deinit(c.gpa);
         c.* = undefined;
