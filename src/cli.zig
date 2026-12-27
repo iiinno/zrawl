@@ -708,6 +708,14 @@ pub const Metadata = struct {
     links_count: ?usize = null,
 };
 
+/// 検索ツール(ZigXNG の JSONL など)から `--stdin` 経由で引き継いだ情報。
+pub const SearchMeta = struct {
+    rank: ?usize = null,
+    engines: ?[]const []const u8 = null,
+    snippet: ?[]const u8 = null,
+    published_at: ?[]const u8 = null,
+};
+
 /// 本文が Markdown ではなく、届いた文字そのものであることを表す `page_type`。
 pub const literal_page_type = "text";
 
@@ -748,6 +756,8 @@ pub const Report = struct {
     /// `source` が `archive` のときだけ入る、写しの日時(ISO 8601)と、それを人が見る URL。
     archived_at: ?[]const u8 = null,
     archive_url: ?[]const u8 = null,
+    /// `--stdin` に検索結果の JSONL を渡したときだけ入る、検索元の順位や抜粋。
+    search: ?SearchMeta = null,
 
     pub fn ok(report: Report) bool {
         return report.source != null;
@@ -962,7 +972,7 @@ pub fn runBatch(
         stopped: std.atomic.Value(bool) = .init(false),
 
         const Batch = @This();
-        const Line = union(enum) { url: []const u8, too_long };
+        const Line = union(enum) { entry: BatchEntry, too_long };
 
         fn work(batch: *Batch) void {
             var arena: std.heap.ArenaAllocator = .init(batch.gpa);
@@ -980,14 +990,15 @@ pub fn runBatch(
 
         fn step(batch: *Batch, arena: Allocator) BatchError!bool {
             const line = try batch.nextLine(arena) orelse return false;
-            const report: Report = switch (line) {
+            var report: Report = switch (line) {
                 .too_long => .{ .url = "", .error_kind = .invalid_url, .error_message = "行が長すぎます" },
-                .url => |url| if (isHttpUrl(url) or batch.opts.urls.len > 0) fetched: {
+                .entry => |entry| if (isHttpUrl(entry.url) or batch.opts.urls.len > 0) fetched: {
                     var one = batch.opts;
-                    one.url = url;
+                    one.url = entry.url;
                     break :fetched try applyView(arena, fetchOne(batch.context, arena, one), one);
-                } else .{ .url = url, .error_kind = .invalid_url, .error_message = "http または https の URL ではありません" },
+                } else .{ .url = entry.url, .error_kind = .invalid_url, .error_message = "http または https の URL ではありません" },
             };
+            if (line == .entry) report.search = line.entry.search;
             try batch.output_lock.lock(batch.io);
             defer batch.output_lock.unlock(batch.io);
             // 途中で切れた行の後ろに書き足さない。
@@ -1000,8 +1011,8 @@ pub fn runBatch(
             batch.summary.total += 1;
             batch.summary.bytes += batch.line.written().len;
             if (!report.ok()) batch.summary.failed += 1;
-            if (batch.ledger) |kept| if (line == .url and Ledger.settles(report)) {
-                try kept.out.print("{s}\n", .{line.url});
+            if (batch.ledger) |kept| if (line == .entry and Ledger.settles(report)) {
+                try kept.out.print("{s}\n", .{line.entry.url});
                 try kept.out.flush();
             };
             return true;
@@ -1021,13 +1032,18 @@ pub fn runBatch(
                         return .too_long;
                     },
                 } orelse return null;
-                const url = std.mem.trim(u8, raw, " \t\r");
-                if (url.len == 0 or url[0] == '#') continue;
-                if (batch.ledger) |kept| if (kept.done.contains(url)) {
+                const trimmed = std.mem.trim(u8, raw, " \t\r");
+                if (trimmed.len == 0 or trimmed[0] == '#') continue;
+                const entry: BatchEntry = if (trimmed[0] == '{') switch (try parseStdinJson(arena, trimmed)) {
+                    .skip => continue,
+                    .entry => |e| e,
+                    .invalid => .{ .url = try arena.dupe(u8, trimmed) },
+                } else .{ .url = try arena.dupe(u8, trimmed) };
+                if (batch.ledger) |kept| if (kept.done.contains(entry.url)) {
                     batch.skipped += 1;
                     continue;
                 };
-                return .{ .url = try arena.dupe(u8, url) };
+                return .{ .entry = entry };
             }
             return null;
         }
@@ -1047,6 +1063,51 @@ pub fn runBatch(
     if (batch.failure) |err| return err;
     batch.summary.skipped = batch.skipped;
     return batch.summary;
+}
+
+const BatchEntry = struct {
+    url: []const u8,
+    search: ?SearchMeta = null,
+};
+
+const StdinJson = union(enum) {
+    skip,
+    entry: BatchEntry,
+    invalid,
+};
+
+/// `--stdin` に渡された JSONL の 1 行(ZigXNG の `result` / `meta` など)を解釈する。
+fn parseStdinJson(arena: Allocator, line: []const u8) Allocator.Error!StdinJson {
+    const Raw = struct {
+        type: ?[]const u8 = null,
+        url: ?[]const u8 = null,
+        rank: ?usize = null,
+        engines: ?[]const []const u8 = null,
+        snippet: ?[]const u8 = null,
+        published_at: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Raw, arena, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .invalid,
+    };
+    const v = parsed.value;
+    if (v.type) |kind| if (std.mem.eql(u8, kind, "meta")) return .skip;
+    const raw_url = v.url orelse return if (v.type != null) .skip else .invalid;
+    const url = std.mem.trim(u8, raw_url, " \t\r");
+    if (url.len == 0) return if (v.type != null) .skip else .invalid;
+    const has_meta = v.rank != null or v.engines != null or v.snippet != null or v.published_at != null;
+    return .{ .entry = .{
+        .url = url,
+        .search = if (has_meta) .{
+            .rank = v.rank,
+            .engines = v.engines,
+            .snippet = v.snippet,
+            .published_at = v.published_at,
+        } else null,
+    } };
 }
 
 /// 結果を書き出す。`json` は成功でも失敗でも stdout に 1 行の JSON を出す。
@@ -1217,7 +1278,7 @@ pub const json_fields = [_][]const u8{
     "waf_vendor",    "description",   "author",       "published_at", "modified_at",
     "canonical_url", "language",      "site_name",    "page_type",    "links_count",
     "links",         "retryable",     "body_excerpt", "tables",       "archived_at",
-    "archive_url",
+    "archive_url",   "search",
 };
 
 /// `--fields` で選んだ項目だけを書く。
@@ -1336,6 +1397,20 @@ pub fn writeJsonLine(out: *Writer, style: Style, report: Report) Writer.Error!vo
     } else try js.write(null);
     try f.string("archived_at", report.archived_at);
     try f.string("archive_url", report.archive_url);
+    if (try f.begins("search")) if (report.search) |search| {
+        try js.beginObject();
+        try js.objectField("rank");
+        try js.write(search.rank);
+        try js.objectField("engines");
+        if (search.engines) |engines| {
+            try js.beginArray();
+            for (engines) |engine| try writeString(&js, engine);
+            try js.endArray();
+        } else try js.write(null);
+        try stringField(&js, "snippet", search.snippet);
+        try stringField(&js, "published_at", search.published_at);
+        try js.endObject();
+    } else try js.write(null);
     try js.endObject();
     try out.writeByte('\n');
 }
@@ -2011,7 +2086,7 @@ test "成功の JSON" {
     defer output.deinit();
     try testing.expectEqualStrings("", output.err.written());
     try testing.expectEqualStrings(
-        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null}
+        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null}
         \\
     , output.out.written());
 }
@@ -2025,7 +2100,7 @@ test "メタデータとリンクの JSON" {
     });
     defer output.deinit();
     try testing.expect(std.mem.endsWith(u8, output.out.written(),
-        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null}
+        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null}
         \\
     ));
 }
@@ -2317,4 +2392,66 @@ test "NDJSON は U+0085・U+2028・U+2029 を \\uXXXX に逃がして 1 行に�
     defer parsed.deinit();
     try testing.expectEqualStrings(raw, parsed.value.title);
     try testing.expectEqualStrings(raw, parsed.value.markdown);
+}
+
+test "--stdin は ZigXNG の JSONL を直接受け取り、meta を飛ばして search メタと --checkpoint を引き継ぐ" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var done: std.StringHashMapUnmanaged(void) = .empty;
+    try done.put(arena_state.allocator(), "https://a.test/done", {});
+    var written: Writer.Allocating = .init(testing.allocator);
+    defer written.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var site: FakeSite = .{ .io = testing.io };
+    const stream =
+        \\{"type":"meta","query":"zig","category":"tech","elapsed_ms":120,"engines_ok":["yahoo_jp"],"engines_failed":[]}
+        \\{"type":"result","rank":1,"url":"https://a.test/done","title":"old","snippet":"skip me","engines":["yahoo_jp"],"score":0.2}
+        \\{"type":"result","rank":2,"url":"https://a.test/new","title":"new","snippet":"hello\u2028world","engines":["yahoo_jp","brave"],"score":0.15,"published_at":"2026-12-20"}
+        \\https://a.test/plain
+        \\{broken json
+        \\
+    ;
+    var input: Io.Reader = .fixed(stream);
+    const summary = try runBatch(
+        testing.allocator,
+        testing.io,
+        &input,
+        &out.writer,
+        .{ .url = "", .stdin = true, .format = .json, .concurrency = 1 },
+        .{ .done = &done, .out = &written.writer },
+        &site,
+        FakeSite.fetchOne,
+    );
+    try testing.expectEqualDeep([3]usize{ 3, 1, 1 }, [3]usize{ summary.total, summary.failed, summary.skipped });
+    try testing.expectEqualStrings("https://a.test/new\nhttps://a.test/plain\n{broken json\n", written.written());
+
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    const first = lines.next().?;
+    const Row = struct {
+        ok: bool,
+        url: []const u8,
+        search: ?SearchMeta,
+    };
+    const p1 = try std.json.parseFromSlice(Row, testing.allocator, first, .{ .ignore_unknown_fields = true });
+    defer p1.deinit();
+    try testing.expect(p1.value.ok);
+    try testing.expectEqualStrings("https://a.test/new", p1.value.url);
+    try testing.expectEqual(@as(?usize, 2), p1.value.search.?.rank);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "yahoo_jp", "brave" }), p1.value.search.?.engines.?);
+    try testing.expectEqualStrings("hello\u{2028}world", p1.value.search.?.snippet.?);
+    try testing.expectEqualStrings("2026-12-20", p1.value.search.?.published_at.?);
+
+    const second = lines.next().?;
+    const p2 = try std.json.parseFromSlice(Row, testing.allocator, second, .{ .ignore_unknown_fields = true });
+    defer p2.deinit();
+    try testing.expect(p2.value.ok);
+    try testing.expectEqualStrings("https://a.test/plain", p2.value.url);
+    try testing.expectEqual(@as(?SearchMeta, null), p2.value.search);
+
+    const third = lines.next().?;
+    const p3 = try std.json.parseFromSlice(Row, testing.allocator, third, .{ .ignore_unknown_fields = true });
+    defer p3.deinit();
+    try testing.expect(!p3.value.ok);
+    try testing.expectEqualStrings("{broken json", p3.value.url);
 }
