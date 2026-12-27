@@ -16,7 +16,11 @@ export async function open() {
     try { process.kill(-proc.pid, 'SIGKILL'); } catch { /* もう終わっている */ }
     rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   };
-  const address = await new Promise((done) => { let text = ''; proc.stderr.on('data', (d) => { text += d; const m = text.match(/ws:\/\/\S+/); if (m) done(m[0]); }); });
+  const address = await new Promise((done, fail) => {
+    let text = '';
+    proc.stderr.on('data', (d) => { text += d; const m = text.match(/ws:\/\/\S+/); if (m) done(m[0]); });
+    proc.on('exit', (code) => { close(); fail(new Error(`${found} が起動しない(${code})\n${text}`)); });
+  });
   const socket = new WebSocket(address);
   await new Promise((done) => { socket.onopen = done; });
   let id = 0;
