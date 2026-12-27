@@ -20,7 +20,7 @@ pub const Challenge = enum {
     automatic,
     /// Asks for a human once a real browser is shown it.
     interactive,
-    /// No tier can pass: the address itself is refused, or the site always wants a click.
+    /// No tier can pass: the address itself is refused.
     unsolvable,
 };
 
@@ -42,6 +42,9 @@ const scan_limit_bytes = 256 * 1024;
 /// is 45 KB, more than `small_page_bytes`. Pages served normally load
 /// `scripts/jsd/` or `scripts/precursor/` from the same directory instead.
 const cloudflare_challenge_script = "/orchestrate/chl_page/";
+/// Holds the sum that Anubis has every visitor work out. Its page has a normal status, and the site may
+/// put its own logo and text around it.
+const anubis_challenge = "id=\"anubis_challenge\"";
 /// Visible characters above which a page with a normal status has real content.
 const max_text_normal_status = 600;
 /// Visible characters above which a vendor's block sentence is only a quotation.
@@ -81,9 +84,9 @@ const markers = [_]Marker{
     .{ .vendor = .cloudflare, .place = .markup, .needle = "/cdn-cgi/challenge-platform/", .weight = .suspicious_status_only },
     // The site's own gate. Cloudflare's challenge page never writes this class, also once a browser has drawn it.
     .{ .vendor = .cloudflare, .place = .markup, .needle = "class=\"cf-turnstile", .weight = .suspicious_status_only, .challenge = .interactive },
-    // The site chose the challenge that always wants a click. `managed` and the others may pass without one.
-    .{ .vendor = .cloudflare, .place = .markup, .needle = "ctype: 'interactive'", .weight = .detail, .challenge = .unsolvable },
-    .{ .vendor = .cloudflare, .place = .markup, .needle = "ctype:'interactive'", .weight = .detail, .challenge = .unsolvable },
+    // This check always wants a click. Another browser is often let in without one.
+    .{ .vendor = .cloudflare, .place = .markup, .needle = "ctype: 'interactive'", .weight = .detail, .challenge = .interactive },
+    .{ .vendor = .cloudflare, .place = .markup, .needle = "ctype:'interactive'", .weight = .detail, .challenge = .interactive },
 
     .{ .vendor = .datadome, .place = .markup, .needle = "captcha-delivery.com" },
     .{ .vendor = .datadome, .place = .markup, .needle = "'rt':'c'", .weight = .detail, .challenge = .interactive },
@@ -112,6 +115,8 @@ const markers = [_]Marker{
     .{ .vendor = .akamai, .place = .text, .needle = "reference&#32;&#35;", .weight = .suspicious_status_only },
     .{ .vendor = .akamai, .place = .text, .needle = "reference #18.", .weight = .suspicious_status_only },
 
+    .{ .vendor = .anubis, .place = .markup, .needle = anubis_challenge },
+
     .{ .vendor = .vercel, .place = .title, .needle = "vercel security checkpoint" },
     .{ .vendor = .vercel, .place = .markup, .needle = "/.well-known/vercel/security/" },
 };
@@ -139,7 +144,7 @@ pub fn detect(response: HttpResponse) Verdict {
 
     const page = scan(body);
     if (!from_headers.blocked() and !suspicious) {
-        if (page.text_chars > max_text_normal_status) return .{};
+        if (page.text_chars > max_text_normal_status and !page.has(anubis_challenge)) return .{};
         // The script's name may only be quoted there, next to another vendor's marker.
         if (large and !page.has(cloudflare_challenge_script)) return .{};
     }
@@ -464,7 +469,7 @@ test "real challenge pages are attributed to their vendor" {
         .{ .cloudflare, .automatic, 403, "HTTP/2 403\r\ncf-mitigated: challenge\r\nserver: cloudflare\r\n", "" },
         .{ .cloudflare, .automatic, 200, "", "<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={cType:'managed'}</script></body></html>" },
         .{ .cloudflare, .automatic, 403, "server: cloudflare\r\n", "<title>Attention Required! | Cloudflare</title><div id=\"cf-error-details\">Sorry, you have been blocked</div>" },
-        .{ .cloudflare, .unsolvable, 403, "cf-mitigated: challenge\r\n", "<title>Just a moment...</title><script>window._cf_chl_opt = {cvId: '3',cType: 'interactive'}</script>" },
+        .{ .cloudflare, .interactive, 403, "cf-mitigated: challenge\r\n", "<title>Just a moment...</title><script>window._cf_chl_opt = {cvId: '3',cType: 'interactive'}</script>" },
         .{ .cloudflare, .automatic, 403, "cf-mitigated: challenge\r\n", "<title>Just a moment...</title><script>window._cf_chl_opt = {cvId: '3',cType: 'non-interactive'}</script>" },
         // Once drawn, the managed page loads Turnstile itself. It may still pass without a click.
         .{ .cloudflare, .automatic, 403, "", "<title>Just a moment...</title><script>window._cf_chl_opt={cType: 'managed'}</script>" ++
@@ -483,6 +488,7 @@ test "real challenge pages are attributed to their vendor" {
         .{ .aws_waf, .automatic, 202, "", "<script src=\"https://abc.token.awswaf.com/x/challenge.js\"></script>" },
         .{ .incapsula, .automatic, 200, "", "<body>Request unsuccessful. Incapsula incident ID: 42</body>" },
         .{ .vercel, .automatic, 429, "x-vercel-mitigated: challenge\r\n", "" },
+        .{ .anubis, .automatic, 200, "", "<title>Making sure you&#39;re not a bot!</title><script id=\"anubis_challenge\" type=\"application/json\">{}</script><p>" ++ @as([700]u8, @splat('a')) },
         .{ .vercel, .automatic, 200, "", "<title>Vercel Security Checkpoint</title><p>We're verifying your browser" },
         .{ .google, .unsolvable, 429, "", "<form action=\"/sorry/index\"></form>Our systems have detected unusual traffic from your computer network." },
     };

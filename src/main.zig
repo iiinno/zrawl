@@ -18,6 +18,7 @@ const lexbor = @import("c_lexbor.zig");
 const map = @import("map.zig");
 const metadata = @import("metadata.zig");
 const office = @import("office.zig");
+const paper = @import("paper.zig");
 const pdf = @import("pdf.zig");
 const proxy = @import("proxy.zig");
 const query = @import("query.zig");
@@ -633,6 +634,17 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     var clearance = if (store != null and site != null and opts.proxies.len == 0) try loadClearance(store.?, gpa, url, site.?, now) else null;
     defer if (clearance) |*found| found.deinit(gpa);
 
+    // HTTP 段の名乗り。断られたら、まだ試していないものに替える。
+    const known_identity: ?types.Identity = if (host != null and store != null)
+        store.?.preferredIdentity(host.?, now) catch |err| none: {
+            warnCache(err);
+            break :none null;
+        }
+    else
+        null;
+    var identity: types.Identity = if (clearance != null) .chrome else known_identity orelse .chrome;
+    var untried: std.EnumSet(types.Identity) = if (mayChangeIdentity(opts)) .full else .empty;
+
     var attempts: std.ArrayList(types.Attempt) = .empty;
     // 検査を通った Cookie があれば、ブラウザ段を学習したホストでも HTTP で取れる見込みがある。
     // 要素が現れるのを待てるのはブラウザの段だけなので、HTTP の結果では終わらせない。
@@ -646,9 +658,10 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     // 失敗したときに、サイトが何と答えたかを伝える。
     var excerpt: ?[]const u8 = null;
     var rate_limited = false;
-    var gone = false;
+    // ここから先の段が使ってよい時間。
+    const tiers_ms = if (mayUseCopy(opts) and opts.tier == null) opts.timeout_ms -| @min(archive_reserve_ms, opts.timeout_ms / 4) else opts.timeout_ms;
     const failure: judge.Failure, const detail: []const u8 = while (true) {
-        var remaining = opts.timeout_ms -| elapsedSince(io, started);
+        var remaining = tiers_ms -| elapsedSince(io, started);
         var attempt_started = nowMs(io);
         if (api) |*found| {
             const replay = try engine.fetchApi(found.*, url, budgetMs(.http, remaining, true));
@@ -676,16 +689,18 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             };
             if (wait_ms > 0) {
                 engine.pause(wait_ms);
-                remaining = opts.timeout_ms -| elapsedSince(io, started);
+                remaining = tiers_ms -| elapsedSince(io, started);
                 attempt_started = nowMs(io);
             }
         };
         const budget = budgetMs(tier, remaining, opts.tier == null);
+        const as: Visitor = .{ .identity = identity, .clearance = clearance };
+        if (tier == .http) untried.remove(identity);
         // 断られずに届いたページなら、次からも証しは要らない。
         const need_clearance = for (attempts.items) |a| {
             if (a.tier == .http and a.defect != .blocked) break false;
         } else true;
-        var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, clearance) else try engine.fetch(tier, url, budget, .{ .replay = clearance, .collect = need_clearance });
+        var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, as) else try engine.fetch(tier, url, budget, .{ .as = as, .collect = need_clearance });
         var is_shell = false;
         defer if (fetched == .page and !is_shell) fetched.page.deinit(gpa);
         const elapsed = elapsedSince(io, attempt_started);
@@ -714,15 +729,13 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             .attempts = attempts.items,
             .learned = learned,
             .scripts_runnable = opts.tier == null and !opts.no_js and fetched == .page and hasScripts(fetched.page),
-            .remaining_ms = opts.timeout_ms -| elapsedSince(io, started),
+            .identity_left = untried.count() > 0,
+            .remaining_ms = tiers_ms -| elapsedSince(io, started),
         });
         try attempts.append(arena, decision.attempt);
+        if (!tier.atLeast(.browser)) attempts.items[attempts.items.len - 1].identity = identity;
         if (decision.action != .accept and fetched == .page) if (try excerptOf(arena, fetched.page.extract)) |text| {
             excerpt = text;
-        };
-        if (tier == .http) gone = switch (fetched) {
-            .page => |p| p.response.status == 404 or p.response.status == 410,
-            .failed => |f| std.mem.eql(u8, f.detail, "ResolveFailed") or std.mem.eql(u8, f.detail, "NetworkFailed"),
         };
         // スクリプトを動かせば足りるかもしれないので、Cookie が役に立ったかはまだ決めない。
         if (replayed and decision.action != .escalate_js) recordReplay(store.?, site.?, decision.attempt, now);
@@ -751,7 +764,10 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                     if (decision.cacheable and !page.cut_short) {
                         s.put(url, cache_format, data) catch |err| warnCache(err);
                         // Cookie が切れれば HTTP では取れなくなるので、段の学習には数えない。
-                        if (host) |h| if (!replayed) s.recordSuccess(h, tier, now) catch |err| warnCache(err);
+                        if (host) |h| if (!replayed) {
+                            s.recordSuccess(h, tier, now) catch |err| warnCache(err);
+                            if (!tier.atLeast(.browser) and identity != (known_identity orelse .chrome)) s.recordIdentity(h, identity, now) catch |err| warnCache(err);
+                        };
                         if (mayUseApi(opts)) try learnApi(s, gpa, url, page, now);
                     } else if (tier.atLeast(.browser)) s.saveShortText(url, page.extract.markdown, now) catch |err| warnCache(err);
                     // Cookie は本文の長さと関係なく使える。プロキシ越しに受け取ったものは、プロキシの IP に結び付いている。
@@ -780,6 +796,16 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                 }
                 break .{ f, reason };
             },
+            .change_identity => {
+                var left = untried.iterator();
+                identity = left.next().?;
+                tier = .http;
+                // 証しは、受け取った Chrome のもの。
+                if (clearance) |*found| found.deinit(gpa);
+                clearance = null;
+                if (shell) |*page| page.deinit(gpa);
+                shell = null;
+            },
             .escalate_js => {
                 shell = fetched.page;
                 is_shell = true;
@@ -803,14 +829,18 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     }
     var report: cli.Report = failed: {
         const remaining = opts.timeout_ms -| elapsedSince(io, started);
-        if (gone and opts.archive_fallback and opts.post == null and remaining >= min_archive_ms) archive: {
-            // 消えた URL の多い一括取得でも、続けて頼みすぎない。
+        const has_copies = mayUseCopy(opts) and switch (failure.kind) {
+            .invalid_url, .unsupported_type => false,
+            else => true,
+        };
+        if (has_copies and remaining >= min_archive_ms) archive: {
+            // 失敗の多い一括取得でも、続けて頼みすぎない。
             if (turns) |s| engine.pause(try waitForTurn(s, io, "web.archive.org", opts, remaining) orelse break :archive);
-            var found = try engine.fetchArchived(arena, url, @intCast(opts.timeout_ms -| elapsedSince(io, started))) orelse break :archive;
+            var found = try engine.fetchCopy(arena, url, @intCast(opts.timeout_ms -| elapsedSince(io, started))) orelse break :archive;
             defer found.page.deinit(gpa);
             const page = found.page;
             const data = try pageData(arena, page, .http, try factsOf(arena, page, null), reach, now);
-            var copy = try cachedReport(arena, opts.url, .archive, data, 0);
+            var copy = try cachedReport(arena, opts.url, if (found.at == null) .open_copy else .archive, data, 0);
             copy.archived_at = found.at;
             copy.archive_url = found.url;
             if (opts.view == .links) copy.links = try linksOf(arena, page);
@@ -847,6 +877,12 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
 const max_excerpt_chars = 300;
 /// 写しを探して読むのに、少なくとも要る時間。
 const min_archive_ms = 2_000;
+/// 断り続けるサイトがブラウザの段で時間を使い切らないよう、写しのために残す時間。
+const archive_reserve_ms = 8_000;
+
+fn mayUseCopy(opts: cli.AutoOptions) bool {
+    return opts.archive_fallback and opts.post == null;
+}
 
 fn excerptOf(arena: Allocator, page: types.ExtractResult) Allocator.Error!?[]const u8 {
     const text = std.mem.trim(u8, page.markdown, " \t\r\n");
@@ -940,6 +976,13 @@ fn waitForTurn(turns: cache.CacheStore, io: Io, host: []const u8, opts: cli.Auto
         warnCache(err);
         return 0;
     };
+}
+
+/// 送信は 1 回だけにする。利用者が決めた User-Agent は、ほかのブラウザの特徴と食い違う。
+fn mayChangeIdentity(opts: cli.AutoOptions) bool {
+    if (opts.post != null) return false;
+    for (opts.headers) |line| if (std.ascii.startsWithIgnoreCase(line, "user-agent:")) return false;
+    return true;
 }
 
 /// API の JSON には、選ぶ要素もリンクの一覧もない。段を固定した取得は、その段の結果を確かめるためのもの。
@@ -1164,19 +1207,33 @@ fn mapSite(arena: Allocator, engine: *Engine, opts: cli.MapOptions) Allocator.Er
     var found: SiteUrls = .{ .arena = arena, .site = siteOf(url), .limit = opts.limit };
     var page_url: []const u8 = url;
 
-    var fetched = try engine.fetchHttp(url, budgetMs(.http, opts.fetch.timeout_ms, true), null);
+    var as: Visitor = .{};
+    var untried: std.EnumSet(types.Identity) = if (mayChangeIdentity(opts.fetch)) .full else .empty;
+    var fetched: Fetched = undefined;
+    const attempt = while (true) {
+        const remaining: u64 = @intCast(@max(deadline - nowMs(engine.io), 1));
+        fetched = try engine.fetchHttp(url, budgetMs(.http, remaining, true), as);
+        untried.remove(as.identity);
+        const decision = judge.decide(.{
+            .tier = .http,
+            .outcome = switch (fetched) {
+                .page => |p| .{ .page = .{ .response = p.response, .extract = p.extract } },
+                .failed => |f| .{ .failed = .{ .kind = f.kind, .elapsed_ms = 0 } },
+            },
+            .identity_left = untried.count() > 0,
+            .remaining_ms = remaining,
+        });
+        if (decision.action != .change_identity) break decision.attempt;
+        if (fetched == .page) fetched.page.deinit(gpa);
+        var left = untried.iterator();
+        as.identity = left.next().?;
+    };
     defer if (fetched == .page) fetched.page.deinit(gpa);
-    const refusal: ?judge.Failure = switch (judge.decide(.{
-        .tier = .http,
-        .outcome = switch (fetched) {
-            .page => |p| .{ .page = .{ .response = p.response, .extract = p.extract } },
-            .failed => |f| .{ .failed = .{ .kind = f.kind, .elapsed_ms = 0 } },
-        },
-        .remaining_ms = 0,
-    }).action) {
-        // 本文が薄くても、リンクは使える。
-        .fail => |f| if (fetched == .page and (f.kind == .thin or f.kind == .empty)) null else f,
-        else => null,
+    // 本文が薄くても、リンクは使える。
+    const refusal: ?types.FailKind = switch (attempt.defect) {
+        .none => null,
+        .thin, .empty => if (fetched == .page) null else attempt.defect,
+        else => attempt.defect,
     };
     if (refusal == null) {
         const page = fetched.page;
@@ -1184,13 +1241,13 @@ fn mapSite(arena: Allocator, engine: *Engine, opts: cli.MapOptions) Allocator.Er
         found.site = siteOf(page_url);
         for (try linksOf(arena, page) orelse &.{}) |link| try found.add(link.url);
         if (found.urls.count() == 0 and hasScripts(page)) {
-            var drawn = try engine.runScripts(page, budgetMs(.js, @intCast(@max(deadline - nowMs(engine.io), 1)), true), null);
+            var drawn = try engine.runScripts(page, budgetMs(.js, @intCast(@max(deadline - nowMs(engine.io), 1)), true), as);
             defer if (drawn == .page) drawn.page.deinit(gpa);
             if (drawn == .page) for (try linksOf(arena, drawn.page) orelse &.{}) |link| try found.add(link.url);
         }
     }
 
-    var subrequests: Subrequests = .{ .engine = engine, .page_url = page_url, .deadline = deadline, .clearance = null };
+    var subrequests: Subrequests = .{ .engine = engine, .page_url = page_url, .deadline = deadline, .as = as };
     const origin = page_url[0 .. std.mem.findAnyPos(u8, page_url, scan.find(page_url, "://").? + 3, "/?#") orelse page_url.len];
     var sitemaps: std.ArrayList([]const u8) = .empty;
     if (try subrequests.get(arena, try arena.print("{s}/robots.txt", .{origin}))) |robots| {
@@ -1212,8 +1269,8 @@ fn mapSite(arena: Allocator, engine: *Engine, opts: cli.MapOptions) Allocator.Er
     const failure = refusal orelse return .{ .url = requested, .error_kind = .empty, .error_message = "サイトの URL が見つかりません" };
     return .{
         .url = requested,
-        .error_kind = cli.ErrorKind.fromFail(failure.kind),
-        .error_message = if (fetched == .failed) try std.fmt.allocPrint(arena, "{s}: {s}", .{ describe(failure.kind), fetched.failed.detail }) else describe(failure.kind),
+        .error_kind = cli.ErrorKind.fromFail(failure),
+        .error_message = if (fetched == .failed) try std.fmt.allocPrint(arena, "{s}: {s}", .{ describe(failure), fetched.failed.detail }) else describe(failure),
     };
 }
 
@@ -1294,16 +1351,27 @@ fn elapsedSince(io: Io, started: i64) u64 {
 /// 代わりのプロキシがあるとき、プロキシの最初の応答を待つ時間。
 const proxy_response_timeout_ms = 3_000;
 
+/// サイトから見た、HTTP の相手。
+const Visitor = struct {
+    identity: types.Identity = .chrome,
+    /// WAF の検査を通った証し。Chrome が受け取ったものなので、`identity` は `.chrome` にする。
+    clearance: ?cache.ClearanceEntry = null,
+
+    fn userAgent(as: Visitor, arena: Allocator) Allocator.Error![:0]const u8 {
+        return if (as.clearance) |found| try arena.dupeSentinel(u8, found.user_agent, 0) else http.userAgentOf(as.identity);
+    }
+};
+
 /// WAF の検査を通った証しの扱い。
 const Passes = struct {
-    /// HTTP 段で送るもの。
-    replay: ?cache.ClearanceEntry = null,
+    /// HTTP 段の名乗りと、送る証し。
+    as: Visitor = .{},
     /// ブラウザ段で受け取った証しを読む。
     collect: bool = true,
 };
 
 /// `page` のほかは `arena` のもの。
-const Archived = struct { page: Page, at: []const u8, url: []const u8 };
+const Copy = struct { page: Page, at: ?[]const u8, url: []const u8 };
 
 /// 取得段の実体。Chrome と HTTP の接続は要るときに作り、`deinit` まで使い回す。`fetch` は複数のスレッドから同時に呼べる。
 const Engine = struct {
@@ -1343,7 +1411,7 @@ const Engine = struct {
             .http => {
                 // 公開 JSON から作る本文には、選ぶ要素もリンクもない。
                 if (!e.needsHtml() and e.opts.post == null and e.tokenFor(url) == null) if (try e.fetchSns(url, timeout_ms)) |found| return found;
-                return e.fetchHttp(url, timeout_ms, passes.replay);
+                return e.fetchHttp(url, timeout_ms, passes.as);
             },
             .js => unreachable, // 呼び出し側が `runScripts` を使う。
             .browser, .headed => e.fetchChrome(tier, url, timeout_ms, passes.collect),
@@ -1422,9 +1490,9 @@ const Engine = struct {
         };
     }
 
-    fn fetchHttp(e: *Engine, url: []const u8, timeout_ms: u32, clearance: ?cache.ClearanceEntry) Allocator.Error!Fetched {
+    fn fetchHttp(e: *Engine, url: []const u8, timeout_ms: u32, as: Visitor) Allocator.Error!Fetched {
         const deadline = nowMs(e.io) + timeout_ms;
-        const response = e.requestAsUser(url, timeout_ms, clearance, .{
+        const response = e.requestAsUser(url, timeout_ms, as, .{
             .prefer_markdown = e.opts.prefer_markdown and !e.needsHtml(),
             .post = if (e.opts.post) |body| .{ .body = body, .content_type = if (isJsonText(e.gpa, body)) "application/json" else "application/x-www-form-urlencoded" } else null,
         }) catch |err| {
@@ -1445,14 +1513,14 @@ const Engine = struct {
             e.gpa.free(page.author);
         }
         if (page.is_html and page.extract.text_len < max_frameset_chars and std.ascii.findIgnoreCase(response.body, "<frameset") != null)
-            try e.joinFrames(&page, deadline, clearance);
-        if (page.is_html and response.status == 200 and page.extract.defect != .none and !e.needsHtml()) try e.readDataEndpoints(&page, deadline);
+            try e.joinFrames(&page, deadline, as);
+        if (page.is_html and response.status == 200 and page.extract.defect != .none and !e.needsHtml()) try e.readDataEndpoints(&page, deadline, as.identity);
         return .{ .page = page };
     }
 
     /// 本文の薄いページが、フレームワークのデータを同じオリジンの決まった URL から読むなら、それを取る。
     /// 候補は確かなものから 1 回ずつ試し、本文がそろうか `max_endpoint_ms` を過ぎたらやめる。
-    fn readDataEndpoints(e: *Engine, page: *Page, page_deadline: i64) Allocator.Error!void {
+    fn readDataEndpoints(e: *Engine, page: *Page, page_deadline: i64, identity: types.Identity) Allocator.Error!void {
         var scratch: std.heap.ArenaAllocator = .init(e.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
@@ -1463,15 +1531,15 @@ const Engine = struct {
             if (endpoint.kind == .next_app) continue;
             const remaining = deadline - nowMs(e.io);
             if (remaining <= 0) return;
-            try e.readDataEndpoint(arena, page, endpoint, @intCast(remaining));
+            try e.readDataEndpoint(arena, page, endpoint, @intCast(remaining), identity);
             if (page.extract.defect == .none) return;
         }
     }
 
     /// 元より長い本文になったときだけ `page` を変える。
-    fn readDataEndpoint(e: *Engine, arena: Allocator, page: *Page, endpoint: rsc.DataEndpoint, timeout_ms: u32) Allocator.Error!void {
+    fn readDataEndpoint(e: *Engine, arena: Allocator, page: *Page, endpoint: rsc.DataEndpoint, timeout_ms: u32, identity: types.Identity) Allocator.Error!void {
         const page_url = page.response.final_url;
-        const response = e.requestPlain(page_url, endpoint.url, timeout_ms, .{ .accept_header = endpoint.kind.accept(), .extra_headers = endpoint.kind.headers() }) catch |err| {
+        const response = e.requestPlain(page_url, endpoint.url, timeout_ms, .{ .identity = identity, .accept_header = endpoint.kind.accept(), .extra_headers = endpoint.kind.headers() }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return;
         };
@@ -1491,7 +1559,7 @@ const Engine = struct {
     }
 
     /// `<frameset>` が並べるページを同じオリジンから取り、1 つの本文につなぐ。1 つでも届かなければ、`page` を変えない。
-    fn joinFrames(e: *Engine, page: *Page, deadline: i64, clearance: ?cache.ClearanceEntry) Allocator.Error!void {
+    fn joinFrames(e: *Engine, page: *Page, deadline: i64, as: Visitor) Allocator.Error!void {
         var scratch: std.heap.ArenaAllocator = .init(e.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
@@ -1511,7 +1579,7 @@ const Engine = struct {
         while (next < urls.items.len and next < map.max_frames) : (next += 1) {
             const remaining = deadline - nowMs(e.io);
             if (remaining <= 0) return;
-            const frame = e.requestAsUser(urls.items[next], @intCast(remaining), clearance, .{}) catch |err| {
+            const frame = e.requestAsUser(urls.items[next], @intCast(remaining), as, .{}) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 return;
             };
@@ -1569,12 +1637,12 @@ const Engine = struct {
     }
 
     /// HTTP 段で受け取った `shell` のスクリプトを、ブラウザを使わずに動かす。描けなければ、`shell` と同じ理由の失敗にする。
-    fn runScripts(e: *Engine, shell: Page, timeout_ms: u32, clearance: ?cache.ClearanceEntry) Allocator.Error!Fetched {
+    fn runScripts(e: *Engine, shell: Page, timeout_ms: u32, as: Visitor) Allocator.Error!Fetched {
         var scratch: std.heap.ArenaAllocator = .init(e.gpa);
         defer scratch.deinit();
-        var subrequests: Subrequests = .{ .engine = e, .page_url = shell.response.final_url, .deadline = nowMs(e.io) + timeout_ms, .clearance = clearance };
+        var subrequests: Subrequests = .{ .engine = e, .page_url = shell.response.final_url, .deadline = nowMs(e.io) + timeout_ms, .as = as };
         const defect = shell.extract.defect;
-        const user_agent = if (clearance) |found| try scratch.allocator().dupeSentinel(u8, found.user_agent, 0) else http.default_user_agent;
+        const user_agent = try as.userAgent(scratch.allocator());
         var drawn = js_dom.run(e.gpa, try utf8Html(scratch.allocator(), shell.response), shell.response.final_url, .{
             .fetch_fn = Subrequests.answer,
             .fetch_ctx = &subrequests,
@@ -1582,15 +1650,15 @@ const Engine = struct {
             .user_agent = user_agent,
         }) catch |err| return .{ .failed = .{ .kind = if (err == error.Timeout) .timeout else defect, .detail = @errorName(err) } };
         defer drawn.deinit(e.gpa);
-        if (try reloadCookies(scratch.allocator(), drawn, shell.response.final_url, clearance, unixNow(e.io))) |cookies| {
+        if (try reloadCookies(scratch.allocator(), drawn, shell.response.final_url, as.clearance, unixNow(e.io))) |cookies| {
             const remaining = subrequests.deadline - nowMs(e.io);
-            if (remaining > 0) return e.fetchHttp(shell.response.final_url, @intCast(remaining), .{
+            if (remaining > 0) return e.fetchHttp(shell.response.final_url, @intCast(remaining), .{ .identity = as.identity, .clearance = .{
                 .cookie_header = cookies,
                 .user_agent = user_agent,
                 .saved_at = 0,
                 .expires_at = 0,
                 .buffer = &.{},
-            });
+            } });
         }
         const clean = !drawn.has_fatal_exception and drawn.subrequests_failed == 0 and drawn.scripts_skipped == subrequests.ads and !subrequests.met_check and drawn.navigation == null;
         // 無事に終わって何も足さなかったのなら、届いた本文がすべて。
@@ -1624,25 +1692,50 @@ const Engine = struct {
     }
 
     /// 消えたページの、Wayback Machine にある最後の写し。なければ null。利用者のヘッダも Cookie も送らない。
-    fn fetchArchived(e: *Engine, arena: Allocator, url: []const u8, timeout_ms: u32) Allocator.Error!?Archived {
-        const host = hostOf(url) orelse return null;
-        if (ssrf_proxy.isInternalHost(host)) return null;
+    fn fetchCopy(e: *Engine, arena: Allocator, url: []const u8, timeout_ms: u32) Allocator.Error!?Copy {
+        if (ssrf_proxy.isInternalHost(hostOf(url) orelse return null)) return null;
         const deadline = nowMs(e.io) + timeout_ms;
-        const list_url = try arena.print("https://web.archive.org/cdx/search/cdx?url={s}&output=json&fl=timestamp,original&filter=statuscode:200&limit=-1&fastLatest=true", .{try sns.percentEncode(arena, url)});
-        const list = e.request(list_url, timeout_ms / 2, .{ .accept_header = "application/json" }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        defer http.freeResponse(e.gpa, list);
-        if (list.status != 200) return null;
-        const found = try lastSnapshot(arena, list.body) orelse return null;
+        if (try paper.Id.of(arena, url)) |id| if (try e.fetchOpenCopy(arena, url, id, deadline)) |found| return found;
+        const remaining = deadline - nowMs(e.io);
+        return if (remaining > 0) e.fetchArchived(arena, url, @intCast(remaining)) else null;
+    }
+
+    /// 論文の番号から、だれでも読める場所にある全文を取る。
+    fn fetchOpenCopy(e: *Engine, arena: Allocator, url: []const u8, id: paper.Id, deadline: i64) Allocator.Error!?Copy {
+        const doi = switch (id) {
+            .doi => |doi| doi,
+            .pii => |pii| try paper.parseDoi(arena, try e.readJson(arena, try arena.print("https://api.crossref.org/works?filter=alternative-id:{s}&select=DOI&rows=1", .{pii}), deadline) orelse return null) orelse return null,
+        };
+        const works = try e.readJson(arena, try arena.print("https://api.openalex.org/works/doi:{s}?select=locations", .{try sns.percentEncode(arena, doi)}), deadline) orelse return null;
+        for (try paper.parseCopies(arena, works, hostOf(url).?)) |copy_url| {
+            const remaining = deadline - nowMs(e.io);
+            if (remaining <= 0) return null;
+            const response = e.requestPlain(url, copy_url, @intCast(remaining), .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                continue;
+            };
+            // 本文の代わりに、置き場所の案内の画面が返ることもある。
+            if (!pdf.isPdf(response.content_type, response.body)) {
+                http.freeResponse(e.gpa, response);
+                continue;
+            }
+            if (try e.readCopy(response)) |page| return .{ .page = page, .at = null, .url = copy_url };
+        }
+        return null;
+    }
+
+    /// 公開 API の返事。`arena` のもの。
+    fn readJson(e: *Engine, arena: Allocator, url: []const u8, deadline: i64) Allocator.Error!?[]const u8 {
         const remaining = deadline - nowMs(e.io);
         if (remaining <= 0) return null;
-        // `id_` は、Wayback の飾りのない、保存したときのままの本文。
-        const copy_url = try arena.print("https://web.archive.org/web/{s}id_/{s}", .{ found.time, found.original });
-        var response = e.request(copy_url, @intCast(remaining), .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const response = e.request(url, @intCast(remaining), .{ .accept_header = "application/json" }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        defer http.freeResponse(e.gpa, response);
+        return if (response.status == 200) try arena.dupe(u8, response.body) else null;
+    }
+
+    /// 本文のそろったページだけを返す。断りの画面が写しとして残っていることもある。`response` を引き取る。
+    fn readCopy(e: *Engine, response: types.HttpResponse) Allocator.Error!?Page {
         errdefer http.freeResponse(e.gpa, response);
-        // 相対リンクは、元のサイトのものとして直す。
-        const original = try e.gpa.dupe(u8, found.original);
-        e.gpa.free(response.final_url);
-        response.final_url = original;
         const extracted = extractResponse(e.gpa, response) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ParseFailed => {
@@ -1651,10 +1744,30 @@ const Engine = struct {
             },
         };
         var page = extracted.page(response);
-        if (response.status != 200 or page.extract.defect != .none) {
-            page.deinit(e.gpa);
-            return null;
-        }
+        const decision = judge.decide(.{ .tier = .http, .outcome = .{ .page = .{ .response = page.response, .extract = page.extract } }, .remaining_ms = 0 });
+        if (decision.action == .accept) return page;
+        page.deinit(e.gpa);
+        return null;
+    }
+
+    fn fetchArchived(e: *Engine, arena: Allocator, url: []const u8, timeout_ms: u32) Allocator.Error!?Copy {
+        const deadline = nowMs(e.io) + timeout_ms;
+        const list_url = try arena.print("https://web.archive.org/cdx/search/cdx?url={s}&output=json&fl=timestamp,original&filter=statuscode:200&limit=-1&fastLatest=true", .{try sns.percentEncode(arena, url)});
+        const list = try e.readJson(arena, list_url, nowMs(e.io) + timeout_ms / 2) orelse return null;
+        const found = try lastSnapshot(arena, list) orelse return null;
+        const remaining = deadline - nowMs(e.io);
+        if (remaining <= 0) return null;
+        // `id_` は、Wayback の飾りのない、保存したときのままの本文。
+        const copy_url = try arena.print("https://web.archive.org/web/{s}id_/{s}", .{ found.time, found.original });
+        var response = e.request(copy_url, @intCast(remaining), .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        // 相対リンクは、元のサイトのものとして直す。
+        const original = e.gpa.dupe(u8, found.original) catch |err| {
+            http.freeResponse(e.gpa, response);
+            return err;
+        };
+        e.gpa.free(response.final_url);
+        response.final_url = original;
+        const page = try e.readCopy(response) orelse return null;
         const t = found.time;
         return .{
             .page = page,
@@ -1664,12 +1777,13 @@ const Engine = struct {
     }
 
     /// 頼まれたサイトへの取得。利用者のヘッダ、Cookie、`--state-file` を付ける。
-    fn requestAsUser(e: *Engine, url: []const u8, timeout_ms: u32, clearance: ?cache.ClearanceEntry, options: http.FetchOptions) http.Error!types.HttpResponse {
+    fn requestAsUser(e: *Engine, url: []const u8, timeout_ms: u32, as: Visitor, options: http.FetchOptions) http.Error!types.HttpResponse {
         var jar: ?state.Jar = if (e.session) |s| try s.openJar(url) else null;
         defer if (jar) |*j| e.session.?.closeJar(j);
         var own = options;
-        own.cookie_header = if (clearance) |found| found.cookie_header else null;
-        own.user_agent_override = if (clearance) |found| found.user_agent else null;
+        own.identity = as.identity;
+        own.cookie_header = if (as.clearance) |found| found.cookie_header else null;
+        own.user_agent_override = if (as.clearance) |found| found.user_agent else null;
         own.extra_headers = e.opts.headers;
         own.extra_cookie = e.opts.cookie;
         own.jar = if (jar) |*j| j else null;
@@ -1728,7 +1842,8 @@ const Engine = struct {
     }
 
     fn requestOnce(e: *Engine, public_only: bool, url: []const u8, timeout_ms: u31, options: http.FetchOptions) http.Error!types.HttpResponse {
-        var client = e.clients.take(e.io, public_only) orelse try http.HttpClient.init(e.gpa, .{
+        var client = e.clients.take(e.io, public_only, options.identity) orelse try http.HttpClient.init(e.gpa, .{
+            .identity = options.identity,
             .public_only = public_only,
             .max_body_bytes = (pdf.ExtractOptions{}).max_bytes,
         });
@@ -1910,7 +2025,7 @@ const Subrequests = struct {
     engine: *Engine,
     page_url: []const u8,
     deadline: i64,
-    clearance: ?cache.ClearanceEntry,
+    as: Visitor = .{},
     /// ページが WAF の検査を読み込もうとした。
     met_check: bool = false,
     /// 読まなかった広告と計測。本文を描かないので、足りないものに数えない。
@@ -1920,8 +2035,10 @@ const Subrequests = struct {
         const e = s.engine;
         const remaining = s.deadline - nowMs(e.io);
         if (remaining <= 0) return error.Timeout;
-        if (http.keepsSecrets(s.page_url, url)) return e.requestAsUser(url, @intCast(remaining), s.clearance, options);
-        return e.requestPlain(s.page_url, url, @intCast(remaining), options);
+        if (http.keepsSecrets(s.page_url, url)) return e.requestAsUser(url, @intCast(remaining), s.as, options);
+        var plain = options;
+        plain.identity = s.as.identity;
+        return e.requestPlain(s.page_url, url, @intCast(remaining), plain);
     }
 
     /// `js_dom.FetchCallback`。
@@ -2027,13 +2144,13 @@ const HttpClients = struct {
     idle: [cli.max_concurrency]http.HttpClient = undefined,
     len: usize = 0,
 
-    fn take(s: *HttpClients, io: Io, public_only: bool) ?http.HttpClient {
+    fn take(s: *HttpClients, io: Io, public_only: bool, identity: types.Identity) ?http.HttpClient {
         s.lock.lockUncancelable(io);
         defer s.lock.unlock(io);
         var i = s.len;
         while (i > 0) {
             i -= 1;
-            if (s.idle[i].public_only != public_only) continue;
+            if (s.idle[i].public_only != public_only or s.idle[i].identity != identity) continue;
             const client = s.idle[i];
             s.len -= 1;
             std.mem.copyForwards(http.HttpClient, s.idle[i..s.len], s.idle[i + 1 .. s.len + 1]);
@@ -2319,6 +2436,10 @@ const FakeEngine = struct {
     /// 消えたページの写し。
     archived: ?[]const u8 = null,
     calls: usize = 0,
+    /// あれば、ほかの名乗りの HTTP 段は 403 を受け取る。
+    welcome: ?types.Identity = null,
+    /// 最後の HTTP 段の名乗り。
+    identity: ?types.Identity = null,
     /// 最後の HTTP 段が Cookie を受け取ったか。
     replayed: bool = false,
     /// 最後のブラウザ段が、検査を通った証しを頼まれたか。
@@ -2345,11 +2466,14 @@ const FakeEngine = struct {
 
     fn fetch(e: *FakeEngine, tier: types.Tier, url: []const u8, _: u32, passes: Passes) Allocator.Error!Fetched {
         e.calls += 1;
-        if (tier == .http) e.replayed = passes.replay != null;
+        if (tier == .http) {
+            e.replayed = passes.as.clearance != null;
+            e.identity = passes.as.identity;
+        }
         if (tier.atLeast(.browser)) e.collected = passes.collect;
         const gpa = testing.allocator;
         const reply = switch (tier) {
-            .http => e.http,
+            .http => if (e.welcome != null and e.welcome != passes.as.identity) @as(?Reply, .{ .page = .{ .status = 403, .body = "denied" } }) else e.http,
             .js => e.js,
             .browser => e.browser,
             .headed => e.headed,
@@ -2395,15 +2519,15 @@ const FakeEngine = struct {
         return .{ .page = .{ .response = try snsResponse(testing.allocator, page_url), .extract = found } };
     }
 
-    fn fetchArchived(e: *FakeEngine, _: Allocator, url: []const u8, _: u32) Allocator.Error!?Archived {
+    fn fetchCopy(e: *FakeEngine, _: Allocator, url: []const u8, _: u32) Allocator.Error!?Copy {
         e.calls += 1;
         e.http = .{ .page = .{ .body = e.archived orelse return null } };
         const fetched = try e.fetch(.http, url, 0, .{});
         return .{ .page = fetched.page, .at = "2020-01-02T03:04:05Z", .url = "https://web.archive.org/web/20200102030405/" ++ test_url };
     }
 
-    fn runScripts(e: *FakeEngine, shell: Page, timeout_ms: u32, clearance: ?cache.ClearanceEntry) Allocator.Error!Fetched {
-        return e.fetch(.js, shell.response.final_url, timeout_ms, .{ .replay = clearance });
+    fn runScripts(e: *FakeEngine, shell: Page, timeout_ms: u32, as: Visitor) Allocator.Error!Fetched {
+        return e.fetch(.js, shell.response.final_url, timeout_ms, .{ .as = as });
     }
 };
 
@@ -2496,7 +2620,8 @@ test "ブラウザ段でも拒否されたら headed 段へ上がる" {
     const report = try f.run(.{ .url = test_url });
     try testing.expect(report.ok());
     try testing.expectEqual(types.Tier.headed, report.tier.?);
-    try testing.expectEqual(@as(usize, 3), report.attempts.len);
+    // 3 つの名乗りと、2 つのブラウザの段。
+    try testing.expectEqual(@as(usize, 5), report.attempts.len);
 }
 
 test "検査を通ったから認めた短いページは、Cookie だけを残す" {
@@ -2508,13 +2633,12 @@ test "検査を通ったから認めた短いページは、Cookie だけを残�
     for (1..3) |run| {
         const report = try f.run(.{ .url = test_url });
         try testing.expectEqual(types.CacheSource.live, report.source.?);
-        try testing.expectEqual(types.FailKind.none, report.attempts[1].defect);
-        try testing.expectEqual(run * 2, f.engine.calls);
+        try testing.expectEqual(types.FailKind.none, report.attempts[3].defect);
+        try testing.expectEqual(run * 4, f.engine.calls);
     }
     try testing.expectEqual(null, try f.store.preferredTier("example.com", now));
     var kept = (try f.store.getClearance(testing.allocator, "example.com", now)).?;
     kept.deinit(testing.allocator);
-    try testing.expect(f.engine.replayed);
     // ブラウザが描いたのと同じ短い本文が HTTP で届けば、Chrome は要らない。1 文字でも違えば確かめ直す。
     f.engine.http = .{ .page = .{ .body = "<p>You passed</p>" } };
     try testing.expectEqual(types.Tier.http, (try f.run(.{ .url = test_url })).tier.?);
@@ -2534,7 +2658,7 @@ test "段を指定するとほかの段へ上がらず、--public-only だけな
     f.engine.browser = .{ .page = .{ .body = article } };
     const fixed = try f.run(.{ .url = test_url, .tier = .http });
     try testing.expectEqual(cli.ErrorKind.blocked, fixed.error_kind.?);
-    try testing.expectEqual(@as(usize, 1), fixed.attempts.len);
+    for (fixed.attempts) |attempt| try testing.expectEqual(types.Tier.http, attempt.tier);
     for ([_]?types.Tier{ null, .browser }) |tier| {
         const report = try f.run(.{ .url = test_url, .tier = tier, .public_only = true, .max_age = .refetch });
         try testing.expect(report.ok());
@@ -2647,13 +2771,34 @@ test "Cookie が拒否され続けるホストでは、3 回で HTTP の再送�
     for (0..cache.max_consecutive_refusals) |_| {
         try putTestClearance(&f);
         const report = try f.run(.{ .url = test_url, .max_age = .refetch });
-        try testing.expectEqual(@as(usize, 2), report.attempts.len);
-        try testing.expect(f.engine.replayed);
+        // 証しを付けた Chrome、証しのないほかの名乗り、Chrome の本体。
+        try testing.expectEqual(@as(usize, 4), report.attempts.len);
+        try testing.expect(!f.engine.replayed);
     }
     try putTestClearance(&f);
     const rested = try f.run(.{ .url = test_url, .max_age = .refetch });
     try testing.expectEqual(@as(usize, 1), rested.attempts.len);
     try testing.expectEqual(types.Tier.browser, rested.tier.?);
+}
+
+test "断られたら Chrome を起動する前に名乗りを替え、次からは効いた名乗りで始める" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    f.engine.http = .{ .page = .{ .body = article } };
+    f.engine.welcome = .safari_ios;
+    const report = try f.run(.{ .url = test_url, .max_age = .refetch });
+    try testing.expectEqual(types.Tier.http, report.tier.?);
+    const expected = [_]types.Identity{ .chrome, .firefox, .safari_ios };
+    for (expected, report.attempts) |identity, attempt| try testing.expectEqual(identity, attempt.identity.?);
+    try testing.expectEqual(1, (try f.run(.{ .url = test_url, .max_age = .refetch })).attempts.len);
+    // 効かなくなれば、残りの名乗りを試して覚え直す。
+    f.engine.welcome = .chrome;
+    try testing.expectEqual(2, (try f.run(.{ .url = test_url, .max_age = .refetch })).attempts.len);
+    try testing.expectEqual(types.Identity.chrome, (try f.store.preferredIdentity("example.com", unixNow(testing.io))).?);
+    // 送信はやり直さない。利用者の User-Agent は、ほかのブラウザの特徴と混ぜない。
+    f.engine.welcome = .firefox;
+    try testing.expectEqual(1, (try f.call(null, .{ .url = test_url, .tier = .http, .post = "a=1" })).attempts.len);
+    try testing.expectEqual(1, (try f.call(null, .{ .url = test_url, .tier = .http, .headers = &.{"User-Agent: mine"} })).attempts.len);
 }
 
 test "Cookie の再送が 429 を受けても Cookie を捨てず、少し休むだけにする" {
@@ -2946,12 +3091,12 @@ test "--archive-fallback は、消えたページの写しを日付付きで返�
         try cli.writeReport(&out.writer, &err.writer, .{}, report);
         try testing.expect(std.mem.startsWith(u8, out.written(), "> 注意: 元のページは取得できません。2020-01-02T03:04:05Z"));
     }
-    // 拒否されただけのページは、消えていない。
+    // 断られたページや届かなかったページも、写しから読む。
     for ([_]FakeEngine.Reply{ .{ .page = .{ .status = 403, .body = "denied" } }, .{ .failed = .timeout } }) |reply| {
         f.engine.http = reply;
         f.engine.browser = reply;
         f.engine.headed = reply;
-        try testing.expect(!(try f.run(opts)).ok());
+        try testing.expectEqual(types.CacheSource.archive, (try f.run(opts)).source.?);
     }
     f.engine.http = missing;
     f.engine.archived = null;
@@ -3937,7 +4082,7 @@ test "Cookie を書いて読み直すだけの検査は、Chrome なしで越え
     defer engine.deinit();
     var shell = try engine.fetch(.http, try web.url(arena.allocator(), "/"), 5_000, .{});
     defer shell.page.deinit(gpa);
-    var again = try engine.runScripts(shell.page, 5_000, null);
+    var again = try engine.runScripts(shell.page, 5_000, .{});
     defer if (again == .page) again.page.deinit(gpa);
     // 読み直しは 1 回だけで、そのページのスクリプトはもう動かさない。
     try testing.expectEqual(2, std.mem.count(u8, web.log.items, "GET / "));
@@ -4021,7 +4166,7 @@ test "ページのスクリプトは、ほかのホストの内部アドレス�
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const url = try inner.url(arena.allocator(), "/secret");
-    var subrequests: Subrequests = .{ .engine = &engine, .page_url = "https://example.com/", .deadline = nowMs(testing.io) + 5_000, .clearance = null };
+    var subrequests: Subrequests = .{ .engine = &engine, .page_url = "https://example.com/", .deadline = nowMs(testing.io) + 5_000 };
     try testing.expectError(error.BlockedAddress, Subrequests.answer(&subrequests, arena.allocator(), "GET", url, null));
     // `--allow-private` のプロキシでも、URL で分かる内部アドレスは断る。
     engine.opts.proxies = &.{"http://127.0.0.1:1"};

@@ -43,16 +43,31 @@ pub const Error = error{
 
 const default_connect_timeout_ms = 10_000;
 
-/// 同梱の libcurl-impersonate が持つ中で最も新しい Chrome。TLS と HTTP/2 の特徴も既定ヘッダもこれで決まる。
-const default_profile = "chrome154:yes";
-/// `default_profile` が送る User-Agent。ページの `navigator.userAgent` を作る側は、これに合わせる。
+/// 同梱の libcurl-impersonate が持つ中で最も新しい版の名前。TLS と HTTP/2 の特徴も既定ヘッダもこれで決まる。
+/// 2026-12-27 に、Chrome を断った Reuters は Firefox に、ZOZO とユニクロは iPhone の Safari に答えた。
+fn profileOf(identity: types.Identity) [:0]const u8 {
+    return switch (identity) {
+        .chrome => "chrome154:yes",
+        .firefox => "firefox160:yes",
+        .safari_ios => "safari270_ios:yes",
+    };
+}
+
+/// `profileOf` が送る User-Agent。ページの `navigator.userAgent` を作る側は、これに合わせる。
+pub fn userAgentOf(identity: types.Identity) [:0]const u8 {
+    return switch (identity) {
+        .chrome => default_user_agent,
+        .firefox => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0",
+        .safari_ios => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+    };
+}
+
 pub const default_user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
 /// 本文がこれを超えたら、上限までの場所を一度に取る。
 const large_body = 1024 * 1024;
 
 pub const Options = struct {
-    /// `名前[:yes|no]`。`yes` は Chrome の既定ヘッダも送る。`HttpClient` より長く生きること。
-    impersonate: [:0]const u8 = default_profile,
+    identity: types.Identity = .chrome,
     /// 内部アドレスへの接続を、名前解決した後の IP で拒否する。
     public_only: bool = true,
     connect_timeout_ms: u31 = default_connect_timeout_ms,
@@ -64,6 +79,8 @@ pub const Options = struct {
 };
 
 pub const FetchOptions = struct {
+    /// 前の取得と違えば、接続も TLS セッションも Cookie も引き継がない。
+    identity: types.Identity = .chrome,
     /// `a=1; b=2` の形。別ホストへのリダイレクトには送られない。
     /// 秘密情報なので、ログやエラーに出さないこと。
     cookie_header: ?[]const u8 = null,
@@ -154,7 +171,7 @@ pub const HttpClient = struct {
     handle: *c.CURL,
     /// プロキシの応答に期限を付けた取得の接続を持つ。期限のない取得の接続は `handle` が持つ。
     multi: ?*Multi = null,
-    impersonate: [:0]const u8,
+    identity: types.Identity,
     public_only: bool,
     connect_timeout_ms: u31,
     timeout_ms: u31,
@@ -172,7 +189,7 @@ pub const HttpClient = struct {
         var self: HttpClient = .{
             .gpa = gpa,
             .handle = undefined,
-            .impersonate = options.impersonate,
+            .identity = options.identity,
             .public_only = options.public_only,
             .connect_timeout_ms = options.connect_timeout_ms,
             .timeout_ms = options.timeout_ms,
@@ -189,7 +206,7 @@ pub const HttpClient = struct {
         errdefer c.curl_easy_cleanup(handle);
 
         // impersonate は他の設定を上書きするので最初に置く。
-        try set(handle, c.OPT_IMPERSONATE, self.impersonate.ptr);
+        try set(handle, c.OPT_IMPERSONATE, profileOf(self.identity).ptr);
         try set(handle, c.OPT_ACCEPT_ENCODING, @as([*:0]const u8, ""));
         try set(handle, c.OPT_FOLLOWLOCATION, c.FOLLOW_SAFE);
         try set(handle, c.OPT_MAXREDIRS, @as(c_long, self.max_redirects));
@@ -285,6 +302,10 @@ pub const HttpClient = struct {
         var lines: HeaderLines = try .init(self.gpa, options.extra_headers, accept_value, hints, posting);
         defer lines.deinit(self.gpa);
 
+        if (options.identity != self.identity) {
+            self.identity = options.identity;
+            try self.replaceHandle(null, direct_route);
+        }
         try self.useRoute(options.proxy);
         if (options.jar) |jar| {
             for (jar.sent) |cookie| try self.importCookie(cookie);
@@ -1063,6 +1084,22 @@ test "本文・ヘッダ・メタ情報を集め、Chrome 154 として名乗る
     try testing.expect(std.mem.find(u8, server.request, "h2c") == null);
 }
 
+test "名乗りごとに違う User-Agent を送り、替えたら Cookie を引き継がない" {
+    const answer = "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: seen=1\r\nContent-Length: 2\r\n\r\nok";
+    var client: HttpClient = try .init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    inline for (comptime std.meta.tags(types.Identity)) |identity| {
+        var server: TestServer = undefined;
+        try server.start(&.{answer});
+        defer server.stop();
+        var url_buffer: [64]u8 = undefined;
+        freeResponse(testing.allocator, try client.fetch(server.url(&url_buffer, "/"), .{ .identity = identity }));
+        errdefer std.debug.print("{s}\n", .{server.request});
+        try testing.expect(std.ascii.findIgnoreCase(server.request, "User-Agent: " ++ comptime userAgentOf(identity)) != null);
+        try testing.expect(std.ascii.findIgnoreCase(server.request, "\r\nCookie:") == null);
+    }
+}
+
 test "リダイレクトに従い、最後の応答だけを返し、途中の Cookie を引き継ぐ" {
     var server: TestServer = undefined;
     try server.start(&.{
@@ -1381,7 +1418,6 @@ test "不正な入力を拒否する" {
         try testing.expectError(error.InvalidHeader, client.fetch("http://example.com/", .{ .user_agent_override = bad }));
         try testing.expectError(error.InvalidHeader, client.fetch("http://example.com/", .{ .accept_header = bad }));
     }
-    try testing.expectError(error.CurlSetup, HttpClient.init(testing.allocator, .{ .impersonate = "chrome9999:yes" }));
 }
 
 const ok_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";

@@ -155,6 +155,11 @@ pub const CacheStore = struct {
             \\  updated_at INTEGER NOT NULL,
             \\  consecutive_failures INTEGER NOT NULL DEFAULT 0
             \\) WITHOUT ROWID;
+            \\CREATE TABLE IF NOT EXISTS host_identities (
+            \\  host TEXT PRIMARY KEY COLLATE NOCASE,
+            \\  identity TEXT NOT NULL,
+            \\  updated_at INTEGER NOT NULL
+            \\) WITHOUT ROWID;
             \\CREATE TABLE IF NOT EXISTS host_clearance (
             \\  host TEXT PRIMARY KEY COLLATE NOCASE,
             \\  cookie_header TEXT NOT NULL,
@@ -262,6 +267,25 @@ pub const CacheStore = struct {
         try q.bindText(2, @tagName(tier));
         try q.bindInt(3, now);
         try q.bindInt(4, now -| host_tier_ttl_secs);
+        try q.run();
+    }
+
+    /// このホストが HTTP で答えた名乗り。覚えがなければ null。
+    pub fn preferredIdentity(store: CacheStore, host: []const u8, now: i64) Error!?types.Identity {
+        const q = try Query.init(store.db, "SELECT identity FROM host_identities WHERE host = ?1 AND updated_at > ?2");
+        defer q.deinit();
+        try q.bindText(1, host);
+        try q.bindInt(2, now -| host_tier_ttl_secs);
+        if (!try q.next()) return null;
+        return std.meta.stringToEnum(types.Identity, q.text(0));
+    }
+
+    pub fn recordIdentity(store: CacheStore, host: []const u8, identity: types.Identity, now: i64) Error!void {
+        const q = try Query.init(store.db, "INSERT OR REPLACE INTO host_identities (host, identity, updated_at) VALUES (?1, ?2, ?3)");
+        defer q.deinit();
+        try q.bindText(1, host);
+        try q.bindText(2, @tagName(identity));
+        try q.bindInt(3, now);
         try q.run();
     }
 

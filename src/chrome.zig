@@ -938,7 +938,7 @@ fn challengeBudgetMs(verdict: waf.Verdict) i64 {
         .automatic => switch (verdict.vendor) {
             .cloudflare => 30_000,
             .datadome, .perimeterx, .aws_waf => 15_000,
-            .akamai, .incapsula, .vercel => 12_000,
+            .akamai, .incapsula, .vercel, .anubis => 12_000,
             .google, .none => 0,
         },
     };

@@ -28,8 +28,15 @@ pub const CacheSource = enum {
     live,
     cached,
     stale_cache,
-    /// The page is gone; this is a copy that a web archive kept.
+    /// The page did not come; this is a copy that a web archive kept.
     archive,
+    /// The publisher did not hand out the paper; this is the full text from a place that anyone may read.
+    open_copy,
+
+    /// The text does not come from the requested address.
+    pub fn isElsewhere(source: CacheSource) bool {
+        return source == .archive or source == .open_copy;
+    }
 };
 
 pub const WafVendor = enum {
@@ -41,6 +48,7 @@ pub const WafVendor = enum {
     aws_waf,
     incapsula,
     vercel,
+    anubis,
     google,
 };
 
@@ -82,8 +90,14 @@ pub const ExtractResult = struct {
     defect: FailKind,
 };
 
+/// The browser that the `http` tier passes itself off as: TLS, HTTP/2 and default headers. Sites judge
+/// them differently, so one that refuses the first often answers the next. Tried in this order.
+pub const Identity = enum { chrome, firefox, safari_ios };
+
 pub const Attempt = struct {
     tier: Tier,
+    /// Null for a tier that is a browser itself.
+    identity: ?Identity = null,
     /// 0 when no response arrived.
     status: u16,
     elapsed_ms: u64,

@@ -69,8 +69,9 @@ pub const usage =
     \\                         ファイルのトークンを、このホストへの https の要求にだけ付ける。何度でも書ける
     \\                         中身はトークンだけか「名前: 値」。本人だけが読めるファイル(chmod 600)に限る
     \\                         そのホストは HTTP の段だけで取り、キャッシュしない
-    \\  --archive-fallback     消えたページ(404、410、名前を引けない、つながらない)を、Wayback Machine の
-    \\                         最後の写しから読む。URL を archive.org に送る。写しの日付を必ず付ける
+    \\  --archive-fallback     消えたページと断られたページを、Wayback Machine の最後の写しから読む。論文なら、
+    \\                         先に公開版の全文を探す。URL を archive.org、openalex.org、crossref.org に送る。
+    \\                         写しの日付か、読んだ場所を必ず付ける
     \\  --no-js                ページのスクリプトを、ブラウザを使わずに実行する段を飛ばす
     \\  --no-daemon            常駐している Chrome を使わず、取得のたびに起動する
     \\
@@ -753,8 +754,9 @@ pub const Report = struct {
     tables: ?[]const query.Table = null,
     /// `--format html` を指定したときだけ入る、届いたままの HTML。
     html: ?[]const u8 = null,
-    /// `source` が `archive` のときだけ入る、写しの日時(ISO 8601)と、それを人が見る URL。
+    /// `source` が `archive` のときの写しの日時(ISO 8601)。
     archived_at: ?[]const u8 = null,
+    /// `source` が `archive` か `open_copy` のときの、本文を読んだ場所。
     archive_url: ?[]const u8 = null,
     /// `--stdin` に検索結果の JSONL を渡したときだけ入る、検索元の順位や抜粋。
     search: ?SearchMeta = null,
@@ -929,7 +931,7 @@ pub const Ledger = struct {
 
     /// 取り直しても同じ結果になるものだけを、済んだことにする。
     fn settles(report: Report) bool {
-        if (report.ok()) return report.error_kind == null or report.source == .archive;
+        if (report.ok()) return report.error_kind == null or report.source.?.isElsewhere();
         return !report.retryable() and switch (report.error_kind orelse .internal) {
             .http_error, .invalid_url, .unsupported_type, .section_not_found, .no_tables, .select_no_match => true,
             else => false,
@@ -1127,9 +1129,11 @@ pub fn writeReport(stdout: *Writer, stderr: *Writer, style: Style, report: Repor
         return;
     }
     // stdout だけを読む相手にも、いまのページではないと分かるようにする。
-    if (report.source == .archive and style.format != .html) try stdout.print("{s}注意: 元のページは取得できません。{s} に保存された写しです: {s}\n\n", .{
-        if (style.format == .md) "> " else "", report.archived_at orelse "", report.archive_url orelse "",
-    });
+    if (report.source != null and report.source.?.isElsewhere() and style.format != .html) {
+        try stdout.writeAll(if (style.format == .md) "> 注意: 元のページは取得できません。" else "注意: 元のページは取得できません。");
+        if (report.archived_at) |at| try stdout.print("{s} に保存された写しです", .{at}) else try stdout.writeAll("別の場所で公開されている全文です");
+        try stdout.print(": {s}\n\n", .{report.archive_url orelse ""});
+    }
     if (report.source == .stale_cache) try stderr.writeAll("注意: 取得に失敗したため、期限切れのキャッシュを返します\n") else if (report.error_message) |message| try stderr.print("注意: {s}\n", .{message});
     if (report.query_matched == false) try stderr.writeAll("注意: 語に一致する節がないため、ページの先頭を返します\n");
     if (report.truncated) try stderr.writeAll("注意: 文字数の上限のため、本文を途中までにしました\n");
@@ -1347,6 +1351,8 @@ pub fn writeJsonLine(out: *Writer, style: Style, report: Report) Writer.Error!vo
             try js.beginObject();
             try js.objectField("tier");
             try js.write(attempt.tier);
+            try js.objectField("identity");
+            try js.write(attempt.identity);
             try js.objectField("status");
             try js.write(if (attempt.status == 0) null else @as(?u16, attempt.status));
             try js.objectField("elapsed_ms");
@@ -2086,7 +2092,7 @@ test "成功の JSON" {
     defer output.deinit();
     try testing.expectEqualStrings("", output.err.written());
     try testing.expectEqualStrings(
-        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null}
+        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","identity":null,"status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","identity":null,"status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null}
         \\
     , output.out.written());
 }

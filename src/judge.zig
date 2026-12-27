@@ -49,6 +49,8 @@ pub const Input = struct {
     remaining_ms: u64,
     /// The page came over HTTP with scripts that the `js` tier may run.
     scripts_runnable: bool = false,
+    /// The `http` tier can ask again as another browser.
+    identity_left: bool = false,
     /// False when no display can be used.
     headed_available: bool = true,
 };
@@ -57,6 +59,8 @@ pub const Failure = struct { kind: FailKind, vendor: WafVendor = .none };
 
 pub const Action = union(enum) {
     accept,
+    /// Ask over HTTP again as another browser. It costs a round trip, a real browser costs seconds.
+    change_identity,
     escalate_js,
     escalate_browser,
     escalate_headed,
@@ -121,10 +125,9 @@ pub fn decide(in: Input) Decision {
     else if (found.rate_limited)
         .{ .fail = .{ .kind = found.kind, .vendor = found.vendor } }
     else switch (nextTier(in, found) orelse .http) {
-        .http => .{ .fail = .{ .kind = found.kind, .vendor = found.vendor } },
+        .http => if (mayChangeIdentity(in, found)) .change_identity else .{ .fail = .{ .kind = found.kind, .vendor = found.vendor } },
         .js => .escalate_js,
-        .browser => .escalate_browser,
-        .headed => .escalate_headed,
+        .browser, .headed => |tier| if (mayChangeIdentity(in, found)) .change_identity else if (tier == .browser) .escalate_browser else .escalate_headed,
     };
     return .{
         .action = action,
@@ -237,9 +240,9 @@ fn assess(in: Input) Finding {
         .vendor = verdict.vendor,
         .retry = switch (verdict.challenge) {
             .automatic => true,
-            // A real browser is often not asked at all. Once one was, nobody
-            // is there to answer.
-            .interactive => in.tier == .http,
+            // A real browser is often not asked at all, one with a window less often still. Once
+            // that was asked too, nobody is there to answer.
+            .interactive => in.tier != .headed,
             .unsolvable => false,
         },
         .automatic_check = verdict.challenge == .automatic and !verdict.vendor_only,
@@ -249,8 +252,11 @@ fn assess(in: Input) Finding {
         407, 451 => return .{ .kind = .blocked, .retry = false },
         // Some sites refuse robots with a 503 that names no vendor.
         503 => return .{ .kind = .http_error },
-        404, 410, 500...502, 504...599 => return .{ .kind = .http_error, .retry = false },
-        400, 402, 403, 405, 406, 408, 409, 411...428, 430...450, 452...499, 999 => return .{ .kind = .blocked, .retry = !forbidsAutomation(page.extract.markdown) },
+        // Cloudflare uses it for a server that is down, and says so. Another shield sends nothing but the script
+        // that sets its cookie.
+        521 => return if (page.extract.text_len == 0) .{ .kind = .blocked, .automatic_check = true } else .{ .kind = .http_error, .retry = false },
+        404, 410, 500...502, 504...520, 522...599 => return .{ .kind = .http_error, .retry = false },
+        400, 402, 403, 405, 406, 408, 409, 411...428, 430...450, 452...499, 999 => return .{ .kind = .blocked },
         else => {},
     }
     // No stronger tier has an account, or may agree in the reader's place.
@@ -299,19 +305,6 @@ fn assess(in: Input) Finding {
             else => true,
         },
     };
-}
-
-/// Whether a refusal says that programs may read the site only with permission. That is the owner's
-/// decision and not a check that a browser could pass, so no other tier asks again.
-fn forbidsAutomation(refused: []const u8) bool {
-    const text = refused[0..@min(refused.len, 4 * max_notice_chars)];
-    const about_programs = for ([_][]const u8{ "automated", "automatisiert", "自動化された", "自動的な", "自動取得", "自動アクセス" }) |word| {
-        if (std.ascii.findIgnoreCase(text, word) != null) break true;
-    } else false;
-    if (!about_programs) return false;
-    return for ([_][]const u8{ "permission", "consent", "authorization", "authorisation", "zustimmung", "erlaubnis", "genehmigung", "許可", "許諾", "同意" }) |word| {
-        if (std.ascii.findIgnoreCase(text, word) != null) break true;
-    } else false;
 }
 
 pub const Gate = enum { login, consent };
@@ -646,14 +639,19 @@ const notices = [_][]const u8{
 /// These words count only at the start of a line.
 const notice_starts = [_][]const u8{ "loading", "now loading", "initializing", "403", "404", "cargando", "chargement", "wird geladen", "carregando" };
 
+fn mayChangeIdentity(in: Input, found: Finding) bool {
+    if (!in.identity_left or in.tier.atLeast(.browser) or in.remaining_ms < min_http_ms) return false;
+    return found.kind == .blocked or (found.kind == .http_error and found.retry);
+}
+
 /// The cheapest untried tier that can help and fits the budget.
 fn nextTier(in: Input, found: Finding) ?Tier {
     if (!found.retry or tried(in, .headed)) return null;
     if (in.tier == .http and in.scripts_runnable and in.remaining_ms >= min_js_ms and in.outcome == .page) {
         const may_draw = switch (in.outcome.page.response.status) {
-            200 => found.kind == .thin or found.kind == .empty,
+            200 => found.kind == .thin or found.kind == .empty or found.automatic_check,
             // A host that is known to need a browser has already shown that its check does.
-            202, 403 => found.automatic_check and !@as(Tier, in.learned orelse .http).atLeast(.browser),
+            202, 403, 521 => found.automatic_check and !@as(Tier, in.learned orelse .http).atLeast(.browser),
             else => false,
         };
         if (may_draw and in.outcome.page.response.body.len > 0) return .js;
@@ -664,30 +662,11 @@ fn nextTier(in: Input, found: Finding) ?Tier {
         .blocked, .empty, .http_error => true,
         .none, .needs_login, .thin, .timeout, .network_error, .invalid_url, .unsupported_type => false,
     };
-    const headed_ok = headed_helps and in.headed_available and in.remaining_ms >= min_headed_ms and !isHopeless(in, found);
+    const headed_ok = headed_helps and in.headed_available and in.remaining_ms >= min_headed_ms;
 
     if (found.kind == .blocked and in.learned == .headed and headed_ok) return .headed;
     if (!tried(in, .browser)) return if (in.remaining_ms >= min_browser_ms) .browser else null;
     return if (headed_ok) .headed else null;
-}
-
-/// Whether two refusals already show that a headed browser would be refused as well.
-fn isHopeless(in: Input, found: Finding) bool {
-    if (in.tier != .browser or found.kind != .blocked or found.vendor == .none or in.outcome != .page or
-        !isRefusal(in.outcome.page.response.status)) return false;
-    // The `js` tier sends no request for the page, so what it reports is not a second refusal.
-    const first = for (in.attempts) |a| {
-        if (a.tier == .http and isRefusal(a.status) and a.waf_vendor != .none) break a.waf_vendor;
-    } else return false;
-    // Past the check of one vendor, the browser was refused by another.
-    if (first != found.vendor) return true;
-    // Cloudflare has let a headed browser in right after it refused HTTP and a headless one.
-    return found.vendor != .cloudflare;
-}
-
-/// DataDome refuses with either status.
-fn isRefusal(status: u16) bool {
-    return status == 401 or status == 403;
 }
 
 fn wasBlocked(attempts: []const Attempt) bool {
@@ -791,8 +770,11 @@ test "scripts are run without a browser first, and a browser follows when that i
     in.remaining_ms = 20_000;
     in.outcome = pageOutcome(403, shell, .empty);
     try testing.expectEqual(Action.escalate_browser, decide(in).action);
-    in.outcome = pageOutcome(200, cf_page, .empty);
-    try testing.expectEqual(Action.escalate_browser, decide(in).action);
+    // Some shields send their check, or the script that sets their cookie, with an odd status.
+    for ([_]u16{ 200, 521 }) |status| {
+        in.outcome = pageOutcome(status, cf_page, .empty);
+        try testing.expectEqual(Action.escalate_js, decide(in).action);
+    }
     in.outcome = pageOutcome(200, shell, .none);
     try testing.expectEqual(Action.accept, decide(in).action);
 
@@ -819,11 +801,11 @@ test "scripts are run without a browser first, and a browser follows when that i
     try testing.expectEqual(Tier.http, startTier(.js, true));
 }
 
-test "a CAPTCHA seen by a real browser ends the run" {
+test "a CAPTCHA seen by a browser with a window ends the run" {
     const over_http = decide(.{ .tier = .http, .outcome = pageOutcome(403, px_page, .none), .remaining_ms = 20_000 });
     try testing.expectEqual(Action.escalate_browser, over_http.action);
-    const in_browser = decide(.{ .tier = .browser, .outcome = pageOutcome(403, px_page, .none), .attempts = &.{previous(.http)}, .remaining_ms = 20_000 });
-    try testing.expectEqual(Action{ .fail = .{ .kind = .blocked, .vendor = .perimeterx } }, in_browser.action);
+    const shown = decide(.{ .tier = .headed, .outcome = pageOutcome(403, px_page, .none), .attempts = &.{ previous(.http), previous(.browser) }, .remaining_ms = 20_000 });
+    try testing.expectEqual(Action{ .fail = .{ .kind = .blocked, .vendor = .perimeterx } }, shown.action);
 }
 
 test "an unsolvable block ends the run at the first tier" {
@@ -1209,34 +1191,16 @@ test "an automatic check is given to the page's own scripts first" {
     }
 }
 
-test "a headed browser is not started after a refusal that it cannot lift" {
+test "a refused headless browser is always followed by one with a window" {
     const dd_page = "<script>var dd={'rt':'i','host':'geo.captcha-delivery.com'}</script>";
     const akamai_page = "<div id=\"sec-if-cpt-container\"></div>";
-    const from_js = refusal(.js, 0, .cloudflare);
-    for ([_]struct { []const Attempt, []const u8, bool }{
-        // Two vendors: G2 asked first with DataDome, then with Cloudflare.
-        .{ &.{refusal(.http, 403, .datadome)}, cf_page, false },
-        .{ &.{ refusal(.http, 403, .datadome), refusal(.js, 0, .datadome) }, cf_page, false },
-        .{ &.{refusal(.http, 403, .akamai)}, akamai_page, false },
-        .{ &.{refusal(.http, 401, .datadome)}, dd_page, false },
-        .{ &.{refusal(.http, 403, .cloudflare)}, cf_page, true },
-        // Not refused twice.
-        .{ &.{}, akamai_page, true },
-        .{ &.{refusal(.http, 403, .none)}, akamai_page, true },
-        .{ &.{from_js}, akamai_page, true },
-        .{ &.{refusal(.http, 429, .akamai)}, akamai_page, true },
-    }) |case| {
-        const attempts, const body, const headed = case;
-        errdefer std.debug.print("{any} {s}\n", .{ attempts, body });
-        for ([_]u16{ 401, 403 }) |status| {
-            const d = decide(.{ .tier = .browser, .outcome = pageOutcome(status, body, .none), .attempts = attempts, .remaining_ms = 20_000 });
-            try testing.expectEqual(headed, d.action == .escalate_headed);
-            try testing.expect(headed or d.action == .fail);
+    const wants_a_click = "<script>window._cf_chl_opt = {cType: 'interactive'}</script>";
+    for ([_][]const u8{ cf_page, dd_page, akamai_page, wants_a_click, px_page }) |body| {
+        for ([_]WafVendor{ .none, .datadome, .akamai, .cloudflare }) |first| {
+            const d = decide(.{ .tier = .browser, .outcome = pageOutcome(403, body, .none), .attempts = &.{refusal(.http, 403, first)}, .remaining_ms = 20_000 });
+            try testing.expectEqual(Action.escalate_headed, d.action);
         }
     }
-    const always_a_click = "<script>window._cf_chl_opt = {cType: 'interactive'}</script>";
-    const d = decide(.{ .tier = .http, .outcome = pageOutcome(403, always_a_click, .none), .scripts_runnable = true, .remaining_ms = 20_000 });
-    try testing.expectEqual(Action{ .fail = .{ .kind = .blocked, .vendor = .cloudflare } }, d.action);
 }
 
 test "every reachable state obeys the rules and ends" {
@@ -1293,6 +1257,7 @@ fn explore(attempts: *[max_attempts]Attempt, used: usize, base: Input, outcomes:
         if (d.attempt.defect == .http_error and d.attempt.status != 503) try testing.expect(d.action == .fail);
         const next: Tier = switch (d.action) {
             .accept => continue,
+            .change_identity => unreachable, // No case here has an identity left.
             .fail => |f| {
                 try testing.expectEqual(d.attempt.defect, f.kind);
                 continue;
@@ -1352,20 +1317,29 @@ test "a page that only says the site is busy is not the page" {
     try testing.expect(decide(.{ .tier = .js, .outcome = outcome, .remaining_ms = 30_000 }).action != .accept);
 }
 
-test "a site that forbids programs is asked only once" {
-    const cases = [_]struct { []const u8, Action }{
-        .{ "# Ihre Anfrage wurde blockiert.\n\nDie Inhalte dürfen ohne vorherige Zustimmung nicht automatisiert abgerufen werden.", .{ .fail = .{ .kind = .blocked } } },
-        .{ "Automated access to this site requires our prior written permission.", .{ .fail = .{ .kind = .blocked } } },
-        .{ "許可のない自動取得はお断りしています。", .{ .fail = .{ .kind = .blocked } } },
-        // Only a suspicion. A browser is often let in.
-        .{ "Our systems have detected automated traffic from your network.", .escalate_browser },
-        .{ "You don't have permission to access this page.", .escalate_browser },
-    };
-    for (cases) |case| {
-        var outcome = pageOutcome(403, "", .none);
-        outcome.page.extract.markdown = case[0];
-        try testing.expectEqual(case[1], decide(.{ .tier = .http, .outcome = outcome, .remaining_ms = 30_000 }).action);
+test "a refusal is answered as another browser before a real one is started" {
+    var in: Input = .{ .tier = .http, .outcome = pageOutcome(403, "", .none), .identity_left = true, .remaining_ms = 30_000 };
+    try testing.expectEqual(Action.change_identity, decide(in).action);
+    // Whatever the refusal says and whoever sends it.
+    in.outcome.page.extract.markdown = "Automated access to this site requires our prior written permission.";
+    try testing.expectEqual(Action.change_identity, decide(in).action);
+    in.outcome = pageOutcome(429, "<form action=\"/sorry/index\"></form>", .none);
+    try testing.expectEqual(Action.change_identity, decide(in).action);
+    in.outcome = pageOutcome(503, "", .none);
+    try testing.expectEqual(Action.change_identity, decide(in).action);
+    // The page's own scripts are cheaper still.
+    in.outcome = pageOutcome(403, cf_page, .none);
+    in.scripts_runnable = true;
+    try testing.expectEqual(Action.escalate_js, decide(in).action);
+    in.tier = .js;
+    in.outcome = .{ .failed = .{ .kind = .none, .elapsed_ms = 5 } };
+    in.attempts = &.{refusal(.http, 403, .cloudflare)};
+    try testing.expectEqual(Action.change_identity, decide(in).action);
+    // Nobody refused, or the site wants fewer requests, or a real browser was refused already.
+    for ([_]Outcome{ pageOutcome(404, "", .none), pageOutcome(401, "", .none), pageOutcome(429, "", .none), shortOutcome("", "") }) |outcome| {
+        try testing.expect(decide(.{ .tier = .http, .outcome = outcome, .identity_left = true, .remaining_ms = 30_000 }).action != .change_identity);
     }
+    try testing.expectEqual(Action.escalate_headed, decide(.{ .tier = .browser, .outcome = pageOutcome(403, "", .none), .identity_left = true, .remaining_ms = 30_000 }).action);
 }
 
 test "a refused PDF is a refusal, not an unreadable file" {
