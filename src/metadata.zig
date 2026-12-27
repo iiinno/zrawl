@@ -192,7 +192,7 @@ fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bo
     return true;
 }
 
-fn isPrice(text: []const u8) bool {
+pub fn isPrice(text: []const u8) bool {
     var rest = text;
     while (std.mem.findAny(u8, rest, "0123456789")) |digit| {
         const before = std.mem.trimEnd(u8, rest[0..digit], " \u{a0}");

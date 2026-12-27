@@ -649,6 +649,7 @@ const Builder = struct {
             },
             .raw, .rcdata => {
                 try self.insert(tag);
+                if (tag.closes_itself and std.mem.eql(u8, tag.name, "iframe") and skipped.isUnclosedFrame(self.html[self.at..])) return;
                 try self.rawText(tag, tag_start, rule == .rcdata, skipped);
             },
             .table => {

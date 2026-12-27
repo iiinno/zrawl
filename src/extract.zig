@@ -338,6 +338,18 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Optio
             try writer.writeRoot(root);
             size = measure(writer.out.items);
         };
+        // A shop may name its list after related goods, or hide it until a script has run. The
+        // goods are links, so prices tell them from a menu.
+        for ([_]bool{ false, true }) |shows_main| {
+            if (size.weight >= 200) break;
+            page.shows_main = shows_main;
+            try page.analyze();
+            const list = try page.contentRoot();
+            if (pricesUnder(list) < min_prices) continue;
+            writer = try .init(arena, &page, url);
+            try writer.writeRoot(list);
+            size = measure(writer.out.items);
+        }
     }
     const title = try writer.pageTitle();
     return .{
@@ -348,6 +360,20 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Optio
         .is_remnant = !page.is_whole and page.isRemnant(writer.out.items),
         .is_whole = page.is_whole,
     };
+}
+
+const min_prices = 3;
+
+fn pricesUnder(root: *Node) usize {
+    var count: usize = 0;
+    var walk: Walk = .init(root);
+    while (walk.next()) |node| {
+        if (node.type == .text) {
+            const text = std.mem.trim(u8, node.data(), " \t\r\n");
+            if (text.len > 0 and text.len < 24 and metadata.isPrice(text)) count += 1;
+        } else if (statOf(node) == null) walk.skip = true;
+    }
+    return count;
 }
 
 /// Markdown of `nodes`, elements of `doc` in document order, for a caller who
@@ -462,6 +488,7 @@ fn parseAny(html: []const u8) Error!lxb.Document {
             if (lxb_html_document_parse_chunk_begin(doc.?.raw) != lxb.status_ok) return error.ParseFailed;
         }
         if (lxb_html_document_parse_chunk(doc.?.raw, html[fed..].ptr, raw.start - fed) != lxb.status_ok) return error.ParseFailed;
+        if (raw.is_unclosed and lxb_html_document_parse_chunk(doc.?.raw, "</iframe>", 9) != lxb.status_ok) return error.ParseFailed;
         fed = raw.end;
     }
     const lean = doc orelse return .parse(html);
@@ -476,12 +503,19 @@ const RawTexts = struct {
     at: usize = 0,
 
     /// `tag` is the start tag without its brackets; the text is `html[start..end]`.
-    pub const RawText = struct { tag: []const u8, start: usize, end: usize, is_script: bool };
+    pub const RawText = struct { tag: []const u8, start: usize, end: usize, is_script: bool, is_unclosed: bool = false };
 
     pub fn isDropped(raw: RawText, html: []const u8) bool {
+        if (raw.is_unclosed) return true;
         if (raw.end - raw.start < large_script) return false;
         return !raw.is_script or scan.find(raw.tag, "ld+json") == null and scan.find(raw.tag, "math/tex") == null and
             scan.find(html[raw.start..raw.end], "<!--") == null;
+    }
+
+    /// `<noscript><iframe /></noscript>`: no browser that runs scripts looks inside,
+    /// but to a parser without them the frame would hold the rest of the page.
+    pub fn isUnclosedFrame(rest: []const u8) bool {
+        return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, rest, " \t\r\n"), "</noscript");
     }
 
     fn isTagDelim(c: u8) bool {
@@ -502,6 +536,12 @@ const RawTexts = struct {
                 continue;
             }
             const lower = c0 | 0x20;
+            if (lower == 'i' and rest.len > 6 and std.ascii.startsWithIgnoreCase(rest, "iframe") and isTagDelim(rest[6])) {
+                const gt = tagEnd(html, open) orelse return null;
+                self.at = gt + 1;
+                if (html[gt - 1] != '/' or !isUnclosedFrame(html[gt + 1 ..])) continue;
+                return .{ .tag = "", .start = gt + 1, .end = gt + 1, .is_script = false, .is_unclosed = true };
+            }
             if (lower != 's' and lower != 't') continue;
             const name: []const u8 = if (lower == 's') blk: {
                 if (rest.len > 6 and std.ascii.startsWithIgnoreCase(rest, "script") and isTagDelim(rest[6])) break :blk "script";
@@ -913,6 +953,15 @@ const review_words = std.StaticStringMap(void).initComptime(.{ .{"review"}, .{"r
 const testimonial_words = std.StaticStringMap(void).initComptime(.{ .{"testimonial"}, .{"testimonials"} });
 
 /// Classes of the controls and columns around a list of products.
+/// How shops begin a section of other goods.
+const offer_headings = [_][]const u8{
+    "people who viewed",    "people who bought", "people also",        "customers also",        "customers who",
+    "others also",          "others like you",   "you may also",       "you might also",        "similar items",
+    "similar products",     "explore related",   "related products",   "related items",         "related searches",
+    "recently viewed",      "recommended for",   "frequently bought",  "often bought together", "sponsored",
+    "shop similar",         "better together",   "variations of this", "more from ",            "complete the look",
+    "compare with similar", "compare similar",   "more items to",
+};
 const list_words = std.StaticStringMap(void).initComptime(.{
     .{"review"},     .{"reviews"},     .{"filter"},    .{"filters"},  .{"facet"},  .{"facets"},
     .{"toolbar"},    .{"sorting"},     .{"quickview"}, .{"wishlist"}, .{"swatch"}, .{"swatches"},
@@ -1077,6 +1126,8 @@ const Page = struct {
     /// Prose in hidden elements that are no dialogs, and whether to write it.
     concealed_text: usize = 0,
     reveal: bool = false,
+    /// Write what is hidden in the main content, whatever it is.
+    shows_main: bool = false,
 
     ids: struct { hidden: ?usize, aria_hidden: ?usize, role: ?usize, itemprop: ?usize, itemtype: ?usize },
 
@@ -1385,8 +1436,8 @@ const Page = struct {
         }
         if (stat.is_content) self.content_depth -= 1;
         if (stat.is_section) self.section_depth -= 1;
-        if (stat.is_concealed) {
-            self.concealed_depth -= 1;
+        if (stat.is_concealed) self.concealed_depth -= 1;
+        if (stat.is_concealed and !(self.shows_main and self.content_depth > 0 and !stat.is_modal)) {
             if (tag == .a and self.concealed_depth == 0 and self.isHiddenSummary(node, stat)) return self.keepSummary(node, stat);
             // React leaves parts of a page in hidden elements until its scripts have run.
             const is_text = !stat.is_modal and stat.prose >= 40 and stat.link * 2 < stat.text;
@@ -1438,7 +1489,8 @@ const Page = struct {
         }
         const is_foreign = stat.is_foreign or switch (self.kind) {
             .forum => stat.is_person or self.has_answers and stat.noise == .comments,
-            .product, .collection, .listing, .service => stat.noise == .footer,
+            .product, .collection => stat.noise == .footer or leadsElsewhere(node, stat),
+            .listing, .service => stat.noise == .footer,
             else => false,
         };
         if (is_foreign) try self.foreign.append(self.arena, node);
@@ -1452,6 +1504,31 @@ const Page = struct {
         if (!isBlock(tag)) parent.own += stat.own;
         parent.links += stat.links;
         parent.has = @bitCast(@as(u16, @bitCast(parent.has)) | @as(u16, @bitCast(has)));
+    }
+
+    /// Whether the element is a section of other goods: its first words say so,
+    /// and it is the innermost one that holds more than those words. What is
+    /// around it may go on with the goods of the page.
+    fn leadsElsewhere(node: *Node, stat: *const Stat) bool {
+        if (!stat.has.block or !isContainer(node.tag())) return false;
+        var at = node;
+        var inner: usize = 0;
+        while (at.type != .text) {
+            var child = at.first_child;
+            const parent = at;
+            at = while (child) |c| : (child = c.next) {
+                if (c.type == .text and textWeight(c.data()) > 0) break c;
+                if (statOf(c)) |first| if (first.text > 0) {
+                    if (parent == node and isContainer(c.tag())) inner = first.text;
+                    break c;
+                };
+            } else return false;
+        }
+        const words = textWeight(at.data()) + 40;
+        if (stat.text < words or inner >= words) return false;
+        const text = std.mem.trimStart(u8, at.data(), " \t\r\n");
+        for (offer_headings) |heading| if (std.ascii.startsWithIgnoreCase(text, heading)) return true;
+        return false;
     }
 
     /// Whether the hidden element is a tab behind one that shows: the page has put
@@ -4903,6 +4980,45 @@ test "parseLean strips inline SVG bodies and metadata_out reuses the same DOM wi
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
+}
+
+test "a frame that noscript leaves open does not hold the rest of the page" {
+    const before = "<!doctype html><html><head><title>T</title></head><body><noscript><iframe src=x /></noscript><main><p>" ++ comptime repeat("Words of the page. ", 20) ++ "</p>";
+    // The second page is not well-formed, so lexbor reads it.
+    for ([_][]const u8{ before ++ "</main></body></html>", before ++ "<ruby>x</ruby></main></body></html>" }) |html| {
+        const result = try extract(testing.allocator, html, .{ .url = test_url });
+        defer deinit(testing.allocator, result);
+        try testing.expect(scan.find(result.markdown, "Words of the page.") != null);
+    }
+}
+
+test "a shop page leaves out other goods, and keeps what comes after them" {
+    const goods = comptime repeat("<li><a href=/o><h3>Another cup of a similar kind</h3></a><span>$ 7.00</span></li>", 5);
+    const html = "<!doctype html><html><head><title>Cup</title><meta property='og:type' content='product'></head><body><div>" ++
+        "<div><h2>People who viewed this item also viewed</h2><ul>" ++ goods ++ "</ul></div>" ++
+        "<h1>Cup</h1><p>" ++ comptime repeat("A cup for tea with a handle. ", 12) ++ "</p><p>$ 12.00</p></div></body></html>";
+    const result = try extract(testing.allocator, html, .{ .url = "https://example.com/product/cup" });
+    defer deinit(testing.allocator, result);
+    try testing.expect(scan.find(result.markdown, "A cup for tea") != null);
+    try testing.expect(scan.find(result.markdown, "$ 12.00") != null);
+    try testing.expect(scan.find(result.markdown, "Another cup") == null);
+}
+
+test "a list of goods is found under a misleading name or hidden, a menu is not" {
+    const goods = comptime repeat("<li><a href=/a><h3>Cup of blue glass</h3></a><span> $ 12.00 </span></li>", 12);
+    const menu = comptime repeat("<li><a href=/a>Cups of blue glass and more</a></li>", 12);
+    const page = "<!doctype html><html><head><title>Cups</title></head><body><main><h1>Cups</h1>{s}</main></body></html>";
+    for ([_][]const u8{
+        "<section class=related-product><ul>" ++ goods ++ "</ul></section>",
+        "<div style='display:none'><ul>" ++ goods ++ "</ul></div>",
+        "<div style='display:none'><ul>" ++ menu ++ "</ul></div>",
+    }, [_]bool{ true, true, false }) |content, is_found| {
+        const html = try std.fmt.allocPrint(testing.allocator, page, .{content});
+        defer testing.allocator.free(html);
+        const result = try extract(testing.allocator, html, .{ .url = "https://example.com/category/cups" });
+        defer deinit(testing.allocator, result);
+        try testing.expectEqual(is_found, scan.find(result.markdown, "blue glass") != null);
+    }
 }
 
 test "the plain tree is the tree of lexbor" {
