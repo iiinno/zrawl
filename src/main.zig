@@ -8,6 +8,7 @@ const cli = @import("cli.zig");
 const daemon = @import("daemon.zig");
 const distill = @import("distill.zig");
 const extract = @import("extract.zig");
+const headers = @import("headers.zig");
 const http = @import("http.zig");
 const idn = @import("idn.zig");
 const js_dom = @import("js_dom.zig");
@@ -119,6 +120,18 @@ pub fn main(init: std.process.Init) !u8 {
     defer engine.deinit();
 
     if (session) |*s| engine.session = s;
+    engine.tokens = loadTokens(arena, io, opts.token_files, &diag.argument) catch |err| {
+        const report: cli.Report = .{ .url = opts.url, .error_kind = .usage, .error_message = try arena.print("--token-file を使えません: {s} のファイル({s})", .{ diag.argument, switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotPrivate => "ほかの利用者が読めます。chmod 600 で直してください",
+            error.InvalidToken => "トークン 1 つか「名前: 値」の 1 行にしてください",
+            else => @errorName(err),
+        } }) };
+        try cli.writeReport(&stdout.interface, &stderr.interface, opts.style(), report);
+        try stdout.interface.flush();
+        try stderr.interface.flush();
+        return report.exitCode();
+    };
 
     // `--no-cache` でも、一括取得の順番は守る。
     var turns = store orelse if (opts.isBatch()) try cache.CacheStore.open(":memory:") else null;
@@ -177,6 +190,52 @@ fn outFailed(stderr: *Io.Writer, path: []const u8, err: anyerror) Io.Writer.Erro
     try stderr.print("エラー: --out に書けません({s}): {s}\n", .{ @errorName(err), path });
     try stderr.flush();
     return 1;
+}
+
+/// `--token-file` で読んだ、ホストに結び付いたヘッダ。`line` は秘密情報。
+const Token = struct {
+    host: []const u8,
+    /// `Name: Value`。
+    line: []const u8,
+
+    /// 平文で送ってよいのは、このマシンの中だけ。
+    fn covers(token: Token, url: []const u8) bool {
+        const host = hostOf(url) orelse return false;
+        const secure = std.ascii.startsWithIgnoreCase(url, "https://");
+        if (!secure and !std.mem.eql(u8, host, "127.0.0.1") and !std.ascii.eqlIgnoreCase(host, "localhost")) return false;
+        const name, const port = if (std.mem.cutScalar(u8, token.host, ':')) |pair|
+            .{ pair[0], std.fmt.parseInt(u16, pair[1], 10) catch return false }
+        else
+            .{ token.host, if (secure) @as(u16, 443) else 80 };
+        return std.ascii.eqlIgnoreCase(name, host) and http.portOf(url, host) == port;
+    }
+
+    fn value(token: Token) []const u8 {
+        const header = headers.parse(token.line) catch unreachable; // `loadTokens` が確かめている。
+        return if (std.mem.findScalarLast(u8, header.value, ' ')) |space| header.value[space + 1 ..] else header.value;
+    }
+};
+
+const max_token_bytes = 16 * 1024;
+
+/// 失敗したら `failed_host` に、どれを読めなかったかを入れる。
+fn loadTokens(arena: Allocator, io: Io, files: []const cli.TokenFile, failed_host: *[]const u8) ![]const Token {
+    const tokens = try arena.alloc(Token, files.len);
+    for (tokens, files) |*token, source| {
+        failed_host.* = source.host;
+        const file = try Io.Dir.cwd().openFile(io, source.path, .{});
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.NotRegularFile;
+        if (stat.permissions.toMode() & 0o077 != 0) return error.NotPrivate;
+        const bytes = try arena.alloc(u8, max_token_bytes);
+        const text = std.mem.trim(u8, bytes[0..try file.readPositionalAll(io, bytes, 0)], " \t\r\n");
+        const line = if (std.mem.find(u8, text, ": ") != null) text else try arena.print("Authorization: Bearer {s}", .{text});
+        const header = headers.parse(line) catch return error.InvalidToken;
+        if (text.len == 0 or header.value.len == 0) return error.InvalidToken;
+        token.* = .{ .host = source.host, .line = line };
+    }
+    return tokens;
 }
 
 /// `--checkpoint` のファイル。1 行に 1 つ、済んだ URL が並ぶ。
@@ -261,7 +320,15 @@ const Run = struct {
             .error_kind = .internal,
             .error_message = @errorName(err),
         };
-        var report = runAuto(arena, run.gpa, run.io, run.store, run.turns, run.engine, opts) catch |err| return .{
+        var own = opts;
+        var store = run.store;
+        // トークンで取ったものは、ほかの取得に使い回さない。ブラウザには渡さないので、段も上げない。
+        if (run.engine.tokenFor(opts.url) != null) {
+            store = null;
+            own.no_cache = true;
+            own.tier = own.tier orelse .http;
+        }
+        var report = runAuto(arena, run.gpa, run.io, store, run.turns, run.engine, own) catch |err| return .{
             .url = opts.url,
             .error_kind = .internal,
             .error_message = @errorName(err),
@@ -1195,6 +1262,7 @@ const Engine = struct {
     clients: HttpClients = .{},
     /// `--state-file` のとき、`Engine` より長く生きるものを入れる。
     session: ?*Session = null,
+    tokens: []const Token = &.{},
     /// テストで偽物に替える。
     via_daemon: *const fn (Allocator, daemon.Request) daemon.ClientError!daemon.Response = daemon.fetchViaDaemon,
 
@@ -1219,12 +1287,17 @@ const Engine = struct {
         return switch (tier) {
             .http => {
                 // 公開 JSON から作る本文には、選ぶ要素もリンクもない。
-                if (!e.needsHtml() and e.opts.post == null) if (try e.fetchSns(url, timeout_ms)) |found| return found;
+                if (!e.needsHtml() and e.opts.post == null and e.tokenFor(url) == null) if (try e.fetchSns(url, timeout_ms)) |found| return found;
                 return e.fetchHttp(url, timeout_ms, passes.replay);
             },
             .js => unreachable, // 呼び出し側が `runScripts` を使う。
             .browser, .headed => e.fetchChrome(tier, url, timeout_ms, passes.collect),
         };
+    }
+
+    fn tokenFor(e: *const Engine, url: []const u8) ?Token {
+        for (e.tokens) |token| if (token.covers(url)) return token;
+        return null;
     }
 
     fn needsHtml(e: *const Engine) bool {
@@ -1505,7 +1578,17 @@ const Engine = struct {
         own.extra_headers = e.opts.headers;
         own.extra_cookie = e.opts.cookie;
         own.jar = if (jar) |*j| j else null;
+        const token = e.tokenFor(url);
+        const lines = try e.gpa.alloc([]const u8, e.opts.headers.len + 1);
+        defer e.gpa.free(lines);
+        if (token) |t| {
+            @memcpy(lines[0..e.opts.headers.len], e.opts.headers);
+            lines[e.opts.headers.len] = t.line;
+            own.extra_headers = lines;
+        }
         const response = try e.request(url, timeout_ms, own);
+        // 受け取ったヘッダをそのまま返すサーバーでも、出力に載せない。
+        if (token) |t| hideSecret(@constCast(response.body), t.value());
         errdefer http.freeResponse(e.gpa, response);
         if (jar) |j| try e.session.?.absorb(j);
         return response;
@@ -1639,6 +1722,11 @@ const Engine = struct {
         return e.browser.fetch(.{ .gpa = e.gpa, .io = e.io, .env = e.env, .public_only = e.opts.public_only }, tier, url, deadline, options);
     }
 };
+
+fn hideSecret(text: []u8, secret: []const u8) void {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, secret)) |at| : (pos = at + secret.len) @memset(text[at..][0..secret.len], '*');
+}
 
 fn isJsonText(gpa: Allocator, text: []const u8) bool {
     const start = std.mem.trimStart(u8, text, " \t\r\n");
@@ -3348,6 +3436,55 @@ test "--data は、JSON とフォームを見分けて送る" {
     try testing.expectEqual(2, std.mem.count(u8, web.log.items, "POST /search"));
     try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Content-Type: application/json\r\n"));
     try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Content-Type: application/x-www-form-urlencoded\r\n"));
+}
+
+test "トークンは結び付けたホストにだけ送り、出力にも保存にも残さない" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var web: FakeWeb = undefined;
+    try web.start("127.0.0.1", &.{.{ "/echo", "application/json", "{\"sent\":\"Bearer tok-secret\",\"text\":\"鍵の要る本文\"}" }});
+    defer web.stop();
+    var other: FakeWeb = undefined;
+    try other.start("127.0.0.1", &.{.{ "/echo", "application/json", "{\"text\":\"公開の本文\"}" }});
+    defer other.stop();
+    var f: CommandFixture = .{};
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const path = try arena.print(".zig-cache/tmp/{s}/token", .{tmp.sub_path});
+    const host = try arena.print("{f}", .{web.server.socket.address});
+    var failed: []const u8 = "";
+    const files: []const cli.TokenFile = &.{.{ .host = host, .path = path }};
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "tok-secret\n", .flags = .{ .permissions = .fromMode(0o644) } });
+    try testing.expectError(error.NotPrivate, loadTokens(arena, testing.io, files, &failed));
+    try testing.expectEqualStrings(host, failed);
+    try tmp.dir.deleteFile(testing.io, "token");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "a\nb", .flags = .{ .permissions = .fromMode(0o600) } });
+    try testing.expectError(error.InvalidToken, loadTokens(arena, testing.io, files, &failed));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "tok-secret\n", .flags = .{ .permissions = .fromMode(0o600) } });
+    const tokens = try loadTokens(arena, testing.io, files, &failed);
+
+    var engine = testEngine(&f.env);
+    engine.opts.tier = .http;
+    defer engine.deinit();
+    engine.tokens = tokens;
+    var store = try cache.CacheStore.open(":memory:");
+    defer store.close();
+    const run: Run = .{ .gpa = testing.allocator, .io = testing.io, .store = store, .turns = null, .engine = &engine };
+    const url = try web.url(arena, "/echo");
+    const report = run.fetchOne(arena, .{ .url = url });
+    try testing.expect(std.mem.find(u8, report.markdown, "鍵の要る本文") != null);
+    try testing.expectEqual(null, std.mem.find(u8, report.markdown, "tok-secret"));
+    try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Authorization: Bearer tok-secret\r\n"));
+    try testing.expectEqual(null, try store.getStale(arena, url, cache_format, .any));
+    try testing.expect(run.fetchOne(arena, .{ .url = try other.url(arena, "/echo") }).ok());
+    try testing.expectEqual(null, std.mem.find(u8, other.log.items, "Authorization"));
+
+    const token: Token = .{ .host = "api.test", .line = "X-Key: v" };
+    for ([_]struct { []const u8, bool }{
+        .{ "https://api.test/a", true },      .{ "https://API.test:443/", true }, .{ "http://api.test/", false },
+        .{ "https://api.test:8443/", false }, .{ "https://b.api.test/", false },  .{ "https://api.test@evil.test/", false },
+    }) |case| try testing.expectEqual(case[1], token.covers(case[0]));
 }
 
 /// パスごとに決めた応答を返すサイト。1 回の接続で 1 つだけ答える。

@@ -65,6 +65,10 @@ pub const usage =
     \\  --state-file <パス>    Cookie をこのファイルから読み、取得の後に書き戻す
     \\                         形は Playwright の storageState。--cookie とは同時に使えない
     \\                         --wait-for からここまでを付けると --no-cache になる
+    \\  --token-file <ホスト=パス>
+    \\                         ファイルのトークンを、このホストへの https の要求にだけ付ける。何度でも書ける
+    \\                         中身はトークンだけか「名前: 値」。本人だけが読めるファイル(chmod 600)に限る
+    \\                         そのホストは HTTP の段だけで取り、キャッシュしない
     \\  --no-js                ページのスクリプトを、ブラウザを使わずに実行する段を飛ばす
     \\  --no-daemon            常駐している Chrome を使わず、取得のたびに起動する
     \\
@@ -147,6 +151,7 @@ pub const AutoOptions = struct {
     cookie: ?[]const u8 = null,
     /// `state.zig` で読み書きする。パスは報告に出してよいが、中身は出さない。`cookie` とは併用しない。
     state_file: ?[]const u8 = null,
+    token_files: []const TokenFile = &.{},
     wait_for: ?[]const u8 = null,
     no_daemon: bool = false,
     /// 取得した HTML から、この CSS セレクタに合う要素だけを本文にする。空白だけではない。
@@ -164,6 +169,19 @@ pub const AutoOptions = struct {
 
     pub fn style(opts: AutoOptions) Style {
         return .{ .format = opts.format, .fields = opts.fields, .boundary = if (opts.wrap_untrusted) opts.boundary else null };
+    }
+};
+
+/// `host` は、URL のポートが既定と違うときは `:ポート` まで含む。
+pub const TokenFile = struct {
+    host: []const u8,
+    path: []const u8,
+
+    fn parse(value: []const u8) ?TokenFile {
+        const host, const path = std.mem.cutScalar(u8, value, '=') orelse return null;
+        if (host.len == 0 or path.len == 0) return null;
+        for (host) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, ".-:", c) == null) return null;
+        return .{ .host = host, .path = path };
     }
 };
 
@@ -249,6 +267,7 @@ const Flag = enum {
     @"--checkpoint",
     @"--method",
     @"--data",
+    @"--token-file",
 
     /// 値を誤りの報告に載せてはいけないか。
     fn isSecret(flag: Flag) bool {
@@ -298,6 +317,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
     // 引用符を忘れた `--header Authorization: Bearer x` では、秘密の値が後ろの引数にこぼれる。
     var after_secret = false;
     var targets: std.ArrayList([]const u8) = .empty;
+    var token_files: std.ArrayList(TokenFile) = .empty;
     var method: ?enum { get, post } = null;
     // 保存したページには、ほかのヘッダや Cookie で取ったもの、要素を待たずに取ったものが混ざる。
     // 保存するのは本文の Markdown だけなので、HTML から選び直すことも、リンクを集めることもできない。
@@ -357,7 +377,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                     else => unreachable,
                 }
             },
-            .@"--format", .@"--tier", .@"--max-age-hours", .@"--timeout-ms", .@"--cache-dir", .@"--section", .@"--query", .@"--max-chars", .@"--proxy", .@"--header", .@"--cookie", .@"--state-file", .@"--wait-for", .@"--select", .@"--limit", .@"--token-budget", .@"--fields", .@"--out", .@"--concurrency", .@"--checkpoint", .@"--method", .@"--data" => {
+            .@"--format", .@"--tier", .@"--max-age-hours", .@"--timeout-ms", .@"--cache-dir", .@"--section", .@"--query", .@"--max-chars", .@"--proxy", .@"--header", .@"--cookie", .@"--state-file", .@"--wait-for", .@"--select", .@"--limit", .@"--token-budget", .@"--fields", .@"--out", .@"--concurrency", .@"--checkpoint", .@"--method", .@"--data", .@"--token-file" => {
                 const value = inline_value orelse value: {
                     i += 1;
                     if (i == args.len) return error.MissingValue;
@@ -409,6 +429,11 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                         opts.checkpoint = value;
                     },
                     .@"--method" => method = if (std.ascii.eqlIgnoreCase(value, "get")) .get else if (std.ascii.eqlIgnoreCase(value, "post")) .post else return error.InvalidValue,
+                    // トークンそのものを書いてしまったかもしれないので、値は報告に載せない。
+                    .@"--token-file" => {
+                        diag.argument = name;
+                        try token_files.append(arena, TokenFile.parse(value) orelse return error.InvalidValue);
+                    },
                     .@"--data" => {
                         opts.post = value;
                         uncacheable = name;
@@ -519,6 +544,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
         };
     };
     opts.headers = header_lines.items;
+    opts.token_files = token_files.items;
     if (allow_private) opts.public_only = false;
     // 名前解決がプロキシに移ると、宛先が公開アドレスかを確かめられない。守れない約束はしない。
     if (opts.public_only and opts.proxies.len != 0) {
@@ -2187,5 +2213,17 @@ test "POST は HTTP の段だけで送り、本文を誤りの報告に出さな
     }) |args| {
         try testing.expectError(error.ConflictingOptions, parsePlain(args, &diag));
         try testing.expectEqual(null, std.mem.find(u8, diag.argument, "SECRET"));
+    }
+}
+
+test "--token-file はホストとパスに分け、読めない値を報告に載せない" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const url = "https://api.test/";
+    var diag: Diagnostic = .{};
+    const opts = (try parseCommand(arena_state.allocator(), &.{ "auto", url, "--token-file", "api.test=/run/a=b", "--token-file=127.0.0.1:81=t" }, null, &diag)).auto;
+    try testing.expectEqualDeep(@as([]const TokenFile, &.{ .{ .host = "api.test", .path = "/run/a=b" }, .{ .host = "127.0.0.1:81", .path = "t" } }), opts.token_files);
+    for ([_][:0]const u8{ "SECRET", "=SECRET", "api.test=", "https://api.test/=SECRET" }) |bad| {
+        try expectParseError(error.InvalidValue, "--token-file", &.{ "auto", url, "--token-file", bad });
     }
 }

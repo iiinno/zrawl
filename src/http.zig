@@ -753,7 +753,7 @@ fn isHttps(url: []const u8) bool {
 }
 
 /// `host` は `hostOf(url)` の結果で、`url` の一部を指していること。
-fn portOf(url: []const u8, host: []const u8) ?u16 {
+pub fn portOf(url: []const u8, host: []const u8) ?u16 {
     const host_end = @intFromPtr(host.ptr) - @intFromPtr(url.ptr) + host.len;
     const after = std.mem.cutPrefix(u8, url[host_end..], "]") orelse url[host_end..];
     const text = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
