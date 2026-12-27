@@ -182,13 +182,21 @@ pub const Element = extern struct {
     last_attr: ?*Attr,
 
     /// `name` is in lower case.
-    pub fn attr(self: *Element, name: []const u8) ?[]const u8 {
+    /// `plain_tree.zig` keeps only the attributes that somebody reads, so `name` must be on its list.
+    pub fn attr(self: *Element, comptime name: []const u8) ?[]const u8 {
+        const id = comptime plain_tree.attrId(name) orelse @compileError("add this name to `attr_ids` in plain_tree.zig: " ++ name);
         // An element of `plain_tree.zig` belongs to no document of lexbor.
         if (self.node.owner_document == null) {
             var at = self.first_attr;
-            while (at) |a| : (at = a.next) if (std.mem.eql(u8, a.plainName(), name)) return a.value();
+            while (at) |a| : (at = a.next) if (a.node.local_name == id) return a.value();
             return null;
         }
+        return self.anyAttr(name);
+    }
+
+    /// Any name, but only on an element of lexbor.
+    pub fn anyAttr(self: *Element, name: []const u8) ?[]const u8 {
+        std.debug.assert(self.node.owner_document != null);
         var len: usize = 0;
         const value = lxb_dom_element_get_attribute(self, name.ptr, name.len, &len) orelse {
             return if (lxb_dom_element_has_attribute(self, name.ptr, name.len)) "" else null;

@@ -71,35 +71,48 @@ const json_types = std.StaticStringMap(std.meta.FieldEnum(Signals.Json)).initCom
 });
 
 pub fn collect(doc: lxb.Document, url: []const u8) Signals {
+    return survey(doc, url, null) catch unreachable; // Only `Facts` allocates.
+}
+
+/// Walks the tree once, for the signals and, when asked, for the facts. The signals leave out what is inside
+/// scripts, pictures and the like, the facts do not.
+fn survey(doc: lxb.Document, url: []const u8, facts: ?*Facts) Error!Signals {
     var s: Signals = .{ .path = pathKind(url) };
-    var at: *Node = doc.root();
-    const root = at;
+    const root = doc.root();
+    var at: *Node = root;
     var link_depth: usize = 0;
     var paragraph_depth: usize = 0;
     var pre_depth: usize = 0;
+    var left_out: ?*Node = null;
     walk: while (true) {
-        const descend = enter(&s, at, link_depth > 0, paragraph_depth > 0, pre_depth > 0);
-        if (descend) if (at.first_child) |child| {
-            switch (at.tag()) {
+        if (facts) |f| if (at.element()) |element| try f.read(element);
+        if (left_out == null) {
+            if (!enter(&s, at, link_depth > 0, paragraph_depth > 0, pre_depth > 0)) left_out = at else if (at.first_child != null) switch (at.tag()) {
                 .a => link_depth += 1,
                 .p => paragraph_depth += 1,
                 .pre => pre_depth += 1,
                 else => {},
-            }
+            };
+        }
+        if (left_out == null or facts != null) if (at.first_child) |child| {
             at = child;
             continue;
         };
-        while (at.next == null) {
+        while (true) {
+            if (left_out == at) left_out = null;
+            if (at.next) |next| {
+                at = next;
+                break;
+            }
             at = at.parent orelse break :walk;
             if (at == root) break :walk;
-            switch (at.tag()) {
+            if (left_out == null) switch (at.tag()) {
                 .a => link_depth -= 1,
                 .p => paragraph_depth -= 1,
                 .pre => pre_depth -= 1,
                 else => {},
-            }
+            };
         }
-        at = at.next.?;
     }
     if (s.path == .none) s.path = s.stated;
     return s;
@@ -169,13 +182,13 @@ fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bo
     }
     const is_page = node.tag() == .html or node.tag() == .body;
     if (element.attr("itemtype")) |kind| {
-        const name = kind[if (std.mem.findScalarLast(u8, kind, '/')) |slash| slash + 1 else 0..];
-        if (std.mem.eql(u8, name, "DiscussionForumPosting") or std.mem.eql(u8, name, "QAPage")) s.json.forum = true;
-        if (std.mem.eql(u8, name, "Product")) s.products += 1;
+        const kind_name = kind[if (std.mem.findScalarLast(u8, kind, '/')) |slash| slash + 1 else 0..];
+        if (std.mem.eql(u8, kind_name, "DiscussionForumPosting") or std.mem.eql(u8, kind_name, "QAPage")) s.json.forum = true;
+        if (std.mem.eql(u8, kind_name, "Product")) s.products += 1;
     }
     if (std.mem.eql(u8, element.attr("itemprop") orelse "", "articleBody")) s.has_article_body = true;
-    for ([_]usize{ lxb.attr_class, lxb.attr_id }) |id| {
-        const value = element.attr(if (id == lxb.attr_class) "class" else "id") orelse continue;
+    for ([_]usize{ lxb.attr_class, lxb.attr_id }, [_]?[]const u8{ element.attr("class"), element.attr("id") }) |id, given| {
+        const value = given orelse continue;
         // The first post and the replies in one element. `category-open-thread` is a blog.
         if (node.tag() == .article and id == lxb.attr_class and std.ascii.startsWithIgnoreCase(value, "thread")) s.forum_marks += 2;
         const named = vocabulary.of(value);
@@ -359,15 +372,14 @@ pub fn extractFromDoc(gpa: Allocator, doc: lxb.Document, url: []const u8) Error!
     const scratch = scratch_state.allocator();
 
     var facts: Facts = .{ .arena = scratch };
-    var walk: Walk = .{ .root = doc.root(), .at = doc.root() };
-    while (walk.next()) |node| if (node.element()) |element| try facts.read(element);
+    const signals = try survey(doc, url, &facts);
     const json = facts.mainObject();
-    const base = baseOf(url, facts.base_href);
+    const base: Base = try .of(scratch, url, facts.base_href);
 
     var result: Metadata = .{
         .arena = .init(gpa),
-        .page_type = classify(collect(doc, url)),
-        .links_count = try countLinks(scratch, doc, base),
+        .page_type = classify(signals),
+        .links_count = try countLinks(scratch, facts.hrefs.items, base),
     };
     errdefer result.deinit();
     const arena = result.arena.allocator();
@@ -484,9 +496,12 @@ const Facts = struct {
     tags: std.ArrayList([]const u8) = .empty,
     /// The objects at the top of each JSON-LD script, `@graph` opened.
     objects: std.ArrayList(std.json.ObjectMap) = .empty,
+    /// Where `<a>` and `<area>` lead to, places on the page itself left out.
+    hrefs: std.ArrayList([]const u8) = .empty,
 
     fn read(self: *Facts, element: *lxb.Element) Error!void {
         const node = &element.node;
+        if (hrefOf(element)) |href| try self.hrefs.append(self.arena, href);
         switch (node.tag()) {
             .html => self.language = element.attr("lang") orelse element.attr("xml:lang"),
             .title => if (self.title == null and !isInSvg(node)) {
@@ -519,8 +534,8 @@ const Facts = struct {
     fn readMetaElement(self: *Facts, element: *lxb.Element) Error!void {
         const content = std.mem.trim(u8, element.attr("content") orelse return, whitespace);
         if (content.len == 0) return;
-        for ([_][]const u8{ "property", "name", "http-equiv" }) |key| {
-            const fact = meta_names.get(element.attr(key) orelse continue) orelse continue;
+        for ([_]?[]const u8{ element.attr("property"), element.attr("name"), element.attr("http-equiv") }) |name| {
+            const fact = meta_names.get(name orelse continue) orelse continue;
             switch (fact) {
                 .author => try self.addName(&self.meta_authors, content),
                 .tag => try self.tags.append(self.arena, content),
@@ -817,17 +832,17 @@ pub fn extractLinks(gpa: Allocator, html: []const u8, base_url: []const u8) Erro
     return links.toOwnedSlice(gpa);
 }
 
-fn countLinks(arena: Allocator, doc: lxb.Document, base: Base) Error!usize {
+/// Null for what is no link, and for a place on the page itself.
+fn hrefOf(element: *lxb.Element) ?[]const u8 {
+    if (element.node.tag() != .a and element.node.tag() != .area) return null;
+    const href = std.mem.trim(u8, element.attr("href") orelse return null, whitespace);
+    return if (href.len == 0 or href[0] == '#') null else href;
+}
+
+fn countLinks(arena: Allocator, hrefs: []const []const u8, base: Base) Error!usize {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var walk: Walk = .{ .root = doc.root(), .at = doc.root() };
-    while (walk.next()) |node| {
-        const element = node.element() orelse continue;
-        if (node.tag() != .a and node.tag() != .area) continue;
-        const href = std.mem.trim(u8, element.attr("href") orelse continue, whitespace);
-        if (href.len == 0 or href[0] == '#') continue;
-        const resolved = try base.resolve(arena, href) orelse continue;
-        try seen.put(arena, resolved, {});
-    }
+    try seen.ensureTotalCapacity(arena, @intCast(hrefs.len));
+    for (hrefs) |href| seen.putAssumeCapacity(try base.resolve(arena, href) orelse continue, {});
     return seen.count();
 }
 
@@ -838,15 +853,13 @@ fn linksOf(arena: Allocator, doc: lxb.Document, base_url: []const u8) Error![]co
         base_href = node.element().?.attr("href") orelse continue;
         break;
     };
-    const base = baseOf(base_url, base_href);
+    const base: Base = try .of(arena, base_url, base_href);
 
     var links: std.array_hash_map.String([]const u8) = .empty;
     walk = .{ .root = doc.root(), .at = doc.root() };
     while (walk.next()) |node| {
         const element = node.element() orelse continue;
-        if (node.tag() != .a and node.tag() != .area) continue;
-        const href = std.mem.trim(u8, element.attr("href") orelse continue, whitespace);
-        if (href.len == 0 or href[0] == '#') continue;
+        const href = hrefOf(element) orelse continue;
         const url = try base.resolve(arena, href) orelse continue;
         const entry = try links.getOrPut(arena, url);
         // A picture and its caption often lead to the same place.
@@ -863,34 +876,71 @@ fn linksOf(arena: Allocator, doc: lxb.Document, base_url: []const u8) Error![]co
 fn linkLabel(arena: Allocator, element: *lxb.Element) Error![]const u8 {
     const text = try visibleText(arena, &element.node);
     if (text.len > 0) return text;
-    if (try cleaned(arena, &.{element.attr("alt")})) |alt| return alt;
+    if (try cleaned(arena, &.{element.anyAttr("alt")})) |alt| return alt;
     var walk: Walk = .{ .root = &element.node, .at = &element.node };
     while (walk.next()) |node| {
         if (node.type != .element or node.tag() != .img) continue;
-        if (try cleaned(arena, &.{node.element().?.attr("alt")})) |alt| return alt;
+        if (try cleaned(arena, &.{node.element().?.anyAttr("alt")})) |alt| return alt;
     }
-    return try cleaned(arena, &.{ element.attr("aria-label"), element.attr("title") }) orelse "";
-}
-
-fn baseOf(url: []const u8, base_href: ?[]const u8) Base {
-    return .{ .page = std.Uri.parse(url) catch null, .href = base_href orelse "" };
+    return try cleaned(arena, &.{ element.anyAttr("aria-label"), element.anyAttr("title") }) orelse "";
 }
 
 fn firstUrl(arena: Allocator, base: Base, values: []const ?[]const u8) Error!?[]const u8 {
-    for (values) |value| if (try base.resolve(arena, value orelse continue)) |url| return url;
+    for (values) |value| if (try base.resolve(arena, value orelse continue)) |url| return try arena.dupe(u8, url);
     return null;
 }
 
 const Base = struct {
     /// Null when the address of the page is not known.
-    page: ?std.Uri,
-    /// Of the first `<base>`, relative to the page.
-    href: []const u8,
+    uri: ?std.Uri,
+    /// `https://example.com:8080`, empty when unknown.
+    origin: []const u8,
 
-    /// Null unless it leads to an http or https address.
+    /// `base_href` is that of the first `<base>`, relative to the page.
+    fn of(arena: Allocator, page_url: []const u8, base_href: ?[]const u8) Error!Base {
+        const page = std.Uri.parse(page_url) catch null;
+        const uri = try join(arena, page, base_href orelse "") orelse page;
+        const known = uri orelse return .{ .uri = null, .origin = "" };
+        const is_web = std.ascii.eqlIgnoreCase(known.scheme, "http") or std.ascii.eqlIgnoreCase(known.scheme, "https");
+        const origin = try arena.print("{f}", .{known.fmt(.{ .scheme = true, .authentication = true, .authority = true })});
+        return .{ .uri = uri, .origin = if (is_web and hostOf(origin) != null) origin else "" };
+    }
+
+    /// Null unless it leads to an http or https address. The result may point into `reference`.
     fn resolve(self: Base, arena: Allocator, reference: []const u8) Error!?[]const u8 {
-        const base = try join(arena, self.page, self.href) orelse self.page;
-        const uri = try join(arena, base, reference) orelse return null;
+        return switch (shapeOf(reference)) {
+            .whole => |url| url,
+            .rooted => |path| if (self.origin.len > 0) try std.mem.concat(arena, u8, &.{ self.origin, path }) else self.resolveAny(arena, reference),
+            .other => self.resolveAny(arena, reference),
+        };
+    }
+
+    /// Most links are written the way `resolveAny` would write them.
+    const Shape = union(enum) { whole: []const u8, rooted: []const u8, other };
+
+    fn shapeOf(reference: []const u8) Shape {
+        const text = std.mem.sliceTo(std.mem.trim(u8, reference, whitespace), '#');
+        for (text) |c| if (!plain_bytes[c]) return .other;
+        if (text.len > 1 and text[0] == '/' and text[1] != '/') {
+            const path = text[0 .. std.mem.findScalar(u8, text, '?') orelse text.len];
+            return if (scan.find(path, "/.") == null and scan.find(path, "//") == null) .{ .rooted = text } else .other;
+        }
+        const after = std.mem.cutPrefix(u8, text, "https://") orelse std.mem.cutPrefix(u8, text, "http://") orelse return .other;
+        const host = after[0 .. std.mem.findScalar(u8, after, '/') orelse return .other];
+        for (host) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') return .other;
+        return if (host.len > 0) .{ .whole = text } else .other;
+    }
+
+    /// Bytes that stay as they are in a path and a query.
+    const plain_bytes: [256]bool = table: {
+        var table: [256]bool = @splat(false);
+        for (0..128) |c| table[c] = std.ascii.isAlphanumeric(c);
+        for ("-._~/:?=&%+,;@!$'()*") |c| table[c] = true;
+        break :table table;
+    };
+
+    fn resolveAny(self: Base, arena: Allocator, reference: []const u8) Error!?[]const u8 {
+        const uri = try join(arena, self.uri, reference) orelse return null;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return null;
         const url = try arena.print("{f}", .{uri.fmt(.{ .scheme = true, .authentication = true, .authority = true, .path = true, .query = true })});
         return if (hostOf(url) != null) url else null;
@@ -1085,4 +1135,29 @@ test "running out of memory leaks nothing" {
             gpa.free(try selectCss(gpa, article_page, "p, a", "https://site.example/"));
         }
     }.run, .{});
+}
+
+test "a link written the usual way resolves as any other" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{ .{ "https://example.com/a/b?c=d", "" }, .{ "http://user@example.com:8080/a/", "" }, .{ "https://example.com/a/", "/other/x" }, .{ "https://example.com", "https://cdn.test/y/" }, .{ "file:///a", "" }, .{ "", "" } }) |place| {
+        const base: Base = try .of(arena, place[0], place[1]);
+        var fast: usize = 0;
+        for ([_][]const u8{
+            "/",               "/a",                     "/a/b?x=1&y=%20#z", "/a/../b",        "/a/./b",              "//cdn.test/a",         "/a//b",                "/a?u=/../b",
+            "/日本",
+            "https://x.test/", "https://x.test/a?b=c#d", "HTTPS://X.test/a", "https://x.test", "https://x.test:80/a", "https://u:p@x.test/a", "http://x.test/a/../b", "https:///a",
+            "b",               "../b",                   "?q=1",             " /a ",           "/a b",                "mailto:a@x.test",      "javascript:void(0)",   "/a;b=(1),*'!$@:c",
+            "/.well-known/x",  "https://x.test/%",
+        }) |reference| {
+            errdefer std.debug.print("{s} {s}\n", .{ place[0], reference });
+            const slow = try base.resolveAny(arena, reference);
+            const quick = try base.resolve(arena, reference);
+            try testing.expectEqual(slow == null, quick == null);
+            if (slow) |url| try testing.expectEqualStrings(url, quick.?);
+            fast += @intFromBool(Base.shapeOf(reference) != .other);
+        }
+        try testing.expect(fast >= 7);
+    }
 }

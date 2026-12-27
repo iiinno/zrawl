@@ -190,15 +190,21 @@ const old_entities = [_][]const u8{
     "ucirc",  "ugrave", "uml",    "uuml",   "yacute", "yen",    "yuml",
 };
 
-/// Ids of the attributes that the extractor compares by id.
-const attr_ids = std.StaticStringMap(usize).initComptime(.{
-    .{ "class", lxb.attr_class },            .{ "id", lxb.attr_id },           .{ "style", lxb.attr_style },
-    .{ "href", lxb.attr_href },              .{ "alt", lxb.attr_alt },         .{ "hidden", first_free_attr },
-    .{ "aria-hidden", first_free_attr + 1 }, .{ "role", first_free_attr + 2 }, .{ "itemprop", first_free_attr + 3 },
-    .{ "itemtype", first_free_attr + 4 },
+/// The attributes that somebody reads. One takes 160 bytes in the tree, and most of a page's are for its
+/// scripts, so the others are left out.
+const attr_ids = std.StaticStringMap(usize).initComptime(ids: {
+    const own = [_][]const u8{
+        "hidden", "aria-hidden", "role",    "itemprop", "itemtype",  "property",      "name",       "content", "type",
+        "start",  "value",       "alttext", "encoding", "display",   "src",           "data-src",   "lang",    "xml:lang",
+        "rel",    "datetime",    "colspan", "rowspan",  "data-lang", "data-language", "http-equiv",
+    };
+    var list: [own.len + 5]struct { []const u8, usize } = undefined;
+    for (list[0..own.len], own, 0x1000..) |*entry, name, id| entry.* = .{ name, id };
+    list[own.len..].* = .{
+        .{ "class", lxb.attr_class }, .{ "id", lxb.attr_id }, .{ "style", lxb.attr_style }, .{ "href", lxb.attr_href }, .{ "alt", lxb.attr_alt },
+    };
+    break :ids list;
 });
-const first_free_attr = 0x1000;
-const other_attr = 0xffff;
 
 pub fn attrId(name: []const u8) ?usize {
     return attr_ids.get(name);
@@ -485,15 +491,16 @@ const Builder = struct {
         // `href` and `xlink:href` are two attributes with one local name.
         const linked = if (in_svg) std.mem.cutPrefix(u8, written, "xlink:") else null;
         const name = linked orelse written;
+        const id = attr_ids.get(name) orelse return;
         // The first one of a name counts.
         var at = element.first_attr;
-        while (at) |a| : (at = a.next) if (linked == null and std.mem.eql(u8, a.plainName(), name)) return;
+        while (at) |a| : (at = a.next) if (linked == null and a.node.local_name == id) return;
         const Stored = extern struct { attr: lxb.Attr, value: lxb.Str };
         const stored = try self.arena.create(Stored);
         stored.attr = std.mem.zeroes(lxb.Attr);
         stored.value = string(value);
         const attr = &stored.attr;
-        attr.node = emptyNode(.attribute, attr_ids.get(name) orelse other_attr);
+        attr.node = emptyNode(.attribute, id);
         attr.upper_name = @intFromPtr(name.ptr);
         attr.qualified_name = name.len;
         attr.str = &stored.value;

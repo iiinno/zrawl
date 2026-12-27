@@ -452,17 +452,19 @@ fn isSameTree(plain: *Node, full: *Node) bool {
         if (if (plain.local_name >= custom) plain.local_name != std.hash.Wyhash.hash(0, name) | custom else plain.local_name != full.local_name) return false;
         var a = element.first_attr;
         var b = other.first_attr;
-        while (a) |attr| : ({
-            a = attr.next;
+        while (true) : ({
+            a = a.?.next;
             b = b.?.next;
         }) {
+            while (b) |unread| : (b = unread.next) if (plain_tree.attrId(localName(unread)) != null) break;
+            const attr = a orelse break;
             const twin = b orelse return false;
             const id = twin.node.local_name;
             for ([_]usize{ lxb.attr_class, lxb.attr_id, lxb.attr_href, lxb.attr_alt, lxb.attr_style }) |fixed| {
                 if ((attr.node.local_name == fixed) != (id == fixed)) return false;
             }
             if (!std.mem.eql(u8, attr.value(), twin.value())) return false;
-            if (other.attr(attr.plainName()) == null) return false;
+            if (!std.mem.eql(u8, attr.plainName(), localName(twin))) return false;
         }
         if (b != null) return false;
     } else if (!std.mem.eql(u8, plain.data(), full.data())) return false;
@@ -476,6 +478,12 @@ fn isSameTree(plain: *Node, full: *Node) bool {
         b = b.?.next;
     }
 }
+
+fn localName(attr: *lxb.Attr) []const u8 {
+    var length: usize = 0;
+    return (lxb_dom_attr_local_name_noi(attr, &length) orelse return "")[0..length];
+}
+extern "c" fn lxb_dom_attr_local_name_noi(attr: *lxb.Attr, len: *usize) ?[*]const u8;
 
 fn parseAny(html: []const u8) Error!lxb.Document {
     var doc: ?lxb.Document = null;
@@ -3002,7 +3010,7 @@ const Writer = struct {
         }
 
         /// Leading digits, as browsers read them.
-        fn spanOf(node: *Node, name: []const u8) usize {
+        fn spanOf(node: *Node, comptime name: []const u8) usize {
             const value = std.mem.trimStart(u8, node.element().?.attr(name) orelse return 1, " \t\r\n+");
             const digits = value[0 .. std.mem.findNone(u8, value, "0123456789") orelse value.len];
             return std.fmt.parseInt(usize, digits, 10) catch |err| switch (err) {
@@ -3589,7 +3597,7 @@ fn codeLanguage(pre: *Node) []const u8 {
 }
 
 fn languageOf(element: *lxb.Element) ?[]const u8 {
-    for ([_][]const u8{ "data-lang", "data-language" }) |name| {
+    inline for (.{ "data-lang", "data-language" }) |name| {
         if (element.attr(name)) |value| if (validLanguage(value)) |language| return language;
     }
     // Old READMEs write `<pre lang="python">`; elsewhere it is the language of the reader.

@@ -789,7 +789,7 @@ fn getAttribute(engine: *Engine, args: []const q.Value) Throw!q.Value {
     const el = try unwrapElement(engine, args[0]);
     const name = try engine.text(args[1]);
     defer name.free();
-    return engine.string(el.attr(name.slice()) orelse return .null);
+    return engine.string(el.anyAttr(name.slice()) orelse return .null);
 }
 
 fn setAttribute(engine: *Engine, args: []const q.Value) Throw!q.Value {
