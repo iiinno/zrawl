@@ -467,6 +467,47 @@ const script_marks = [_][]const u8{
     "document.getElementById(",
 };
 
+/// Whether two or three bytes that some mark of a script or `{{` has are in the text. One run over the
+/// text for all of them; false only where none is.
+fn mayHoldScript(text: []const u8) bool {
+    const lanes = 16;
+    const Block = @Vector(lanes, u8);
+    const Mask = @Int(.unsigned, lanes);
+    const eq = struct {
+        inline fn eq(block: Block, byte: u8) Mask {
+            return @bitCast(block == @as(Block, @splat(byte)));
+        }
+    }.eq;
+    var i: usize = 0;
+    while (i + lanes + 2 <= text.len) : (i += lanes) {
+        const one: Block = text[i..][0..lanes].*;
+        const two: Block = text[i + 1 ..][0..lanes].*;
+        const three: Block = text[i + 2 ..][0..lanes].*;
+        // A parenthesis in Markdown stands mostly after `]` or a space.
+        const found = (eq(two, '(') & ~(eq(one, ']') | eq(one, ' '))) | (eq(one, '_') & eq(two, '_')) | (eq(one, '{') & eq(two, '{')) |
+            (eq(one, 'a') & eq(two, 'L')) | (eq(one, 'k') & eq(two, 'C')) | (eq(one, 'g') & eq(two, 'm')) |
+            (eq(one, 't') & eq(two, 'm') & eq(three, '.'));
+        if (found != 0) return true;
+    }
+    for (i..text.len -| 1) |at| {
+        const one = text[at];
+        const two = text[at + 1];
+        if (two == '(' and one != ']' and one != ' ') return true;
+        for ([_]*const [2]u8{ "__", "{{", "aL", "kC", "gm", "tm" }) |pair| if (one == pair[0] and two == pair[1]) return true;
+    }
+    return false;
+}
+
+test "no mark of a script is missed" {
+    for (script_marks ++ .{"{{"}) |mark| for (0..40) |before| {
+        var buffer: [120]u8 = @splat('x');
+        @memcpy(buffer[before..][0..mark.len], mark);
+        try testing.expect(mayHoldScript(buffer[0 .. before + mark.len]));
+        try testing.expect(mayHoldScript(&buffer));
+    };
+    try testing.expect(!mayHoldScript("[A treatment](/of/atm) (that) is [plain](/x) text about a length of 12 metres"));
+}
+
 /// How much of a long text is searched for code.
 const code_scan_bytes = 16 * 1024;
 
@@ -476,6 +517,7 @@ fn isCode(markdown: []const u8, response: types.HttpResponse) bool {
     if (response.body.len == 0 or !waf.mayBeHtml(response.content_type)) return false;
     const start = markdown[0..@min(markdown.len, code_scan_bytes)];
     // Nearly every page is done here.
+    if (!mayHoldScript(start)) return false;
     for (script_marks ++ .{"{{"}) |mark| {
         if (scan.find(start, mark) != null) break;
     } else return false;

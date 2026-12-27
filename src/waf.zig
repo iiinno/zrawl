@@ -142,6 +142,9 @@ pub fn detect(response: HttpResponse) Verdict {
         if (large and text_scan.find(body, cloudflare_challenge_script) == null) return .{};
     }
 
+    // Nearly every page is done here. Only Anubis is looked for in a longer text.
+    if (!from_headers.blocked() and !suspicious and showsText(body, max_text_normal_status) and !contains(body, anubis_challenge)) return .{};
+
     const page = scan(body);
     if (!from_headers.blocked() and !suspicious) {
         if (page.text_chars > max_text_normal_status and !page.has(anubis_challenge)) return .{};
@@ -316,12 +319,26 @@ const Page = struct {
 
     fn addText(self: *Page, bytes: []const u8) void {
         self.mark(.text, bytes);
-        for (bytes) |c| {
-            const continuation = c & 0xC0 == 0x80;
-            if (!continuation and !std.ascii.isWhitespace(c)) self.text_chars += 1;
-        }
+        self.text_chars += textChars(bytes);
     }
 };
+
+/// Whether the page shows more than `enough` characters of text, as `Page.text_chars` counts them.
+fn showsText(html: []const u8, enough: usize) bool {
+    var chars: usize = 0;
+    var segments: Segments = .{ .html = html };
+    while (segments.next()) |segment| if (segment == .text) {
+        chars += textChars(segment.text);
+        if (chars > enough) return true;
+    };
+    return false;
+}
+
+fn textChars(bytes: []const u8) usize {
+    var chars: usize = 0;
+    for (bytes) |c| chars += @intFromBool(c & 0xC0 != 0x80 and !std.ascii.isWhitespace(c));
+    return chars;
+}
 
 fn scan(html: []const u8) Page {
     var page: Page = .{};
@@ -434,12 +451,7 @@ fn tagEnd(html: []const u8, start: usize) usize {
 
 /// `needle` must be lower case.
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len > haystack.len) return false;
-    for (0..haystack.len - needle.len + 1) |i| {
-        if (std.ascii.toLower(haystack[i]) == needle[0] and
-            std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
-    }
-    return false;
+    return text_scan.findIgnoreCasePos(haystack, 0, needle) != null;
 }
 
 // Tests

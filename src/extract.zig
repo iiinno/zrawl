@@ -678,8 +678,8 @@ fn placeStreamedSegments(arena: Allocator, doc: lxb.Document, html: []const u8) 
     }
 
     var rest = html;
-    while (std.mem.cut(u8, rest, "$R")) |parts| {
-        rest = parts[1];
+    while (scan.find(rest, "$R")) |call| {
+        rest = rest[call + 2 ..];
         if (rest.len < 3 or !std.mem.startsWith(u8, rest[1..], "(\"")) continue;
         const kind = rest[0];
         const first, const tail = std.mem.cutScalar(u8, rest[3..], '"') orelse return;
@@ -2340,7 +2340,22 @@ fn wordCount(text: []const u8) usize {
     var words: usize = 0;
     var ideographs: usize = 0;
     var in_word = false;
-    for (text) |c| {
+    const lanes = 16;
+    const Block = @Vector(lanes, u8);
+    var i: usize = 0;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const block: Block = text[i..][0..lanes].*;
+        const wide: u16 = @bitCast(block >= @as(Block, @splat(0xE3)));
+        const small = block | @as(Block, @splat(0x20));
+        const are_letters: u16 = @as(u16, @bitCast(block >= @as(Block, @splat(0x80)))) |
+            @as(u16, @bitCast(small -% @as(Block, @splat('a')) < @as(Block, @splat(26)))) |
+            @as(u16, @bitCast(block -% @as(Block, @splat('0')) < @as(Block, @splat(10))));
+        const starts = are_letters & ~((are_letters << 1) | @intFromBool(in_word));
+        ideographs += @popCount(wide);
+        words += @popCount(starts & ~wide);
+        in_word = are_letters >> (lanes - 1) != 0;
+    }
+    for (text[i..]) |c| {
         ideographs += @intFromBool(c >= 0xE3);
         const is_letter = std.ascii.isAlphanumeric(c) or c >= 0x80;
         words += @intFromBool(is_letter and !in_word and c < 0xE3);
@@ -4987,6 +5002,30 @@ test "figures and lists are not lost to the one piece of prose beside them" {
         const list = try extract(testing.allocator, "<body>" ++ lead ++ more, .{ .url = case[0] });
         defer deinit(testing.allocator, list);
         try testing.expectEqual(case[1], scan.find(list.markdown, "prize winner") != null);
+    }
+}
+
+test "words are counted sixteen bytes at a time as one by one" {
+    var random: std.Random.DefaultPrng = .init(3);
+    const r = random.random();
+    var buffer: [70]u8 = undefined;
+    for (0..20_000) |_| {
+        const text = buffer[0..r.uintAtMost(usize, buffer.len)];
+        for (text) |*c| c.* = switch (r.uintLessThan(u8, 4)) {
+            0 => r.int(u8),
+            1 => ' ',
+            else => r.intRangeAtMost(u8, '0', 'z'),
+        };
+        var words: usize = 0;
+        var ideographs: usize = 0;
+        var in_word = false;
+        for (text) |c| {
+            const is_letter = std.ascii.isAlphanumeric(c) or c >= 0x80;
+            ideographs += @intFromBool(c >= 0xE3);
+            words += @intFromBool(is_letter and !in_word and c < 0xE3);
+            in_word = is_letter;
+        }
+        try testing.expectEqual(words + ideographs / 2, wordCount(text));
     }
 }
 
