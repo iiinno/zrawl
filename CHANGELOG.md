@@ -13,7 +13,10 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
   embedded QuickJS-NG, headless Chrome and headed Chrome in that order, and
   stops at the first one that returns the whole body.
 - A page that cannot be read is a typed failure, such as `blocked`, `thin` or
-  `timeout`. Interactive bot checks are not clicked.
+  `timeout`.
+- A site that refuses is asked again as Firefox and as Safari on an iPhone before
+  Chrome starts. The answer that worked is remembered for each host for 7 days.
+- `--by-hand` opens a Chrome window and waits while you pass a check yourself.
 - X posts, articles, replies and profiles, Reddit posts, listings, users and
   wikis, Stack Exchange questions, Bluesky and YouTube are read without Chrome
   and without a login. X search, X lists and Reddit search return a typed
@@ -28,21 +31,25 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - `zrawl map` lists the URLs of a site without a browser.
 
 - Well-formed pages are read without lexbor, and whole pages are searched 16
-  bytes at a time. A batch of saved pages takes about 40% less CPU time.
+  bytes at a time. A batch of saved pages takes about 70% less CPU time.
 - A list of goods is found when the page calls it related goods or hides it, and
   sections such as "People who viewed this item" are left out of shop pages.
 - A price or a count that is the only one in the JSON-LD of a page is no longer
   lost in the release build.
 - Laws in the e-Gov search and npm packages are read from their public APIs.
-- `--archive-fallback` reads a page that is gone from the Wayback Machine and
-  says so, with the date of the copy.
+- `--archive-fallback` reads a page that is gone or that refuses from the Wayback
+  Machine and says so, with the date of the copy. For a paper it looks for the
+  open full text first.
+- The next page of a batch is fetched while the last ones are being read. The
+  number of requests at once stays within `--concurrency`.
+- Figures in tables and the list on the page of a section are no longer lost to a
+  short piece of prose beside them.
 - Several URLs, local files and POST requests work, and a batch can be resumed
   with `--checkpoint`.
 - Login pages, consent walls and congestion notices are typed failures, and the
   exit code tells them apart.
 - `--token-file` sends an API token to one host without showing it.
-- A site that says programs need its permission is not asked again with a
-  browser. A refused PDF is reported as `blocked`.
+- A refused PDF is reported as `blocked`.
 
 - A page that ships only the frame of a list, such as a tag page on note, goes
   on to the browser instead of returning the heading alone.

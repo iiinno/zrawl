@@ -30,7 +30,7 @@ Remove real cookies, tokens and proxy passwords from the report.
 - **`--header` and `--cookie`** are not sent to another origin after a redirect, except a `User-Agent` header. They are not sent to the public APIs that Zrawl reads for X, Reddit and similar sites, or to other origins that page scripts ask for. With `--stdin` they go to every site in the list.
 - **`--token-file`** sends a token to one host over HTTPS only. The token does not go to another origin after a redirect, to a browser, to the public APIs or into the cache, and it is removed from the output if the site echoes it. A file that other users can read is refused.
 - **The body of `--data`** is not sent again to another origin after a redirect.
-- **`--archive-fallback`** sends the URL to archive.org, without your headers and cookies. It is off by default, and it skips internal hosts and hosts with a token.
+- **`--archive-fallback`** sends the URL to archive.org, and the identifier of a paper to openalex.org and crossref.org, without your headers and cookies. It is off by default, and it skips internal hosts and hosts with a token.
 - **Proxy passwords, headers and cookies** do not appear in the output or in error messages. Other users of the machine can see command-line arguments, so put proxy passwords in `ZRAWL_PROXIES`.
 - **`--state-file`** is written with mode 0600 and replaced atomically. A symbolic link is refused. Each site gets only the cookies whose domain, path and `Secure` attribute match.
 
@@ -46,6 +46,6 @@ Remove real cookies, tokens and proxy passwords from the report.
 
 ## What Zrawl does not do
 
-- It does not solve CAPTCHAs, click interactive challenges or call solving services. It returns a typed failure such as `blocked`.
+- It does not solve CAPTCHAs, click interactive challenges or call solving services. It returns a typed failure such as `blocked`. With `--by-hand` you pass the check yourself in a window.
 - `--wrap-untrusted` marks where the text of a page begins and ends. It does not check the text.
 - It does not make the content of a page safe. Treat the text of a page as untrusted input, above all when you pass it to an AI agent.

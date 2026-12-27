@@ -135,7 +135,8 @@ zigxng search "sqlite wal checkpoint" --max-results 4 --urls-only \
 | `--header "Name: value"`, `--cookie "a=1; b=2"` | Send extra headers or cookies. Both turn the cache off |
 | `--token-file HOST=PATH` | Send the token in this file to this host only, as `Authorization: Bearer`. A file with `Name: value` sends that header instead |
 | `--method POST`, `--data BODY\|@PATH` | Send a POST request. JSON is recognised, anything else goes as a form |
-| `--archive-fallback` | If the page is gone (404, 410, no such host, no connection), read the last copy in the Wayback Machine. The output names its date, and `source` is `archive`. This sends the URL to archive.org |
+| `--archive-fallback` | If the page is gone, cannot be reached or refuses, read the last copy in the Wayback Machine. For a paper, look for the open full text first. `source` is `archive` or `open_copy`, and the output names the date or the place. This sends the URL to archive.org, and for a paper its identifier to openalex.org and crossref.org |
+| `--by-hand` | Open a Chrome window and wait, up to 180 seconds, while you pass the check yourself. Then read the page. It needs a desktop and one URL |
 | `--state-file PATH` | Read cookies from this file and write them back after each page. The format is Playwright's `storageState`. It turns the cache off and cannot be combined with `--cookie` |
 | `--no-js` | Skip the step that runs page scripts without a browser |
 | `--no-daemon` | Do not use the shared background Chrome |
@@ -178,7 +179,7 @@ Set `ZRAWL_CHROME_PATH` to choose the browser.
 
 These readers do not receive your `--header`, `--cookie` and `--state-file` values. Add `--tier browser` to open the page itself with them.
 
-**Bot checks.** Zrawl does not click interactive challenges or solve CAPTCHAs. A page behind one fails with `blocked`. Checks by DataDome, for example on Reuters and G2, pass on some runs and not on others.
+**Bot checks.** When a site refuses, Zrawl asks again as Firefox and as Safari on an iPhone, and then opens the page in Chrome. It does not solve CAPTCHAs or click interactive challenges for you. A page that still refuses fails with `blocked`. Then `--archive-fallback` reads a public copy, and `--by-hand` lets you pass the check yourself. Checks by DataDome pass on some runs and not on others.
 
 **Missed goals.** Version 0.1.0 does not meet three of its own goals:
 
