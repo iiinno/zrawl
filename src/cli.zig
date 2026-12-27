@@ -1350,10 +1350,39 @@ fn stringField(js: *std.json.Stringify, name: []const u8, value: ?[]const u8) Wr
 }
 
 /// `Stringify.write` は UTF-8 として壊れた文字列を数値の配列にしてしまう。
-/// 取得した本文は壊れていることがあるので、壊れたバイトを U+FFFD に替えて必ず文字列で出す。
+/// また U+0085 / U+2028 / U+2029 をそのまま出すと Python の `splitlines()` 等で NDJSON の行が割れる。
+/// 壊れたバイトは U+FFFD に替え、Unicode 改行文字は \uXXXX に逃がして必ず 1 行の文字列で出す。
 fn writeString(js: *std.json.Stringify, s: []const u8) Writer.Error!void {
-    if (std.unicode.utf8ValidateSlice(s)) return js.write(s);
+    if (std.unicode.utf8ValidateSlice(s) and !hasUnicodeLineBreak(s)) return js.write(s);
     return writeStringParts(js, &.{s});
+}
+
+fn hasUnicodeLineBreak(s: []const u8) bool {
+    var i: usize = 0;
+    const Vec = @Vector(32, u8);
+    const c2: Vec = @splat(0xC2);
+    const e2: Vec = @splat(0xE2);
+    while (i + 32 <= s.len) : (i += 32) {
+        const v: Vec = s[i..][0..32].*;
+        if (@reduce(.Or, (v == c2) | (v == e2))) {
+            for (s[i .. i + 32], i..) |_, pos| {
+                if (unicodeLineBreakEscape(s[pos..]) != null) return true;
+            }
+        }
+    }
+    while (i < s.len) : (i += 1) {
+        if (unicodeLineBreakEscape(s[i..]) != null) return true;
+    }
+    return false;
+}
+
+fn unicodeLineBreakEscape(s: []const u8) ?struct { len: usize, esc: []const u8 } {
+    if (s.len >= 2 and s[0] == 0xC2 and s[1] == 0x85) return .{ .len = 2, .esc = "\\u0085" };
+    if (s.len >= 3 and s[0] == 0xE2 and s[1] == 0x80) {
+        if (s[2] == 0xA8) return .{ .len = 3, .esc = "\\u2028" };
+        if (s[2] == 0xA9) return .{ .len = 3, .esc = "\\u2029" };
+    }
+    return null;
 }
 
 /// `parts` をつないだ 1 つの文字列。
@@ -1369,6 +1398,13 @@ fn writeStringChars(out: *Writer, s: []const u8) Writer.Error!void {
     var valid_from: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
+        if (unicodeLineBreakEscape(s[i..])) |lb| {
+            try std.json.Stringify.encodeJsonStringChars(s[valid_from..i], .{}, out);
+            try out.writeAll(lb.esc);
+            i += lb.len;
+            valid_from = i;
+            continue;
+        }
         if (validSequenceLen(s[i..])) |len| {
             i += len;
             continue;
@@ -2262,4 +2298,23 @@ test "--token-file はホストとパスに分け、読めない値を報告に�
     for ([_][:0]const u8{ "SECRET", "=SECRET", "api.test=", "https://api.test/=SECRET" }) |bad| {
         try expectParseError(error.InvalidValue, "--token-file", &.{ "auto", url, "--token-file", bad });
     }
+}
+
+test "NDJSON は U+0085・U+2028・U+2029 を \\uXXXX に逃がして 1 行に保つ" {
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const raw = "first\u{0085}second\u{2028}third\u{2029}end";
+    try writeJsonLine(&out.writer, .{ .format = .json }, .{ .url = "https://a.test/", .title = raw, .markdown = raw });
+    const line = out.written();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
+    try testing.expectEqual(null, std.mem.find(u8, line, "\u{0085}"));
+    try testing.expectEqual(null, std.mem.find(u8, line, "\u{2028}"));
+    try testing.expectEqual(null, std.mem.find(u8, line, "\u{2029}"));
+    try testing.expect(std.mem.find(u8, line, "\\u0085") != null);
+    try testing.expect(std.mem.find(u8, line, "\\u2028") != null);
+    try testing.expect(std.mem.find(u8, line, "\\u2029") != null);
+    const parsed = try std.json.parseFromSlice(struct { title: []const u8, markdown: []const u8 }, testing.allocator, line, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqualStrings(raw, parsed.value.title);
+    try testing.expectEqualStrings(raw, parsed.value.markdown);
 }

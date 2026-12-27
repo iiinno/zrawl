@@ -549,6 +549,8 @@ const Page = struct {
     frames: []const types.HttpResponse = &.{},
     /// ブラウザ段では `response` の文字列の持ち主。null なら `response` 自身が持つ。
     browser_result: ?chrome.FetchResult = null,
+    /// 抽出時と同じ DOM から集めたメタデータ。null なら必要時に HTML から読み直す。
+    meta: ?metadata.Metadata = null,
 
     /// Cloudflare の検査を通ったときの Cookie があるか。ほかの WAF の Cookie は、検査を受けなくても付く。
     fn passedCheck(page: Page) bool {
@@ -566,6 +568,7 @@ const Page = struct {
 
     fn deinit(page: *Page, gpa: Allocator) void {
         extract.deinit(gpa, page.extract);
+        if (page.meta) |m| m.deinit();
         gpa.free(page.author);
         freeResponses(gpa, page.frames);
         if (page.browser_result) |*r| r.deinit() else http.freeResponse(gpa, page.response);
@@ -866,6 +869,7 @@ fn readLocal(arena: Allocator, gpa: Allocator, io: Io, opts: cli.AutoOptions) !c
     const page = found.page(response);
     defer {
         extract.deinit(gpa, page.extract);
+        if (page.meta) |m| m.deinit();
         gpa.free(page.author);
     }
     var report: cli.Report = .{ .url = opts.url, .title = try arena.dupe(u8, page.extract.title), .elapsed_ms = elapsedSince(io, started) };
@@ -1104,10 +1108,25 @@ fn linksOf(arena: Allocator, page: Page) Allocator.Error!?[]const cli.Link {
 }
 
 /// `links` は、数えてあれば渡す。
+fn dupeOpt(arena: Allocator, value: ?[]const u8) Allocator.Error!?[]const u8 {
+    return if (value) |s| try arena.dupe(u8, s) else null;
+}
+
 fn factsOf(arena: Allocator, page: Page, links: ?[]const cli.Link) Allocator.Error!cli.Metadata {
     if (!page.is_html) return .{
         .author = if (page.author.len > 0) try arena.dupe(u8, page.author) else null,
         .page_type = if (page.is_literal) cli.literal_page_type else null,
+    };
+    if (page.meta) |found| return .{
+        .description = try dupeOpt(arena, found.description),
+        .author = try dupeOpt(arena, found.author),
+        .published_at = try dupeOpt(arena, found.published_at),
+        .modified_at = try dupeOpt(arena, found.modified_at),
+        .canonical_url = try dupeOpt(arena, found.canonical_url),
+        .language = try dupeOpt(arena, found.language),
+        .site_name = try dupeOpt(arena, found.site_name),
+        .page_type = @tagName(found.page_type),
+        .links_count = if (links) |list| list.len else found.links_count,
     };
     const found = metadata.extractMetadata(arena, try utf8Html(arena, page.response), page.response.final_url) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2169,10 +2188,11 @@ const Extracted = struct {
     is_literal: bool = false,
     /// `result` と同じく `gpa` のもの。
     author: []const u8 = "",
+    meta: ?metadata.Metadata = null,
 
     /// `found` と `response` の持ち主を `Page` に移す。
     fn page(found: Extracted, response: types.HttpResponse) Page {
-        return .{ .response = response, .extract = found.result, .detail = found.detail, .is_html = found.is_html, .is_literal = found.is_literal, .author = found.author };
+        return .{ .response = response, .extract = found.result, .detail = found.detail, .is_html = found.is_html, .is_literal = found.is_literal, .author = found.author, .meta = found.meta };
     }
 };
 
@@ -2183,10 +2203,17 @@ fn extractResponse(gpa: Allocator, response: types.HttpResponse) extract.Error!E
     if (std.mem.startsWith(u8, response.body, "PK\x03\x04")) return .{ .result = try plainResult(gpa, "", "", .unsupported_type), .detail = "ZIP" };
     const declared = bodyKind(response.content_type);
     const kind: BodyKind = if (declared == .binary and isPlainText(response.content_type, response.body)) .text else declared;
-    if (kind == .page) return .{
-        .result = try extract.extract(gpa, response.body, .{ .url = response.final_url, .content_type = response.content_type }),
-        .is_html = !extract.isJson(response.content_type),
-    };
+    if (kind == .page) {
+        const is_html = !extract.isJson(response.content_type);
+        var meta: ?metadata.Metadata = null;
+        errdefer if (meta) |m| m.deinit();
+        const result = try extract.extract(gpa, response.body, .{
+            .url = response.final_url,
+            .content_type = response.content_type,
+            .metadata_out = if (is_html) &meta else null,
+        });
+        return .{ .result = result, .is_html = is_html, .meta = meta };
+    }
     const decoded = if (kind == .text and extract.needsDecoding(response.body)) lexbor.decodeToUtf8(gpa, response.body, response.content_type) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseFailed => null,

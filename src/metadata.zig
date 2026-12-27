@@ -365,6 +365,14 @@ pub fn extractMetadata(gpa: Allocator, html: []const u8, url: []const u8) Error!
     const scratch = scratch_state.allocator();
     const doc = try extract.parseLean(try utf8Of(scratch, html));
     defer doc.deinit();
+    return extractFromDoc(gpa, doc, url);
+}
+
+/// Extract metadata from an already-parsed `doc`, avoiding a second DOM parse.
+pub fn extractFromDoc(gpa: Allocator, doc: lxb.Document, url: []const u8) Error!Metadata {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
 
     var facts: Facts = .{ .arena = scratch };
     var walk: Walk = .{ .root = doc.root(), .at = doc.root() };
@@ -375,7 +383,7 @@ pub fn extractMetadata(gpa: Allocator, html: []const u8, url: []const u8) Error!
     var result: Metadata = .{
         .arena = .init(gpa),
         .page_type = classify(collect(doc, url)),
-        .links_count = (try linksOf(scratch, doc, url)).len,
+        .links_count = try countLinks(scratch, doc, base),
     };
     errdefer result.deinit();
     const arena = result.arena.allocator();
@@ -823,6 +831,20 @@ pub fn extractLinks(gpa: Allocator, html: []const u8, base_url: []const u8) Erro
         links.appendAssumeCapacity(.{ .url = url, .text = try gpa.dupe(u8, link.text) });
     }
     return links.toOwnedSlice(gpa);
+}
+
+fn countLinks(arena: Allocator, doc: lxb.Document, base: Base) Error!usize {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var walk: Walk = .{ .root = doc.root(), .at = doc.root() };
+    while (walk.next()) |node| {
+        const element = node.element() orelse continue;
+        if (node.tag() != .a and node.tag() != .area) continue;
+        const href = std.mem.trim(u8, element.attr("href") orelse continue, whitespace);
+        if (href.len == 0 or href[0] == '#') continue;
+        const resolved = try base.resolve(arena, href) orelse continue;
+        try seen.put(arena, resolved, {});
+    }
+    return seen.count();
 }
 
 fn linksOf(arena: Allocator, doc: lxb.Document, base_url: []const u8) Error![]const Link {

@@ -28,6 +28,9 @@ pub const Options = struct {
     /// Write the title of an article or a thread above its text. Without it the
     /// title is only in `ExtractResult.title`.
     keep_title: bool = false,
+    /// When set, populated with page metadata from the same parsed DOM.
+    /// The caller owns the returned `Metadata` and must call `deinit`.
+    metadata_out: ?*?metadata.Metadata = null,
 };
 
 /// Extract the main content of `html`. `title` and `markdown` of the result
@@ -50,7 +53,11 @@ pub fn extract(gpa: Allocator, html: []const u8, options: Options) Error!types.E
 
     const source = if (needsDecoding(html)) try lxb.decodeToUtf8(arena, html, options.content_type) else html;
     var data: PageData = .{};
-    const dom = try renderPage(arena, source, options, &data);
+    const dom = try renderPage(gpa, arena, source, options, &data);
+    errdefer if (options.metadata_out) |out| if (out.*) |m| {
+        m.deinit();
+        out.* = null;
+    };
 
     var best = dom;
     var used_data = false;
@@ -219,7 +226,9 @@ const sparse_page = 500;
 fn takeLonger(arena: Allocator, scratch: *std.heap.ArenaAllocator, html: []const u8, options: Options, best: *Rendered) Error!bool {
     defer _ = scratch.reset(.free_all);
     var ignored: PageData = .{};
-    const candidate = try renderPage(scratch.allocator(), html, options, &ignored);
+    var decoded_options = options;
+    decoded_options.metadata_out = null;
+    const candidate = try renderPage(scratch.allocator(), scratch.allocator(), html, decoded_options, &ignored);
     if (candidate.size.weight * 2 <= best.size.weight * 3) return false;
     best.* = candidate;
     best.title = try arena.dupe(u8, candidate.title);
@@ -266,15 +275,24 @@ const Rendered = struct {
     is_whole: bool = false,
 };
 
-fn renderPage(arena: Allocator, html: []const u8, options: Options, data: *PageData) Error!Rendered {
+fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Options, data: *PageData) Error!Rendered {
     const url = options.url;
     const doc = try parseLean(html);
     defer doc.deinit();
+    const collected_meta: ?metadata.Metadata = if (options.metadata_out) |out| meta: {
+        const m = try metadata.extractFromDoc(gpa, doc, url);
+        out.* = m;
+        break :meta m;
+    } else null;
+    errdefer if (options.metadata_out) |out| if (out.*) |m| {
+        m.deinit();
+        out.* = null;
+    };
     try placeStreamedSegments(arena, doc, html);
     dropPrograms(doc);
 
     var page: Page = .init(arena, doc, data);
-    page.kind = metadata.classify(metadata.collect(doc, url));
+    page.kind = if (collected_meta) |m| m.page_type else metadata.classify(metadata.collect(doc, url));
     page.is_front = isFrontPage(url);
     page.has_tex = std.mem.find(u8, html, "\"math/tex") != null;
     page.keep_title = options.keep_title or switch (page.kind) {
@@ -290,22 +308,24 @@ fn renderPage(arena: Allocator, html: []const u8, options: Options, data: *PageD
     var writer: Writer = try .init(arena, &page, url);
     try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
 
-    const visible = measure(writer.out.items).weight;
-    if (visible < sparse_page and page.fallback_text >= sparse_page and page.fallback_text > 2 * visible) {
+    var size = measure(writer.out.items);
+    if (size.weight < sparse_page and page.fallback_text >= sparse_page and page.fallback_text > 2 * size.weight) {
         // Forum software in particular gives readers without scripts the whole thread.
         page.keep_fallback = true;
         try page.analyze();
         writer = try .init(arena, &page, url);
         try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
+        size = measure(writer.out.items);
     }
-    if (measure(writer.out.items).weight < sparse_page and page.concealed_text >= sparse_page) {
+    if (size.weight < sparse_page and page.concealed_text >= sparse_page) {
         // The whole page waits for a script to show it.
         page.reveal = true;
         try page.analyze();
         writer = try .init(arena, &page, url);
         try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
+        size = measure(writer.out.items);
     }
-    if (measure(writer.out.items).weight < 200 and !page.is_whole) {
+    if (size.weight < 200 and !page.is_whole) {
         // The class names may have misled: keep what only they marked as noise,
         // and side columns, as long as that is not just links.
         page.relaxed = true;
@@ -314,13 +334,14 @@ fn renderPage(arena: Allocator, html: []const u8, options: Options, data: *PageD
         if (statOf(root)) |stat| if (stat.text - stat.link >= 200) {
             writer = try .init(arena, &page, url);
             try writer.writeRoot(root);
+            size = measure(writer.out.items);
         };
     }
     const title = try writer.pageTitle();
     return .{
         .title = title,
         .markdown = writer.out.items,
-        .size = measure(writer.out.items),
+        .size = size,
         .headings = writer.heading_count,
         .is_remnant = !page.is_whole and page.isRemnant(writer.out.items),
         .is_whole = page.is_whole,
@@ -354,25 +375,24 @@ pub fn renderNodes(gpa: Allocator, doc: lxb.Document, nodes: []const *Node, url:
 // ---------------------------------------------------------------------------
 // Large scripts
 
-/// Bytes from which the source of a script or a style sheet stays out of the
-/// tree. Some pages carry ten times their markup as data for their scripts.
-const large_script = 64 << 10;
+/// Bytes from which the body of a script, style sheet, or inline SVG stays out
+/// of the DOM tree. Neither extraction nor metadata reads them.
+const large_script = 256;
 
 extern "c" fn lxb_html_document_parse_chunk_begin(document: *anyopaque) lxb.Status;
 extern "c" fn lxb_html_document_parse_chunk(document: *anyopaque, html: [*]const u8, size: usize) lxb.Status;
 extern "c" fn lxb_html_document_parse_chunk_end(document: *anyopaque) lxb.Status;
 
-/// Parse the page with its large scripts and style sheets empty. JSON-LD and
-/// formulas are kept, because they are read from the tree.
+/// Parse the page with non-data scripts, style sheets, and inline SVGs empty.
+/// JSON-LD and MathJax formulas are kept because they are read from the tree.
 pub fn parseLean(html: []const u8) Error!lxb.Document {
     var doc: ?lxb.Document = null;
     errdefer if (doc) |started| started.deinit();
     var fed: usize = 0;
     var texts: RawTexts = .{ .html = html };
     while (texts.next()) |raw| {
-        if (raw.end - raw.start < large_script or std.mem.find(u8, raw.tag, "ld+json") != null or std.mem.find(u8, raw.tag, "math/tex") != null) continue;
-        // `<!--` in a script changes where it ends.
-        if (std.mem.find(u8, html[raw.start..raw.end], "<!--") != null) continue;
+        if (raw.end - raw.start < large_script) continue;
+        if (raw.is_script and (std.mem.find(u8, raw.tag, "ld+json") != null or std.mem.find(u8, raw.tag, "math/tex") != null or std.mem.find(u8, html[raw.start..raw.end], "<!--") != null)) continue;
         if (doc == null) {
             doc = try .parse("");
             if (lxb_html_document_parse_chunk_begin(doc.?.raw) != lxb.status_ok) return error.ParseFailed;
@@ -386,28 +406,56 @@ pub fn parseLean(html: []const u8) Error!lxb.Document {
     return lean;
 }
 
-/// The scripts and style sheets in the source of a page.
+/// The scripts, style sheets, and inline SVGs in the source of a page.
 const RawTexts = struct {
     html: []const u8,
     at: usize = 0,
 
     /// `tag` is the start tag without its brackets; the text is `html[start..end]`.
-    const RawText = struct { tag: []const u8, start: usize, end: usize };
+    const RawText = struct { tag: []const u8, start: usize, end: usize, is_script: bool };
+
+    fn isTagDelim(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '/' or c == '>';
+    }
 
     fn next(self: *RawTexts) ?RawText {
         const html = self.html;
         while (std.mem.findScalarPos(u8, html, self.at, '<')) |open| {
             const rest = html[open + 1 ..];
             self.at = open + 1;
-            if (std.mem.startsWith(u8, rest, "!--")) {
-                self.at = (std.mem.findPos(u8, html, open + 4, "-->") orelse return null) + 3;
+            if (rest.len < 4) continue;
+            const c0 = rest[0];
+            if (c0 == '!') {
+                if (std.mem.startsWith(u8, rest, "!--")) {
+                    self.at = (std.mem.findPos(u8, html, open + 4, "-->") orelse return null) + 3;
+                }
                 continue;
             }
-            const name = for ([_][]const u8{ "script", "style", "textarea", "title" }) |name| {
-                if (std.ascii.startsWithIgnoreCase(rest, name) and rest.len > name.len and
-                    std.mem.findScalar(u8, " \t\r\n/>", rest[name.len]) != null) break name;
-            } else continue;
-            const start = (tagEnd(html, open) orelse return null) + 1;
+            const lower = c0 | 0x20;
+            if (lower != 's' and lower != 't') continue;
+            const name: []const u8 = if (lower == 's') blk: {
+                if (rest.len > 6 and std.ascii.startsWithIgnoreCase(rest, "script") and isTagDelim(rest[6])) break :blk "script";
+                if (rest.len > 5 and std.ascii.startsWithIgnoreCase(rest, "style") and isTagDelim(rest[5])) break :blk "style";
+                if (rest.len > 3 and std.ascii.startsWithIgnoreCase(rest, "svg") and isTagDelim(rest[3])) break :blk "svg";
+                continue;
+            } else blk: {
+                if (rest.len > 8 and std.ascii.startsWithIgnoreCase(rest, "textarea") and isTagDelim(rest[8])) break :blk "textarea";
+                if (rest.len > 5 and std.ascii.startsWithIgnoreCase(rest, "title") and isTagDelim(rest[5])) break :blk "title";
+                continue;
+            };
+            const close_gt = tagEnd(html, open) orelse return null;
+            const start = close_gt + 1;
+            if (std.mem.eql(u8, name, "svg")) {
+                // Self-closing `<svg ... />` has no body.
+                const tag_body = std.mem.trimEnd(u8, html[open + 1 .. close_gt], " \t\r\n");
+                if (tag_body.len > 0 and tag_body[tag_body.len - 1] == '/') {
+                    self.at = start;
+                    continue;
+                }
+                const end = findSvgEnd(html, start) orelse return null;
+                self.at = end + 6;
+                return .{ .tag = html[open + 1 .. close_gt], .start = start, .end = end, .is_script = false };
+            }
             var end = start;
             self.at = while (std.mem.findPos(u8, html, end, "</")) |close| {
                 if (std.ascii.startsWithIgnoreCase(html[close + 2 ..], name)) {
@@ -416,7 +464,27 @@ const RawTexts = struct {
                 }
                 end = close + 2;
             } else return null;
-            if (name[0] == 's') return .{ .tag = html[open + 1 .. start - 1], .start = start, .end = end };
+            if (lower == 's') return .{ .tag = html[open + 1 .. close_gt], .start = start, .end = end, .is_script = name.len == 6 };
+        }
+        return null;
+    }
+
+    fn findSvgEnd(html: []const u8, start: usize) ?usize {
+        var depth: usize = 1;
+        var pos = start;
+        while (std.mem.findScalarPos(u8, html, pos, '<')) |lt| {
+            const rest = html[lt + 1 ..];
+            pos = lt + 1;
+            if (rest.len < 4) continue;
+            if (rest[0] == '/' and rest.len >= 4 and std.ascii.startsWithIgnoreCase(rest[1..], "svg") and (rest.len == 4 or isTagDelim(rest[4]))) {
+                depth -= 1;
+                if (depth == 0) return lt;
+            } else if ((rest[0] | 0x20) == 's' and rest.len > 3 and std.ascii.startsWithIgnoreCase(rest, "svg") and isTagDelim(rest[3])) {
+                const gt = tagEnd(html, lt) orelse return null;
+                const tag_body = std.mem.trimEnd(u8, html[lt + 1 .. gt], " \t\r\n");
+                if (tag_body.len == 0 or tag_body[tag_body.len - 1] != '/') depth += 1;
+                pos = gt + 1;
+            }
         }
         return null;
     }
@@ -2163,10 +2231,26 @@ fn isBlock(tag: Tag) bool {
 /// carry about as much as two letters.
 fn textWeight(text: []const u8) usize {
     var weight: usize = 0;
-    for (text, 0..) |c, i| weight += switch (c) {
+    var i: usize = 0;
+    const Vec = @Vector(32, u8);
+    const sp: Vec = @splat(0x20);
+    const hi: Vec = @splat(0x80);
+    while (i + 32 <= text.len) : (i += 32) {
+        const v: Vec = text[i..][0..32].*;
+        if (!@reduce(.Or, v >= hi)) {
+            weight += @popCount(@as(u32, @bitCast(v > sp)));
+            continue;
+        }
+        for (text[i .. i + 32], i..) |c, pos| weight += switch (c) {
+            0...0x20, 0x80...0xBF => 0,
+            0x21...0x7F, 0xC0...0xE2 => @as(usize, 1),
+            0xE3...0xFF => if (std.mem.startsWith(u8, text[pos..], "\u{3000}")) 0 else 2,
+        };
+    }
+    for (text[i..], i..) |c, pos| weight += switch (c) {
         0...0x20, 0x80...0xBF => 0,
         0x21...0x7F, 0xC0...0xE2 => @as(usize, 1),
-        0xE3...0xFF => if (std.mem.startsWith(u8, text[i..], "\u{3000}")) 0 else 2,
+        0xE3...0xFF => if (std.mem.startsWith(u8, text[pos..], "\u{3000}")) 0 else 2,
     };
     return weight;
 }
@@ -3084,12 +3168,33 @@ const Writer = struct {
                 continue;
             }
             const start = i;
-            i += 1;
-            while (i < data.len and data[i] > 0x20 and std.mem.findScalar(u8, "\xC2\xE2\xE3\xEF", data[i]) == null) i += 1;
+            i = scanWordEnd(data, i + 1);
             const word = data[start..i];
             if (word.len > max_word and !self.in_code and isMachineWord(word)) continue;
             try self.line.appendSlice(self.arena, word);
         }
+    }
+
+    /// SIMD 1-pass scan for the end of a non-whitespace word (stopping at <= 0x20 or C2/E2/E3/EF).
+    fn scanWordEnd(data: []const u8, from: usize) usize {
+        var i = from;
+        const Vec = @Vector(32, u8);
+        const sp: Vec = @splat(0x20);
+        const c2: Vec = @splat(0xC2);
+        const e2: Vec = @splat(0xE2);
+        const e3: Vec = @splat(0xE3);
+        const ef: Vec = @splat(0xEF);
+        while (i + 32 <= data.len) : (i += 32) {
+            const v: Vec = data[i..][0..32].*;
+            const stop = (v <= sp) | (v == c2) | (v == e2) | (v == e3) | (v == ef);
+            const mask: u32 = @bitCast(stop);
+            if (mask != 0) return i + @ctz(mask);
+        }
+        while (i < data.len) : (i += 1) {
+            const b = data[i];
+            if (b <= 0x20 or b == 0xC2 or b == 0xE2 or b == 0xE3 or b == 0xEF) break;
+        }
+        return i;
     }
 
     /// Longer than the words of any language that sets spaces.
@@ -4689,4 +4794,32 @@ test "asked for elements are written with everything in them" {
     const markdown = try renderNodes(testing.allocator, doc, nodes[0..count], test_url);
     defer testing.allocator.free(markdown);
     try testing.expectEqualStrings("[A](https://example.com/a)\n\nOne **two**\n", markdown);
+}
+
+test "parseLean strips inline SVG bodies and metadata_out reuses the same DOM without leaks" {
+    const paths = comptime repeat("<path d='M0 0 L10 10'/>", 20);
+    const html = "<!doctype html><html lang='en'><head><title>Tea</title><meta name='description' content='Leaf notes'></head><body>" ++
+        "<svg viewBox='0 0 1 1'/><svg><svg>" ++ paths ++ "</svg><title>icon</title></svg>" ++
+        "<main><p>First words of the text with a <a href='/more'>link</a>.</p></main></body></html>";
+    const lean = try parseLean(html);
+    defer lean.deinit();
+    var paths_in_dom: usize = 0;
+    var walk: Walk = .init(lean.root());
+    while (walk.next()) |node| if (node.type == .element and node.tag() == .svg) {
+        if (node.first_child != null) paths_in_dom += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), paths_in_dom);
+
+    const Run = struct {
+        fn run(gpa: Allocator) !void {
+            var meta: ?metadata.Metadata = null;
+            defer if (meta) |m| m.deinit();
+            const result = try extract(gpa, html, .{ .url = test_url, .metadata_out = &meta });
+            defer deinit(gpa, result);
+            try testing.expect(meta != null);
+            try testing.expectEqualStrings("Leaf notes", meta.?.description.?);
+            try testing.expectEqual(@as(usize, 1), meta.?.links_count);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
 }
