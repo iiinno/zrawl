@@ -35,6 +35,8 @@ pub const WafVendor = enum {
 pub const FailKind = enum {
     none,
     blocked,
+    /// The site sent the reader to its login form instead of the page.
+    needs_login,
     thin,
     empty,
     timeout,

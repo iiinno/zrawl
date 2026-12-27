@@ -18,6 +18,7 @@ const metadata = @import("metadata.zig");
 const office = @import("office.zig");
 const pdf = @import("pdf.zig");
 const proxy = @import("proxy.zig");
+const query = @import("query.zig");
 const rsc = @import("rsc.zig");
 const sns = @import("sns.zig");
 const ssrf_proxy = @import("ssrf_proxy.zig");
@@ -443,6 +444,9 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     // HTTP 段で受け取ったページ。スクリプトの段は、これを描く。
     var shell: ?Page = null;
     defer if (shell) |*page| page.deinit(gpa);
+    // 失敗したときに、サイトが何と答えたかを伝える。
+    var excerpt: ?[]const u8 = null;
+    var rate_limited = false;
     const failure: judge.Failure, const detail: []const u8 = while (true) {
         var remaining = opts.timeout_ms -| elapsedSince(io, started);
         var attempt_started = nowMs(io);
@@ -466,7 +470,10 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             continue;
         }
         if (tier == .http) if (turns) |s| if (site) |h| {
-            const wait_ms = try waitForTurn(s, io, h, opts, remaining) orelse break .{ .{ .kind = .blocked }, "このホストは、要求を減らすよう求めています" };
+            const wait_ms = try waitForTurn(s, io, h, opts, remaining) orelse {
+                rate_limited = true;
+                break .{ .{ .kind = .blocked }, "このホストは、要求を減らすよう求めています" };
+            };
             if (wait_ms > 0) {
                 engine.pause(wait_ms);
                 remaining = opts.timeout_ms -| elapsedSince(io, started);
@@ -499,6 +506,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
 
         const decision = judge.decide(.{
             .tier = tier,
+            .requested_url = url,
             .outcome = switch (fetched) {
                 .page => |p| .{ .page = .{ .response = p.response, .extract = p.extract, .cleared = p.passedCheck(), .scripts_drew = p.scripts_drew, .js_clean_idle = p.js_clean_idle, .drawn_before = p.drawn_before } },
                 .failed => |f| .{ .failed = .{ .kind = f.kind, .elapsed_ms = elapsed } },
@@ -509,12 +517,15 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             .remaining_ms = opts.timeout_ms -| elapsedSince(io, started),
         });
         try attempts.append(arena, decision.attempt);
+        if (decision.action != .accept and fetched == .page) if (try excerptOf(arena, fetched.page.extract)) |text| {
+            excerpt = text;
+        };
         // スクリプトを動かせば足りるかもしれないので、Cookie が役に立ったかはまだ決めない。
         if (replayed and decision.action != .escalate_js) recordReplay(store.?, site.?, decision.attempt, now);
 
         const reason = switch (fetched) {
             .failed => |f| f.detail,
-            .page => |p| p.detail,
+            .page => |p| if (p.detail.len == 0 and judge.gateOf(url, p.response) == .consent) "Cookie などへの同意を求める画面が返りました" else p.detail,
         };
         switch (decision.action) {
             .accept => {
@@ -554,6 +565,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                 return report;
             },
             .fail => |f| {
+                rate_limited = decision.rate_limit != null;
                 if (decision.rate_limit) |limit| {
                     if (turns) |s| if (site) |h| s.restHost(h, unixMs(io), limit.wait_ms) catch |err| warnCache(err);
                     if (opts.tier == null and limit.retry) {
@@ -579,7 +591,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     if (store) |s| {
         if (host) |h| switch (failure.kind) {
             // ページや回線の問題で、段の選び方は間違っていない。
-            .invalid_url, .network_error, .http_error, .unsupported_type => {},
+            .invalid_url, .network_error, .http_error, .unsupported_type, .needs_login => {},
             // 429 は混雑を表すだけで、段の選び間違いではない。
             else => for (attempts.items) |a| if (a.status != 429) s.recordFailure(h, a.tier) catch |err| warnCache(err),
         };
@@ -600,7 +612,18 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     report.error_kind = cli.ErrorKind.fromFail(failure.kind);
     report.error_message = if (detail.len == 0) describe(failure.kind) else try std.fmt.allocPrint(arena, "{s}: {s}", .{ describe(failure.kind), detail });
     report.waf_vendor = failure.vendor;
+    if (!report.ok()) {
+        report.rate_limited = rate_limited;
+        report.body_excerpt = excerpt;
+    }
     return report;
+}
+
+const max_excerpt_chars = 300;
+
+fn excerptOf(arena: Allocator, page: types.ExtractResult) Allocator.Error!?[]const u8 {
+    const text = std.mem.trim(u8, page.markdown, " \t\r\n");
+    return try arena.dupe(u8, query.truncate(if (text.len > 0) text else if (page.title.len > 0) page.title else return null, max_excerpt_chars));
 }
 
 fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata, reach: cache.Reach, now: i64) Allocator.Error!cache.PageData {
@@ -681,7 +704,7 @@ fn recordReplay(store: cache.CacheStore, host: []const u8, attempt: types.Attemp
     (if (attempt.status == 429) store.recordClearanceRateLimit(host, now) else switch (attempt.defect) {
         .none => store.recordClearanceSuccess(host),
         .blocked, .thin, .empty => store.recordClearanceRefusal(host, now),
-        .timeout, .network_error, .http_error, .invalid_url, .unsupported_type => {},
+        .timeout, .network_error, .http_error, .invalid_url, .unsupported_type, .needs_login => {},
     }) catch |err| warnCache(err);
 }
 
@@ -912,6 +935,7 @@ fn describe(kind: types.FailKind) []const u8 {
     return switch (kind) {
         .none => unreachable,
         .blocked => "サイトに拒否されました",
+        .needs_login => "ログインが要るページです",
         .thin => "本文がほとんどありません",
         .empty => "本文がありません",
         .timeout => "制限時間を超えました",
@@ -2410,6 +2434,26 @@ test "失敗も JSON で stdout に出て、終了コードは 0 にならない
     try testing.expectEqual(404, report.status.?);
     try testing.expectEqual(@as(usize, 0), err.written().len);
     try testing.expectEqual(@as(u8, 1), report.exitCode());
+}
+
+test "失敗したら、サイトが返した文章の先頭と、やり直す価値があるかを伝える" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    f.engine.http = .{ .page = .{ .status = 404, .body = article } };
+    const gone = try f.call(null, .{ .url = test_url });
+    try testing.expect(std.mem.find(u8, gone.body_excerpt.?, "本文がここにあります。") != null);
+    try testing.expect(!gone.retryable());
+    // 429 の後は、同じホストへの次の要求も通信せずに断るが、時間をおけば取れる。
+    f.engine.http = .{ .page = .{ .status = 429, .body = article } };
+    for (0..2) |_| {
+        const busy = try f.run(.{ .url = test_url, .tier = .http, .timeout_ms = 1_500 });
+        try testing.expectEqual(cli.ErrorKind.blocked, busy.error_kind.?);
+        try testing.expectEqual(3, busy.exitCode());
+    }
+    f.engine.http = .{ .page = .{ .status = 401, .body = article } };
+    const locked = try f.call(null, .{ .url = "https://b.example/" });
+    try testing.expectEqual(5, locked.exitCode());
+    try testing.expectEqual(1, locked.attempts.len);
 }
 
 test "JSON は囲んでそのまま返す" {

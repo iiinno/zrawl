@@ -62,6 +62,10 @@ pub const usage =
     \\                         出力形式、--timeout-ms、--proxy、--public-only、--allow-private
     \\  -h, --help             この説明を表示する
     \\
+    \\終了コード: 0 成功 / 1 ほかの失敗(404 など) / 2 使い方の誤り / 3 時間をおけば取れるかもしれない失敗
+    \\            4 サイトの拒否 / 5 ログインが要る / 6 本文や、頼んだ部分がない
+    \\            --stdin では、1 件でも失敗があれば 1。JSON では error_kind と retryable で見分ける
+    \\
 ;
 
 /// 本文のどこを出すか。
@@ -475,6 +479,8 @@ fn isHttpUrl(url: []const u8) bool {
 /// 出力に載せる失敗の種類。取得の失敗に、取得の外で起きる失敗を足したもの。
 pub const ErrorKind = enum {
     blocked,
+    /// ログインの画面が返った。
+    needs_login,
     thin,
     empty,
     timeout,
@@ -543,14 +549,36 @@ pub const Report = struct {
     links: ?[]const Link = null,
     /// `markdown` は `--select` に合った要素だけのもの。
     selected: bool = false,
+    /// サイトが、要求を減らすよう求めている。
+    rate_limited: bool = false,
+    /// 失敗したときに、サイトが代わりに返した文章の先頭。
+    body_excerpt: ?[]const u8 = null,
 
     pub fn ok(report: Report) bool {
         return report.source != null;
     }
 
+    /// 同じ指定で、時間をおいてもう一度頼む価値のある失敗か。
+    pub fn retryable(report: Report) bool {
+        if (report.ok()) return false;
+        return report.rate_limited or switch (report.error_kind orelse return false) {
+            .timeout, .network_error => true,
+            .http_error => report.status == null or report.status.? >= 500,
+            else => false,
+        };
+    }
+
+    /// 呼び出し側が、次に何をすればよいかを見分ける番号。使い方の「終了コード」と同じ。
     pub fn exitCode(report: Report) u8 {
         if (report.ok()) return 0;
-        return if (report.error_kind == .usage) 2 else 1;
+        if (report.retryable()) return 3;
+        return switch (report.error_kind orelse .internal) {
+            .usage, .invalid_url => 2,
+            .blocked => 4,
+            .needs_login => 5,
+            .thin, .empty, .section_not_found, .select_no_match => 6,
+            .timeout, .network_error, .http_error, .unsupported_type, .cache_miss, .internal => 1,
+        };
     }
 };
 
@@ -780,7 +808,13 @@ pub fn writeReport(stdout: *Writer, stderr: *Writer, format: types.OutputFormat,
         try stderr.print("エラー: {s}", .{if (report.error_kind) |k| @tagName(k) else "internal"});
         if (report.waf_vendor != .none) try stderr.print(" ({s})", .{@tagName(report.waf_vendor)});
         if (report.error_message) |message| try stderr.print(": {s}", .{message});
-        return stderr.writeByte('\n');
+        try stderr.writeByte('\n');
+        if (report.body_excerpt) |excerpt| {
+            try stderr.writeAll("返ってきた文章の先頭: ");
+            try writeWords(stderr, excerpt, "");
+            try stderr.writeByte('\n');
+        }
+        return;
     }
     if (report.source == .stale_cache) try stderr.writeAll("注意: 取得に失敗したため、期限切れのキャッシュを返します\n") else if (report.error_message) |message| try stderr.print("注意: {s}\n", .{message});
     if (report.query_matched == false) try stderr.writeAll("注意: 語に一致する節がないため、ページの先頭を返します\n");
@@ -842,7 +876,8 @@ pub const MapReport = struct {
     error_message: ?[]const u8 = null,
 
     pub fn exitCode(report: MapReport) u8 {
-        return if (report.error_kind == null) 0 else 1;
+        const kind = report.error_kind orelse return 0;
+        return (Report{ .url = report.url, .error_kind = kind }).exitCode();
     }
 };
 
@@ -939,6 +974,9 @@ pub fn writeJsonLine(out: *Writer, report: Report) Writer.Error!void {
         }
         try js.endArray();
     } else try js.write(null);
+    try js.objectField("retryable");
+    try js.write(report.retryable());
+    try stringField(&js, "body_excerpt", report.body_excerpt);
     try js.endObject();
     try out.writeByte('\n');
 }
@@ -1342,7 +1380,7 @@ test "取得した本文から頼まれた部分だけを残す" {
     // ない節を頼まれたら、空の本文を成功にしない。
     const missing = try applyView(arena, page, .{ .url = "u", .view = .{ .section = 3 } });
     try testing.expectEqual(ErrorKind.section_not_found, missing.error_kind.?);
-    try testing.expectEqual(1, missing.exitCode());
+    try testing.expectEqual(6, missing.exitCode());
     const failed: Report = .{ .url = "u", .error_kind = .blocked };
     try testing.expectEqualDeep(failed, try applyView(arena, failed, .{ .url = "u", .view = .outline }));
 }
@@ -1488,7 +1526,7 @@ test "成功の JSON" {
     defer output.deinit();
     try testing.expectEqualStrings("", output.err.written());
     try testing.expectEqualStrings(
-        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null}
+        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null}
         \\
     , output.out.written());
 }
@@ -1502,7 +1540,7 @@ test "メタデータとリンクの JSON" {
     });
     defer output.deinit();
     try testing.expect(std.mem.endsWith(u8, output.out.written(),
-        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}]}
+        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null}
         \\
     ));
 }
@@ -1535,7 +1573,7 @@ test "map の結果を 3 つの形式で出す" {
     const good: MapReport = .{ .url = "https://a.test/", .urls = &.{ "https://a.test/1", "https://a.test/2" }, .truncated = true };
     const failed: MapReport = .{ .url = "https://a.test/", .error_kind = .timeout, .error_message = "遅い" };
     try testing.expectEqual(0, good.exitCode());
-    try testing.expectEqual(1, failed.exitCode());
+    try testing.expectEqual(3, failed.exitCode());
     for ([_]struct { types.OutputFormat, MapReport, []const u8, []const u8 }{
         .{ .json, good, "{\"ok\":true,\"url\":\"https://a.test/\",\"count\":2,\"truncated\":true,\"urls\":[\"https://a.test/1\",\"https://a.test/2\"],\"error_kind\":null,\"error_message\":null}\n", "" },
         .{ .json, failed, "{\"ok\":false,\"url\":\"https://a.test/\",\"count\":0,\"truncated\":false,\"urls\":[],\"error_kind\":\"timeout\",\"error_message\":\"遅い\"}\n", "" },
@@ -1602,12 +1640,36 @@ test "md は本文だけを stdout に、失敗は stderr に出す" {
     try testing.expectEqualStrings("# a\n", good.out.written());
     try testing.expectEqualStrings("", good.err.written());
 
-    const failed: Report = .{ .url = "u", .error_kind = .blocked, .waf_vendor = .akamai };
+    const failed: Report = .{ .url = "u", .error_kind = .blocked, .waf_vendor = .akamai, .body_excerpt = "Access\n\nDenied" };
     var bad = try Output.init(.md, failed);
     defer bad.deinit();
     try testing.expectEqualStrings("", bad.out.written());
-    try testing.expectEqualStrings("エラー: blocked (akamai)\n", bad.err.written());
-    try testing.expectEqual(1, failed.exitCode());
+    try testing.expectEqualStrings("エラー: blocked (akamai)\n返ってきた文章の先頭: Access Denied\n", bad.err.written());
+    try testing.expectEqual(4, failed.exitCode());
+}
+
+test "終了コードと retryable で、次にすべきことを見分けられる" {
+    for ([_]struct { Report, u8, bool }{
+        .{ .{ .url = "u", .source = .live }, 0, false },
+        // 期限切れのキャッシュを返せたなら、理由があっても成功。
+        .{ .{ .url = "u", .source = .stale_cache, .error_kind = .timeout }, 0, false },
+        .{ .{ .url = "u", .error_kind = .usage }, 2, false },
+        .{ .{ .url = "u", .error_kind = .invalid_url }, 2, false },
+        .{ .{ .url = "u", .error_kind = .timeout }, 3, true },
+        .{ .{ .url = "u", .error_kind = .network_error }, 3, true },
+        .{ .{ .url = "u", .error_kind = .http_error, .status = 503 }, 3, true },
+        .{ .{ .url = "u", .error_kind = .blocked, .status = 429, .rate_limited = true }, 3, true },
+        .{ .{ .url = "u", .error_kind = .http_error, .status = 404 }, 1, false },
+        .{ .{ .url = "u", .error_kind = .blocked, .status = 403 }, 4, false },
+        .{ .{ .url = "u", .error_kind = .needs_login, .status = 401 }, 5, false },
+        .{ .{ .url = "u", .error_kind = .thin }, 6, false },
+        .{ .{ .url = "u", .error_kind = .empty }, 6, false },
+        .{ .{ .url = "u", .error_kind = .unsupported_type }, 1, false },
+        .{ .{ .url = "u", .error_kind = .cache_miss }, 1, false },
+    }) |case| {
+        try testing.expectEqual(case[1], case[0].exitCode());
+        try testing.expectEqual(case[2], case[0].retryable());
+    }
 }
 
 test "期限切れのキャッシュは成功として返し、md では stderr で知らせる" {

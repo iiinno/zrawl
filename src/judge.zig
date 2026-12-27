@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const hostOf = @import("url.zig").hostOf;
 const waf = @import("waf.zig");
 
 const Tier = types.Tier;
@@ -37,6 +38,8 @@ pub const Outcome = union(enum) {
 pub const Input = struct {
     /// Tier that produced `outcome`.
     tier: Tier,
+    /// The page the caller asked for. Empty when unknown; a login form is then not told from a page.
+    requested_url: []const u8 = "",
     outcome: Outcome,
     /// Attempts before this one.
     attempts: []const Attempt = &.{},
@@ -238,13 +241,22 @@ fn assess(in: Input) Finding {
         .automatic_check = verdict.challenge == .automatic and !verdict.vendor_only,
     };
     switch (page.response.status) {
-        401, 407, 451 => return .{ .kind = .blocked, .retry = false },
+        401 => return .{ .kind = .needs_login, .retry = false },
+        407, 451 => return .{ .kind = .blocked, .retry = false },
         // Some sites refuse robots with a 503 that names no vendor.
         503 => return .{ .kind = .http_error },
         404, 410, 500...502, 504...599 => return .{ .kind = .http_error, .retry = false },
         400, 402, 403, 405, 406, 408, 409, 411...428, 430...450, 452...499, 999 => return .{ .kind = .blocked },
         else => {},
     }
+    // No stronger tier has an account, or may agree in the reader's place.
+    if (gateOf(in.requested_url, page.response)) |gate| return .{
+        .kind = switch (gate) {
+            .login => .needs_login,
+            .consent => .blocked,
+        },
+        .retry = false,
+    };
 
     // Decided by a browser in an earlier run. The status and the vendor checks above still count.
     if (page.drawn_before and page.response.status == 200 and page.extract.defect == .thin)
@@ -283,6 +295,67 @@ fn assess(in: Input) Finding {
             else => true,
         },
     };
+}
+
+pub const Gate = enum { login, consent };
+
+/// Whether the site answered with a page that stands in front of the requested one. A reader who asks for
+/// the login page itself gets it: only an address that the site moved to counts.
+pub fn gateOf(requested_url: []const u8, response: types.HttpResponse) ?Gate {
+    const from = Place.of(requested_url) orelse return null;
+    const to = Place.of(response.final_url) orelse return null;
+    if (from.isLogin() or (std.ascii.eqlIgnoreCase(from.host, to.host) and std.mem.eql(u8, from.path, to.path))) return null;
+    if (to.isLogin() and (to.leadsBack() or hasPasswordField(response.body))) return .login;
+    // An article may have the word in its own address, so the way back must be there as well.
+    const names_consent = for ([_][]const u8{ "consent", "zustimmung", "cookiewall", "cookie-wall", "privacy-gate", "privacywall" }) |word| {
+        if (std.ascii.findIgnoreCase(to.path, word) != null or std.ascii.findIgnoreCase(to.host, word) != null) break true;
+    } else false;
+    return if (names_consent and to.leadsBack()) .consent else null;
+}
+
+const Place = struct {
+    host: []const u8,
+    path: []const u8,
+    query: []const u8,
+
+    fn of(url: []const u8) ?Place {
+        const host = hostOf(url) orelse return null;
+        const rest = std.mem.sliceTo(url[@intFromPtr(host.ptr) - @intFromPtr(url.ptr) + host.len ..], '#');
+        const path_start = std.mem.findAny(u8, rest, "/?") orelse rest.len;
+        const path, const query = std.mem.cutScalar(u8, rest[path_start..], '?') orelse .{ rest[path_start..], "" };
+        return .{ .host = host, .path = path, .query = query };
+    }
+
+    fn isLogin(place: Place) bool {
+        const label = std.mem.sliceTo(place.host, '.');
+        for ([_][]const u8{ "login", "signin", "sso", "auth", "accounts", "idp" }) |name| if (std.ascii.eqlIgnoreCase(label, name)) return true;
+        var segments = std.mem.tokenizeAny(u8, place.path, "/");
+        while (segments.next()) |segment| {
+            const word = std.mem.sliceTo(segment, '.');
+            for ([_][]const u8{ "login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "servicelogin", "authwall", "wp-login" }) |name| {
+                if (std.ascii.eqlIgnoreCase(word, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// The query remembers the page to return to.
+    fn leadsBack(place: Place) bool {
+        var params = std.mem.tokenizeScalar(u8, place.query, '&');
+        while (params.next()) |param| {
+            const name, const value = std.mem.cutScalar(u8, param, '=') orelse continue;
+            if (value.len == 0) continue;
+            for ([_][]const u8{ "next", "return", "return_to", "returnto", "returnurl", "return_url", "redirect", "redirect_to", "redirect_uri", "redirecturl", "redirect_url", "continue", "from", "dest", "destination", "goto", "service", "url", "back", "came_from" }) |known| {
+                if (std.ascii.eqlIgnoreCase(name, known)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+fn hasPasswordField(html: []const u8) bool {
+    for ([_][]const u8{ "type=\"password\"", "type='password'", "type=password" }) |mark| if (std.ascii.findIgnoreCase(html, mark) != null) return true;
+    return false;
 }
 
 /// Fewer words than this cannot be what a page of `min_page_words` is about. Only one of 2,164 WCXB and
@@ -519,6 +592,10 @@ const notices = [_][]const u8{
     "rate limit",
     "アクセスが拒否",
     "アクセスできません",
+    "アクセスが集中",
+    "アクセス集中",
+    "混み合って",
+    "混雑して",
     "ロボットではありません",
     // Errors
     "error",               "went wrong",            "not found",           "t be found",
@@ -527,6 +604,10 @@ const notices = [_][]const u8{
     "timed out",           "expired",               "maintenance",
     "エラー",
     "問題が発生",
+    "時間をおいて",
+    "時間を置いて",
+    "しばらくしてから",
+    "しばらく待って",
     "見つかりません",
     "存在しません",
     "メンテナンス中",
@@ -564,7 +645,7 @@ fn nextTier(in: Input, found: Finding) ?Tier {
     const headed_helps = switch (found.kind) {
         // Only a 503 without a vendor name gets here as an HTTP error.
         .blocked, .empty, .http_error => true,
-        .none, .thin, .timeout, .network_error, .invalid_url, .unsupported_type => false,
+        .none, .needs_login, .thin, .timeout, .network_error, .invalid_url, .unsupported_type => false,
     };
     const headed_ok = headed_helps and in.headed_available and in.remaining_ms >= min_headed_ms and !isHopeless(in, found);
 
@@ -1214,4 +1295,42 @@ fn explore(attempts: *[max_attempts]Attempt, used: usize, base: Input, outcomes:
         in.tier = next;
         try explore(attempts, used + 1, in, outcomes);
     }
+}
+
+test "a login form or a consent screen in place of the page is a typed failure" {
+    const form = "<form><input type=\"password\"></form>";
+    const cases = [_]struct { []const u8, []const u8, []const u8, ?Gate }{
+        .{ "https://a.test/settings", "https://a.test/login?return_to=%2Fsettings", "", .login },
+        .{ "https://a.test/settings", "https://a.test/users/sign_in", form, .login },
+        .{ "https://a.test/doc/1", "https://login.b.test/v2?x=1", form, .login },
+        .{ "https://a.test/n/1", "https://a.test/info/zustimmung/auswahl.html?from=https%3A%2F%2Fa.test%2Fn%2F1", "", .consent },
+        .{ "https://a.test/n/1", "https://consent.a.test/v2/collect?continue=https://a.test/n/1", "", .consent },
+        // Asked for, moved elsewhere, or only about the subject.
+        .{ "https://a.test/login?next=/", "https://a.test/login?next=/", form, null },
+        .{ "https://a.test/login", "https://a.test/session/login", form, null },
+        .{ "https://a.test/old", "https://a.test/new", form, null },
+        .{ "https://a.test/1", "https://a.test/blog/how-to-build-a-login", "", null },
+        .{ "https://a.test/1", "https://a.test/docs/login", "<p>The login page.</p>", null },
+        .{ "https://a.test/1", "https://a.test/news/informed-consent-explained", "", null },
+        .{ "", "https://a.test/login?next=/", form, null },
+    };
+    for (cases) |case| {
+        var outcome = pageOutcome(200, case[2], .none);
+        outcome.page.response.final_url = case[1];
+        try testing.expectEqual(case[3], gateOf(case[0], outcome.page.response));
+        const decision = decide(.{ .tier = .http, .requested_url = case[0], .outcome = outcome, .remaining_ms = 30_000 });
+        const expected: Action = if (case[3]) |gate| .{ .fail = .{ .kind = if (gate == .login) .needs_login else .blocked } } else .accept;
+        try testing.expectEqual(expected, decision.action);
+    }
+}
+
+test "a 401 asks for a login, and no other tier is tried" {
+    const decision = decide(.{ .tier = .http, .outcome = pageOutcome(401, "", .none), .remaining_ms = 30_000 });
+    try testing.expectEqual(Action{ .fail = .{ .kind = .needs_login } }, decision.action);
+}
+
+test "a page that only says the site is busy is not the page" {
+    var outcome = shortOutcome("法令検索", "現在アクセスが集中しています。しばらく待ってから、もう一度アクセスしてください。法令検索のトップページへ戻るには、下のリンクを使ってください。");
+    outcome.page.extract.defect = .none;
+    try testing.expect(decide(.{ .tier = .js, .outcome = outcome, .remaining_ms = 30_000 }).action != .accept);
 }
