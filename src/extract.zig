@@ -84,7 +84,7 @@ pub fn extract(gpa: Allocator, html: []const u8, options: Options) Error!types.E
         else if (best.is_remnant)
             .thin
         else
-            defectOf(best.size, !used_data and data.scripts > 0 and html.len > 8 * best.size.weight),
+            defectOf(best.size, !used_data and !best.is_whole and data.scripts > 0 and html.len > 8 * best.size.weight),
     };
 }
 
@@ -253,6 +253,8 @@ const Rendered = struct {
     /// The page has much more text than the few words written, or those are from
     /// a window over the page.
     is_remnant: bool = false,
+    /// The page names these few words as the whole text of an article.
+    is_whole: bool = false,
 };
 
 fn renderPage(arena: Allocator, html: []const u8, options: Options, data: *PageData) Error!Rendered {
@@ -294,7 +296,7 @@ fn renderPage(arena: Allocator, html: []const u8, options: Options, data: *PageD
         writer = try .init(arena, &page, url);
         try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
     }
-    if (measure(writer.out.items).weight < 200) {
+    if (measure(writer.out.items).weight < 200 and !page.is_whole) {
         // The class names may have misled: keep what only they marked as noise,
         // and side columns, as long as that is not just links.
         page.relaxed = true;
@@ -311,7 +313,8 @@ fn renderPage(arena: Allocator, html: []const u8, options: Options, data: *PageD
         .markdown = writer.out.items,
         .size = measure(writer.out.items),
         .headings = writer.heading_count,
-        .is_remnant = page.isRemnant(writer.out.items),
+        .is_remnant = !page.is_whole and page.isRemnant(writer.out.items),
+        .is_whole = page.is_whole,
     };
 }
 
@@ -902,6 +905,8 @@ const Page = struct {
     /// What was written last.
     root: ?*Node = null,
     h1: ?*Node = null,
+    /// What is written is the `shortBody`.
+    is_whole: bool = false,
     mains: std.ArrayList(*Node) = .empty,
     articles: std.ArrayList(*Node) = .empty,
 
@@ -929,6 +934,7 @@ const Page = struct {
 
     fn analyze(self: *Page) Error!void {
         self.h1 = null;
+        self.is_whole = false;
         self.concealed_text = 0;
         self.mains.clearRetainingCapacity();
         self.articles.clearRetainingCapacity();
@@ -972,6 +978,30 @@ const Page = struct {
             if (Words.anyIn(node.element().?.attr("class") orelse "", cover_words)) return true;
         }
         return words < 40 and wordsUnder(body) >= 300;
+    }
+
+    /// The text of an article of a few lines, such as a diary entry, when the page names
+    /// that element below its title and shows little other prose. Next to it, the lists
+    /// of a blog would pass for the content.
+    fn shortBody(self: *Page) ?*Node {
+        if (self.kind != .article or self.is_front or self.h1 == null) return null;
+        const body = self.body orelse return null;
+        var found: ?*Node = null;
+        var walk: Walk = .init(body);
+        while (walk.next()) |node| {
+            if (node.type != .element) continue;
+            const stat = statOf(node) orelse {
+                walk.skip = true;
+                continue;
+            };
+            if (!isTextBody(node)) continue;
+            // Two of them are the entries of a list.
+            if (found != null or stat.text < 80 or stat.text >= min_article or stat.link * 5 > stat.text) return null;
+            found = node;
+            walk.skip = true;
+        }
+        const node = found orelse return null;
+        return if (statOf(body).?.paragraphs - @min(statOf(node).?.paragraphs, statOf(body).?.paragraphs) < min_article) node else null;
     }
 
     /// Whether the main content is a collection of links and not a text: what is
@@ -1361,6 +1391,10 @@ const Page = struct {
         if (!is_trimmed or self.is_front) return try self.contentRoot();
         if (!self.is_article and self.isDiscussion()) return try self.contentRoot();
         if (self.kind == .article and !try self.dropComments()) return try self.contentRoot();
+        if (self.shortBody()) |node| {
+            self.is_whole = true;
+            return node;
+        }
         const lead = if (self.is_article) try self.leadArticle(writer) else null;
         const whole = lead orelse try self.contentRoot();
         const root = if (self.kind == .product and statOf(whole).?.has.h1) whole else self.textColumn(whole);
@@ -3934,6 +3968,27 @@ test "defects tell empty and thin pages from short ones" {
         const result = try extract(testing.allocator, case[0], .{});
         defer deinit(testing.allocator, result);
         try testing.expectEqual(case[1], result.defect);
+    }
+}
+
+test "a short entry is whole when the page names it as the text of an article" {
+    const head = "<title>Good morning - Diary</title><meta property=og:type content=article>";
+    const scripts = "<script>" ++ comptime repeat("var configuration = 1; ", 200) ++ "</script>";
+    const links = "<ul>" ++ comptime repeat("<li><a href=/x>Another entry of this diary</a></li>", 20) ++ "</ul>";
+    const entry = "<article><h1>Good morning</h1><div class=skin-entryBody>" ++
+        "<div>We practised again today, so there was hardly any rest.</div><div>I hope that it will be a good day for all of you.</div></div></article>";
+    const text = "We practised again today, so there was hardly any rest.\n\nI hope that it will be a good day for all of you.\n";
+    for ([_]struct { []const u8, types.FailKind }{
+        .{ head ++ entry ++ "<div class=list>" ++ links ++ "</div>" ++ scripts, .none },
+        // Nothing says that this is an article, or that these words are its text.
+        .{ "<title>Good morning</title>" ++ entry ++ scripts, .thin },
+        .{ head ++ "<h1>Good morning</h1><div><p>We practised again today, so there was hardly any rest.</p><p>I hope that it will be a good day for all of you.</p></div>" ++ scripts, .thin },
+        .{ head ++ "<h1>Good morning</h1><div class=article-body><p>Loading the article</p></div>" ++ scripts, .thin },
+    }) |case| {
+        const result = try extract(testing.allocator, case[0], .{ .url = "https://blog.example/diary/1" });
+        defer deinit(testing.allocator, result);
+        try testing.expectEqual(case[1], result.defect);
+        if (case[1] == .none) try testing.expectEqualStrings(text, result.markdown);
     }
 }
 
