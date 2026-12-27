@@ -702,11 +702,14 @@ pub const Metadata = struct {
     canonical_url: ?[]const u8 = null,
     language: ?[]const u8 = null,
     site_name: ?[]const u8 = null,
-    /// `metadata.PageType` の名前。
+    /// `metadata.PageType` の名前か、`literal_page_type`。
     page_type: ?[]const u8 = null,
     /// ページ内のリンクの数。`--links` がなくても入る。
     links_count: ?usize = null,
 };
+
+/// 本文が Markdown ではなく、届いた文字そのものであることを表す `page_type`。
+pub const literal_page_type = "text";
 
 pub const Report = struct {
     url: []const u8,
@@ -1077,11 +1080,11 @@ pub fn writeReport(stdout: *Writer, stderr: *Writer, style: Style, report: Repor
         try writeTables(stdout, style.format, tables)
     else switch (style.format) {
         .json => unreachable,
-        .md => {
-            try stdout.writeAll(report.markdown);
-            if (!std.mem.endsWith(u8, report.markdown, "\n")) try stdout.writeByte('\n');
-        },
-        .text => try writePlainText(stdout, report.markdown),
+        .md => try writeLine(stdout, report.markdown),
+        .text => if (isLiteral(report))
+            try writeLine(stdout, report.markdown)
+        else
+            try writePlainText(stdout, report.markdown),
         .html => try stdout.writeAll(report.html.?),
     }
     if (style.boundary) |id| try stdout.print("{s}\n", .{std.mem.trimStart(u8, query.closeMarker(&marker, id), "\n")});
@@ -1383,6 +1386,15 @@ fn validSequenceLen(s: []const u8) ?usize {
     if (len > s.len) return null;
     _ = std.unicode.utf8Decode(s[0..len]) catch return null;
     return len;
+}
+
+fn isLiteral(report: Report) bool {
+    return std.mem.eql(u8, report.metadata.page_type orelse return false, literal_page_type);
+}
+
+fn writeLine(out: *Writer, text: []const u8) Writer.Error!void {
+    try out.writeAll(text);
+    if (!std.mem.endsWith(u8, text, "\n")) try out.writeByte('\n');
 }
 
 /// Markdown の見出し・引用・強調・コード・リンクの記号を外す。コードブロックの中身はそのまま出す。
@@ -2116,6 +2128,14 @@ test "期限切れのキャッシュは成功として返し、md では stderr 
     defer output.deinit();
     try testing.expectEqualStrings("a\n", output.out.written());
     try testing.expect(output.err.written().len > 0);
+}
+
+test "text でも、届いた文字そのものの本文からは何も外さない" {
+    var output = try Output.init(.text, .{ .url = "u", .source = .live, .metadata = .{ .page_type = literal_page_type }, .markdown =
+        \\# "C:\\dir" \"y\" **p
+    });
+    defer output.deinit();
+    try testing.expectEqualStrings("# \"C:\\\\dir\" \\\"y\\\" **p\n", output.out.written());
 }
 
 test "text は Markdown の記号を外す" {

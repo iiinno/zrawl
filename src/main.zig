@@ -541,6 +541,8 @@ const Page = struct {
     drawn_before: bool = false,
     /// 続きを頼んだが、断られたか届かなかった。次は取れるかもしれないので保存しない。
     cut_short: bool = false,
+    /// `Extracted.is_literal` と同じ。
+    is_literal: bool = false,
     /// PDF と Office の文書に書いてある著者。
     author: []const u8 = "",
     /// `<frameset>` のページの中身。空でなければ、`extract` はこれらをつないだもの。
@@ -738,7 +740,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                     .error_message = try std.fmt.allocPrint(arena, "--select に合う要素がありません: {s}", .{opts.select.?}),
                 };
                 const links = if (opts.view == .links or page.frames.len > 0) try linksOf(arena, page) else null;
-                const facts: cli.Metadata = if (store != null or opts.format == .json) try factsOf(arena, page, links) else .{};
+                const facts: cli.Metadata = if (store != null or opts.format == .json or opts.format == .text) try factsOf(arena, page, links) else .{};
                 const data = try pageData(arena, page, tier, facts, reach, now);
                 if (store) |s| {
                     // 短いページは、HTTP で拒否されて検査を通ったから成功と分かる。何も残さず、次も同じ道筋で確かめる。
@@ -1103,7 +1105,10 @@ fn linksOf(arena: Allocator, page: Page) Allocator.Error!?[]const cli.Link {
 
 /// `links` は、数えてあれば渡す。
 fn factsOf(arena: Allocator, page: Page, links: ?[]const cli.Link) Allocator.Error!cli.Metadata {
-    if (!page.is_html) return .{ .author = if (page.author.len > 0) try arena.dupe(u8, page.author) else null };
+    if (!page.is_html) return .{
+        .author = if (page.author.len > 0) try arena.dupe(u8, page.author) else null,
+        .page_type = if (page.is_literal) cli.literal_page_type else null,
+    };
     const found = metadata.extractMetadata(arena, try utf8Html(arena, page.response), page.response.final_url) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseFailed => return .{},
@@ -2149,12 +2154,14 @@ const Extracted = struct {
     /// `result.defect` の詳しい理由。
     detail: []const u8 = "",
     is_html: bool = false,
+    /// 本文は Markdown ではなく、ソースコードや設定、API の応答などの、届いた文字そのもの。
+    is_literal: bool = false,
     /// `result` と同じく `gpa` のもの。
     author: []const u8 = "",
 
     /// `found` と `response` の持ち主を `Page` に移す。
     fn page(found: Extracted, response: types.HttpResponse) Page {
-        return .{ .response = response, .extract = found.result, .detail = found.detail, .is_html = found.is_html, .author = found.author };
+        return .{ .response = response, .extract = found.result, .detail = found.detail, .is_html = found.is_html, .is_literal = found.is_literal, .author = found.author };
     }
 };
 
@@ -2175,7 +2182,16 @@ fn extractResponse(gpa: Allocator, response: types.HttpResponse) extract.Error!E
     defer if (decoded) |text| gpa.free(text);
     const text = if (kind == .text) std.mem.trim(u8, decoded orelse response.body, " \t\r\n") else "";
     const title = if (http.isMarkdown(response.content_type)) markdownTitle(text) else "";
-    return .{ .result = try plainResult(gpa, title, text, if (kind == .binary) .unsupported_type else if (text.len == 0) .empty else .none) };
+    return .{
+        .result = try plainResult(gpa, title, text, if (kind == .binary) .unsupported_type else if (text.len == 0) .empty else .none),
+        .is_literal = kind == .text and !http.isMarkdown(response.content_type) and !isMarkdownUrl(response.final_url),
+    };
+}
+
+/// GitHub の raw は、`README.md` も `text/plain` で返す。
+fn isMarkdownUrl(url: []const u8) bool {
+    const path = url[0 .. std.mem.findAny(u8, url, "?#") orelse url.len];
+    return std.ascii.endsWithIgnoreCase(path, ".md") or std.ascii.endsWithIgnoreCase(path, ".markdown");
 }
 
 fn plainResult(gpa: Allocator, title: []const u8, markdown: []const u8, defect: types.FailKind) Allocator.Error!types.ExtractResult {
@@ -2709,6 +2725,29 @@ test "text/markdown の応答は HTML として読まず、そのまま本文に
     try testing.expect(!(try f.call(null, .{ .url = test_url })).negotiated_markdown);
     f.engine.http = .{ .page = .{ .body = article } };
     try testing.expect(!(try f.call(null, .{ .url = test_url, .prefer_markdown = true })).negotiated_markdown);
+}
+
+test "Markdown ではない文章は、text でも届いた文字のまま出す" {
+    const source = "a \\\"b\\\" `c` **d**\n# e";
+    const cases = [_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "https://example.com/a.c", "text/plain", "text" },
+        .{ "https://example.com/events", "text/event-stream", "text" },
+        .{ "https://example.com/README.md?raw=1", "text/plain", null },
+        .{ "https://example.com/guide", "text/markdown", null },
+    };
+    for (cases) |case| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const url, const content_type, const page_type = case;
+        f.engine.http = .{ .page = .{ .body = source, .content_type = content_type } };
+        // 2 回目はキャッシュから返る。
+        for ([_]types.CacheSource{ .live, .cached }) |from| {
+            const report = try f.run(.{ .url = url, .format = .text });
+            try testing.expectEqual(from, report.source.?);
+            try testing.expectEqualStrings(source, report.markdown);
+            try testing.expectEqualDeep(page_type, report.metadata.page_type);
+        }
+    }
 }
 
 test "公開 JSON から作る URL の結果は、ホストの学習に入れない" {

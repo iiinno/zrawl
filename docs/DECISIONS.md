@@ -1215,3 +1215,11 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `src/judge.zig` の「a site that forbids programs is asked only once」と「a refused PDF is a refusal, not an unreadable file」。
 - 互換影響: 断りを明言するサイトは、画面付きのブラウザで取れる可能性があっても試さない。
 - 戻し方: `src/judge.zig` の `forbidsAutomation` と、`assess` の `unsupported_type` の分岐を外す。
+
+## D-089 Markdown ではない文章は、届いた文字のまま返す（2026-12-27、`main`）
+
+- 問題: `--text` は、すべての本文から Markdown の記号を外していた。ソースコード、ログ、`text/event-stream` で届く API の応答からもバックスラッシュや `*` が消え、JSON として読めなくなった。
+- 決定:
+  1. 文章の種類で届き、`text/markdown` でも、`.md` か `.markdown` で終わる URL でもない本文は、`--text` でも何も外さない。GitHub の raw は `README.md` を `text/plain` で返すので、URL も見る。
+  2. その本文の `page_type` を `text` にする。キャッシュから返すときも同じに扱える。
+- 根拠: `src/main.zig` のテストが、4 種類の本文を取得直後とキャッシュの両方で確かめる。

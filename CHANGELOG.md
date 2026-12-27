@@ -48,6 +48,8 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - `--outline`, `--section`, `--query`, `--select`, `--links` and `--max-chars`
   return part of a page.
 - `--json` adds metadata, such as the author, the dates and the page type.
+- Text that is not Markdown, such as source code, a log or an API reply, comes
+  back unchanged with `--text` too. Its `page_type` is `text`.
 
 ### Sessions and network
 - `--proxy` with failover, `--header`, `--cookie` and `--state-file`, which
