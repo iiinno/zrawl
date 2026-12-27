@@ -137,7 +137,7 @@
 | D-093 の版（`--archive-fallback` を付ける） | 108 | 99 | 9 |
 
 - 取れなかったのは Yelp（DataDome の拒否）と Nature（先方の 503）です。
-- その場のページを新しく取れたのは、Reuters、Indeed、Tripadvisor、Seeking Alpha、ZOZOTOWN、ユニクロ、ビックカメラ、CSDN、IMDb、The Economist などです。
+- その場のページを新しく取れたのは 11 件です。Reuters、Indeed の米国版と日本版、Tripadvisor、Seeking Alpha、ZOZOTOWN、ユニクロ、ビックカメラ、CSDN、SAGE、Perplexity です。
 - 取れていても一部が欠けるページがあります。Best Buy の一覧は、HTML に入っている商品が数件だけで、残りはスクロールで読み込まれます。
 - 相手の都合で結果は変わります。同じ一覧を別の日に取ると、件数は違うことがあります。
 
