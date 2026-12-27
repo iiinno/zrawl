@@ -32,11 +32,12 @@ npm run check     # 5 つの幅と日英で、はみ出し・リンク切れ・�
 
 ### 動画
 
-`public/film/` に次の名前で置き、build し直します。動画と静止画の両方がそろった言語だけ、動画の帯が画面に出ます。`loop.mp4` はなくてもかまいません。
+`public/film/` に次の名前で置き、build し直します。動画と静止画の両方がそろった言語だけ、動画の帯が画面に出ます。`loop-ja.mp4` と `loop-en.mp4` はなくてもかまいません。
 
 - `film-ja.mp4` と `poster-ja.jpg`
 - `film-en.mp4` と `poster-en.jpg`
-- `loop.mp4`: 帯に触れているあいだだけ動く、音のない短い動画
+- `loop-ja.mp4` と `loop-en.mp4`: 帯に触れているあいだだけ動く、音のない短い動画
+- `CREDITS.md`: 音の素材の出どころ
 
 ### 書体
 

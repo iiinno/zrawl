@@ -2,7 +2,7 @@
 
 ![Zrawl: Give it a URL, get the text back](docs/assets/zrawl-readme-en.png)
 
-[日本語](README.ja.md)
+[日本語](README.ja.md) · [Website](https://iiinno.github.io/zrawl/en/) · [Film (31 seconds)](https://iiinno.github.io/zrawl/film/film-en.mp4)
 
 Zrawl turns a URL into Markdown, plain text or JSON. It is one Linux command-line program written in Zig. Most pages need no browser and take a few megabytes of memory.
 

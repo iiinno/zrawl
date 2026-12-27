@@ -2,7 +2,7 @@
 
 ![Zrawl: URL を渡すと、本文が返る](docs/assets/zrawl-readme-ja.png)
 
-[English](README.md)
+[English](README.md) · [公式サイト](https://iiinno.github.io/zrawl/) · [動画（31 秒）](https://iiinno.github.io/zrawl/film/film-ja.mp4)
 
 Zrawl は URL を Markdown、テキスト、JSON にするコマンドです。Zig で書いた Linux の実行ファイル 1 つで動きます。ほとんどのページはブラウザなしで読め、メモリは数 MiB で済みます。
 
