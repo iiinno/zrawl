@@ -4011,6 +4011,7 @@ const FakeWeb = struct {
     server: Io.net.Server,
     pages: []const [3][]const u8,
     task: Io.Future(void) = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
     /// 受け取ったリクエストをつないだもの。
     log: std.ArrayList(u8) = .empty,
 
@@ -4022,13 +4023,15 @@ const FakeWeb = struct {
     }
 
     fn stop(self: *FakeWeb) void {
+        self.stopping.store(true, .release);
         self.task.cancel(testing.io);
         self.server.deinit(testing.io);
         self.log.deinit(testing.allocator);
     }
 
     fn serve(self: *FakeWeb) void {
-        while (true) self.answer() catch |err| if (err == error.Canceled) return;
+        // 中止の合図は 1 度しか届かない。読み書きの途中で受けると別の失敗に見えるので、旗でも確かめる。
+        while (!self.stopping.load(.acquire)) self.answer() catch |err| if (err == error.Canceled) return;
     }
 
     fn answer(self: *FakeWeb) !void {
