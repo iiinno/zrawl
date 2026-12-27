@@ -658,10 +658,12 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     // 失敗したときに、サイトが何と答えたかを伝える。
     var excerpt: ?[]const u8 = null;
     var rate_limited = false;
+    // 制限時間を数え始める時刻。ほかのページが Chrome を使い終わるのを待った分だけ、後ろへずらす。
+    var live_since = started;
     // ここから先の段が使ってよい時間。
     const tiers_ms = if (mayUseCopy(opts) and opts.tier == null) opts.timeout_ms -| @min(archive_reserve_ms, opts.timeout_ms / 4) else opts.timeout_ms;
     const failure: judge.Failure, const detail: []const u8 = while (true) {
-        var remaining = tiers_ms -| elapsedSince(io, started);
+        var remaining = tiers_ms -| elapsedSince(io, live_since);
         var attempt_started = nowMs(io);
         if (api) |*found| {
             const replay = try engine.fetchApi(found.*, url, budgetMs(.http, remaining, true));
@@ -689,21 +691,23 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             };
             if (wait_ms > 0) {
                 engine.pause(wait_ms);
-                remaining = tiers_ms -| elapsedSince(io, started);
+                remaining = tiers_ms -| elapsedSince(io, live_since);
                 attempt_started = nowMs(io);
             }
         };
         const budget = budgetMs(tier, remaining, opts.tier == null);
+        var queued_ms: i64 = 0;
         const as: Visitor = .{ .identity = identity, .clearance = clearance };
         if (tier == .http) untried.remove(identity);
         // 断られずに届いたページなら、次からも証しは要らない。
         const need_clearance = for (attempts.items) |a| {
             if (a.tier == .http and a.defect != .blocked) break false;
         } else true;
-        var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, as) else try engine.fetch(tier, url, budget, .{ .as = as, .collect = need_clearance });
+        var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, as) else try engine.fetch(tier, url, budget, .{ .as = as, .collect = need_clearance, .queued_ms = &queued_ms });
         var is_shell = false;
         defer if (fetched == .page and !is_shell) fetched.page.deinit(gpa);
-        const elapsed = elapsedSince(io, attempt_started);
+        live_since += queued_ms;
+        const elapsed = elapsedSince(io, attempt_started + queued_ms);
         if (fetched == .page) fetched.page.response.elapsed_ms = elapsed;
         if (store) |s| if (tier == .http and fetched == .page and fetched.page.extract.defect == .thin) {
             fetched.page.drawn_before = s.isShortText(url, fetched.page.extract.markdown, now) catch |err| unknown: {
@@ -730,7 +734,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             .learned = learned,
             .scripts_runnable = opts.tier == null and !opts.no_js and fetched == .page and hasScripts(fetched.page),
             .identity_left = untried.count() > 0,
-            .remaining_ms = tiers_ms -| elapsedSince(io, started),
+            .remaining_ms = tiers_ms -| elapsedSince(io, live_since),
         });
         try attempts.append(arena, decision.attempt);
         if (!tier.atLeast(.browser)) attempts.items[attempts.items.len - 1].identity = identity;
@@ -828,7 +832,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         };
     }
     var report: cli.Report = failed: {
-        const remaining = opts.timeout_ms -| elapsedSince(io, started);
+        const remaining = opts.timeout_ms -| elapsedSince(io, live_since);
         const has_copies = mayUseCopy(opts) and switch (failure.kind) {
             .invalid_url, .unsupported_type => false,
             else => true,
@@ -836,7 +840,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         if (has_copies and remaining >= min_archive_ms) archive: {
             // 失敗の多い一括取得でも、続けて頼みすぎない。
             if (turns) |s| engine.pause(try waitForTurn(s, io, "web.archive.org", opts, remaining) orelse break :archive);
-            var found = try engine.fetchCopy(arena, url, @intCast(opts.timeout_ms -| elapsedSince(io, started))) orelse break :archive;
+            var found = try engine.fetchCopy(arena, url, @intCast(opts.timeout_ms -| elapsedSince(io, live_since))) orelse break :archive;
             defer found.page.deinit(gpa);
             const page = found.page;
             const data = try pageData(arena, page, .http, try factsOf(arena, page, null), reach, now);
@@ -1368,6 +1372,8 @@ const Passes = struct {
     as: Visitor = .{},
     /// ブラウザ段で受け取った証しを読む。
     collect: bool = true,
+    /// 一括取得で Chrome が空くのを待った時間を足す。その間も、制限時間は減らない。
+    queued_ms: ?*i64 = null,
 };
 
 /// `page` のほかは `arena` のもの。
@@ -1414,7 +1420,7 @@ const Engine = struct {
                 return e.fetchHttp(url, timeout_ms, passes.as);
             },
             .js => unreachable, // 呼び出し側が `runScripts` を使う。
-            .browser, .headed => e.fetchChrome(tier, url, timeout_ms, passes.collect),
+            .browser, .headed => e.fetchChrome(tier, url, timeout_ms, passes),
         };
     }
 
@@ -1853,15 +1859,19 @@ const Engine = struct {
     }
 
     /// 上流のプロキシのせいで開けないか、中身が欠けたら、時間が残っている間は次のプロキシで取り直す。
-    fn fetchChrome(e: *Engine, tier: types.Tier, url: []const u8, timeout_ms: u32, need_clearance: bool) Allocator.Error!Fetched {
-        const deadline = nowMs(e.io) + timeout_ms;
+    fn fetchChrome(e: *Engine, tier: types.Tier, url: []const u8, timeout_ms: u32, passes: Passes) Allocator.Error!Fetched {
+        const asked = nowMs(e.io) + timeout_ms;
+        var deadline = asked;
+        defer if (passes.queued_ms) |total| {
+            total.* += deadline - asked;
+        };
         const open_url = try browserUrl(e.gpa, url);
         defer e.gpa.free(open_url);
         var route: Route = try .init(e, url);
         defer route.deinit();
         while (true) {
             const picked = try route.next();
-            var opened = try e.openPage(tier, open_url, deadline, if (picked) |p| p.url else null, need_clearance);
+            var opened = try e.openPage(tier, open_url, &deadline, if (picked) |p| p.url else null, passes.collect);
             if (!opened.proxy_failed) return opened.fetched;
             e.proxies.reportFailure(e.io, picked.?.index);
             if (!route.hasMore() or deadline - nowMs(e.io) < judge.min_browser_ms) return opened.fetched;
@@ -1875,7 +1885,7 @@ const Engine = struct {
         proxy_failed: bool = false,
     };
 
-    fn openPage(e: *Engine, tier: types.Tier, url: []const u8, deadline: i64, upstream: ?[]const u8, need_clearance: bool) Allocator.Error!Opened {
+    fn openPage(e: *Engine, tier: types.Tier, url: []const u8, deadline: *i64, upstream: ?[]const u8, need_clearance: bool) Allocator.Error!Opened {
         var result = e.chromeGet(tier, url, deadline, upstream, need_clearance) catch |err| {
             const kind: types.FailKind = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1907,11 +1917,11 @@ const Engine = struct {
         };
     }
 
-    fn chromeGet(e: *Engine, tier: types.Tier, url: []const u8, deadline: i64, upstream: ?[]const u8, need_clearance: bool) chrome.LaunchError!chrome.FetchResult {
+    fn chromeGet(e: *Engine, tier: types.Tier, url: []const u8, deadline: *i64, upstream: ?[]const u8, need_clearance: bool) chrome.LaunchError!chrome.FetchResult {
         const cookies: []const state.CdpCookie = if (e.session) |s| try s.cdpCookies(url) else &.{};
         defer e.gpa.free(cookies);
         const options: chrome.FetchOptions = .{
-            .timeout_ms = @intCast(@max(deadline - nowMs(e.io), 1)),
+            .timeout_ms = @intCast(@max(deadline.* - nowMs(e.io), 1)),
             .wait_for_selector = e.opts.wait_for,
             .extra_headers = e.opts.headers,
             .extra_cookie = e.opts.cookie,
@@ -2179,6 +2189,8 @@ const HttpClients = struct {
 
 /// 1 つの Chrome で同時に開くページの数。1 ページで 50〜300 MiB 増え、2 ページでは 512 MiB を超える。
 const browser_pages = 1;
+/// 一括取得の途中で止まった Chrome を、いつまでも待たない。
+const max_queue_ms = 10 * 60 * 1_000;
 
 /// すべての取得が分け合う 1 つの Chrome。段を替えるときは、使っている取得がなくなるのを待って作り直す。
 /// Chrome は起動したスレッドと一緒に終わる。`Io` のスレッドは `main` が戻るまで残るので、どの取得から起動してもよい。
@@ -2199,8 +2211,8 @@ fn SharedBrowser(comptime Browser: type) type {
         const Setup = struct { gpa: Allocator, io: Io, env: *const std.process.Environ.Map, public_only: bool };
 
         /// Chrome が落ちたら、片付けて起動し直し、1 回だけやり直す。2 回目も落ちたら、ページのせいと見て諦める。
-        /// 時間の上限は `options` でなく `deadline` で決める。
-        fn fetch(s: *Self, setup: Setup, tier: types.Tier, url: []const u8, deadline: i64, options: chrome.FetchOptions) chrome.LaunchError!chrome.FetchResult {
+        /// 時間の上限は `options` でなく `deadline` で決める。席が空くのを待った分は、`deadline` を延ばす。
+        fn fetch(s: *Self, setup: Setup, tier: types.Tier, url: []const u8, deadline: *i64, options: chrome.FetchOptions) chrome.LaunchError!chrome.FetchResult {
             return s.attempt(setup, tier, url, deadline, options) catch |err| switch (err) {
                 error.BrowserGone, error.ChromeExited => {
                     std.log.info("Chrome が途中で終了したので、起動し直します: {s}", .{@errorName(err)});
@@ -2210,11 +2222,11 @@ fn SharedBrowser(comptime Browser: type) type {
             };
         }
 
-        fn attempt(s: *Self, setup: Setup, tier: types.Tier, url: []const u8, deadline: i64, options: chrome.FetchOptions) chrome.LaunchError!chrome.FetchResult {
+        fn attempt(s: *Self, setup: Setup, tier: types.Tier, url: []const u8, deadline: *i64, options: chrome.FetchOptions) chrome.LaunchError!chrome.FetchResult {
             const browser = try s.acquire(setup, tier, deadline);
             defer s.seats.post(setup.io);
             var timed = options;
-            timed.timeout_ms = @intCast(@max(deadline - nowMs(setup.io), 1));
+            timed.timeout_ms = @intCast(@max(deadline.* - nowMs(setup.io), 1));
             return browser.fetch(setup.gpa, url, timed) catch |err| {
                 // 落ちた Chrome を、残りのページに使わせない。
                 if (err == error.BrowserGone) s.gone.store(browser, .release);
@@ -2223,24 +2235,27 @@ fn SharedBrowser(comptime Browser: type) type {
         }
 
         /// 使い終わったら `seats` に 1 つ返す。
-        fn acquire(s: *Self, setup: Setup, tier: types.Tier, deadline: i64) chrome.LaunchError!*Browser {
+        fn acquire(s: *Self, setup: Setup, tier: types.Tier, deadline: *i64) chrome.LaunchError!*Browser {
             const io = setup.io;
-            const until: Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(@as(i96, deadline) * std.time.ns_per_ms), .clock = .awake } };
+            const asked = nowMs(io);
+            const until: Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(@as(i96, asked + max_queue_ms) * std.time.ns_per_ms), .clock = .awake } };
             try s.gate.waitTimeout(io, until);
             defer s.gate.post(io);
             if (s.browser) |b| if (s.tier == tier and s.gone.load(.acquire) != b) {
                 try s.seats.waitTimeout(io, until);
+                deadline.* += nowMs(io) - asked;
                 return b;
             };
 
             var held: usize = 0;
             errdefer for (0..held) |_| s.seats.post(io);
             while (held < browser_pages) : (held += 1) try s.seats.waitTimeout(io, until);
+            deadline.* += nowMs(io) - asked;
             s.close();
             const browser = try Browser.launch(setup.gpa, io, setup.env, .{
                 .headless = tier == .browser,
                 .max_contexts = browser_pages,
-                .startup_timeout_ms = @intCast(std.math.clamp(deadline - nowMs(io), 1, 15_000)),
+                .startup_timeout_ms = @intCast(std.math.clamp(deadline.* - nowMs(io), 1, 15_000)),
                 .public_only = setup.public_only,
             });
             s.browser = browser;
@@ -3261,7 +3276,8 @@ const BrowserFixture = struct {
     shared: SharedBrowser(FakeChrome) = .{},
 
     fn fetch(f: *BrowserFixture) chrome.LaunchError!void {
-        var result = try f.shared.fetch(.{ .gpa = testing.allocator, .io = testing.io, .env = &f.env, .public_only = true }, .browser, test_url, nowMs(testing.io) + 10_000, .{ .wait_for_selector = "main" });
+        var deadline = nowMs(testing.io) + 10_000;
+        var result = try f.shared.fetch(.{ .gpa = testing.allocator, .io = testing.io, .env = &f.env, .public_only = true }, .browser, test_url, &deadline, .{ .wait_for_selector = "main" });
         result.deinit();
     }
 
@@ -3309,6 +3325,28 @@ test "同じ Chrome を使っていた取得がまとめて落ちても、起動
     for (&tasks, &results) |*task, *result| result.* = task.await(testing.io);
     for (results) |result| try result;
     try testing.expectEqual(2, FakeChrome.launched);
+}
+
+test "Chrome が空くのを待った時間は、ページの制限時間から引かない" {
+    FakeChrome.reset();
+    var f: BrowserFixture = .{};
+    defer f.deinit();
+    try f.fetch();
+    try f.shared.seats.wait(testing.io);
+    var deadline = nowMs(testing.io) + 20;
+    const before = deadline;
+    const Wait = struct {
+        fn run(fixture: *BrowserFixture, until: *i64) chrome.LaunchError!void {
+            const setup: SharedBrowser(FakeChrome).Setup = .{ .gpa = testing.allocator, .io = testing.io, .env = &fixture.env, .public_only = true };
+            var result = try fixture.shared.fetch(setup, .browser, test_url, until, .{ .wait_for_selector = "main" });
+            result.deinit();
+        }
+    };
+    var waiting = try testing.io.concurrent(Wait.run, .{ &f, &deadline });
+    try testing.io.sleep(.fromMilliseconds(60), .awake);
+    f.shared.seats.post(testing.io);
+    try waiting.await(testing.io);
+    try testing.expect(deadline - before >= 30);
 }
 
 /// 1 本の接続だけを受け、用意した応答を順に返す。接続を作り直した取得は、応答がなく時間切れになる。

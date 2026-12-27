@@ -245,7 +245,12 @@ fn assess(in: Input) Finding {
             .interactive => in.tier != .headed,
             .unsolvable => false,
         },
-        .automatic_check = verdict.challenge == .automatic and !verdict.vendor_only,
+        .automatic_check = verdict.challenge == .automatic and !verdict.vendor_only and switch (verdict.vendor) {
+            // These study the browser itself. The `js` tier never passed one of 110 sites on 2026-12-27, and
+            // Akamai then also refused the identities that it had answered before.
+            .cloudflare, .datadome, .akamai, .aws_waf, .perimeterx, .google => false,
+            .none, .incapsula, .vercel, .anubis => true,
+        },
     };
     switch (page.response.status) {
         401 => return .{ .kind = .needs_login, .retry = false },
@@ -739,6 +744,8 @@ fn textOutcome(body: []const u8, markdown: []const u8) Outcome {
 }
 
 const px_page = "<div id=\"px-captcha\"></div>";
+/// A check that the page's own scripts may pass.
+const vercel_page = "<title>Vercel Security Checkpoint</title><script></script>";
 const cf_page = "<title>Just a moment...</title><script>_cf_chl_opt</script>";
 
 test "good content is accepted at every tier" {
@@ -772,7 +779,7 @@ test "scripts are run without a browser first, and a browser follows when that i
     try testing.expectEqual(Action.escalate_browser, decide(in).action);
     // Some shields send their check, or the script that sets their cookie, with an odd status.
     for ([_]u16{ 200, 521 }) |status| {
-        in.outcome = pageOutcome(status, cf_page, .empty);
+        in.outcome = pageOutcome(status, vercel_page, .empty);
         try testing.expectEqual(Action.escalate_js, decide(in).action);
     }
     in.outcome = pageOutcome(200, shell, .none);
@@ -1162,7 +1169,7 @@ test "Retry-After is read as seconds or as a date" {
 }
 
 test "an automatic check is given to the page's own scripts first" {
-    var in: Input = .{ .tier = .http, .outcome = pageOutcome(403, cf_page, .none), .scripts_runnable = true, .remaining_ms = 20_000 };
+    var in: Input = .{ .tier = .http, .outcome = pageOutcome(403, vercel_page, .none), .scripts_runnable = true, .remaining_ms = 20_000 };
     for ([_]u16{ 202, 403 }) |status| {
         in.outcome.page.response.status = status;
         try testing.expectEqual(Action.escalate_js, decide(in).action);
@@ -1171,7 +1178,7 @@ test "an automatic check is given to the page's own scripts first" {
     // Scripts that draw nothing do not lift the refusal, whatever the caller calls their failure.
     for ([_]FailKind{ .none, .thin, .empty, .timeout }) |kind| {
         const d = decide(.{ .tier = .js, .outcome = .{ .failed = .{ .kind = kind, .elapsed_ms = 20 } }, .attempts = &.{check}, .remaining_ms = 0 });
-        try testing.expectEqual(Action{ .fail = .{ .kind = .blocked, .vendor = .cloudflare } }, d.action);
+        try testing.expectEqual(Action{ .fail = .{ .kind = .blocked, .vendor = .vercel } }, d.action);
     }
     // Nor does a text that they drew while the status still says no.
     var drawn = textOutcome("<h1>Welcome</h1>", "# Welcome\n\nto the page\n");
@@ -1185,7 +1192,7 @@ test "an automatic check is given to the page's own scripts first" {
     in.learned = .browser;
     try testing.expectEqual(Action.escalate_browser, decide(in).action);
     in.learned = null;
-    for ([_][]const u8{ px_page, "<script></script>Forbidden", "" }) |body| {
+    for ([_][]const u8{ px_page, cf_page, "<div id=\"sec-if-cpt-container\"></div>", "<script></script>Forbidden", "" }) |body| {
         in.outcome = pageOutcome(403, body, .none);
         try testing.expectEqual(Action.escalate_browser, decide(in).action);
     }
@@ -1328,12 +1335,12 @@ test "a refusal is answered as another browser before a real one is started" {
     in.outcome = pageOutcome(503, "", .none);
     try testing.expectEqual(Action.change_identity, decide(in).action);
     // The page's own scripts are cheaper still.
-    in.outcome = pageOutcome(403, cf_page, .none);
+    in.outcome = pageOutcome(403, vercel_page, .none);
     in.scripts_runnable = true;
     try testing.expectEqual(Action.escalate_js, decide(in).action);
     in.tier = .js;
     in.outcome = .{ .failed = .{ .kind = .none, .elapsed_ms = 5 } };
-    in.attempts = &.{refusal(.http, 403, .cloudflare)};
+    in.attempts = &.{refusal(.http, 403, .vercel)};
     try testing.expectEqual(Action.change_identity, decide(in).action);
     // Nobody refused, or the site wants fewer requests, or a real browser was refused already.
     for ([_]Outcome{ pageOutcome(404, "", .none), pageOutcome(401, "", .none), pageOutcome(429, "", .none), shortOutcome("", "") }) |outcome| {
