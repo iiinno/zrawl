@@ -208,22 +208,54 @@ fn lettersIn(word: []const u8) u64 {
     return bits & letter_bits;
 }
 
+/// What a value has said so far about the words of `text_body`, which may be in two classes: `article body`.
+const Course = struct {
+    after_kind: bool = false,
+    has_words: bool = false,
+    begins_with_part: bool = false,
+
+    /// Takes in one word and returns the bits it adds.
+    inline fn word(self: *Course, said: u64) u64 {
+        self.begins_with_part = self.begins_with_part or !self.has_words and said & part_bit != 0;
+        self.has_words = true;
+        defer self.after_kind = said & kind_bit != 0;
+        return said & ~(letter_bits | kind_bit | part_bit) | if (said & part_bit != 0 and self.after_kind) bit(.text_body) else 0;
+    }
+};
+
+/// The answers for the classes seen last. A page puts the same few together in many ways.
+const Class = struct { hash: u64 = 0, bits: u64 = 0, course: Course = .{} };
+threadlocal var classes_kept: [1 << kept_bits]Class = @splat(.{});
+
 fn read(value: []const u8) Facts {
     var bits: u64 = 0;
     var after_kind = false;
-    var at: usize = 0;
-    while (at < value.len) {
-        // Only a white space divides the value, so that no word is cut.
-        const end = if (value.len - at <= 64) value.len else at + 1 + (std.mem.findLastAny(u8, value[at..][0..64], " \t\n\r") orelse {
-            const long = at + (std.mem.findAny(u8, value[at..], " \t\n\r") orelse value.len - at);
-            bits |= readLong(value[at..long], &after_kind);
-            at = long;
-            continue;
-        });
-        bits |= readShort(value[at..end], &after_kind);
-        at = end;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < value.len) : (i += 16) {
+        const block: @Vector(16, u8) = if (value.len - i >= 16) value[i..][0..16].* else @bitCast(names.keyOf(value[i..]));
+        var spaces = Masks.within(block, '\t', 5) | Masks.within(block, ' ', 1);
+        while (spaces != 0) : (spaces &= spaces - 1) {
+            const end = i + @ctz(spaces);
+            bits |= readClass(value[start..end], &after_kind);
+            start = end + 1;
+        }
     }
-    return .{ .bits = bits };
+    return .{ .bits = bits | readClass(value[start..], &after_kind) };
+}
+
+fn readClass(class: []const u8, after_kind: *bool) u64 {
+    if (class.len == 0) return 0;
+    const hash = hashOf(class) | 1;
+    const slot = &classes_kept[@intCast(hash >> (64 - kept_bits))];
+    if (slot.hash != hash) {
+        var course: Course = .{};
+        const bits = if (class.len <= 64) readShort(class, &course) else readLong(class, &course);
+        slot.* = .{ .hash = hash, .bits = bits, .course = course };
+    }
+    const joins = after_kind.* and slot.course.begins_with_part;
+    if (slot.course.has_words) after_kind.* = slot.course.after_kind;
+    return slot.bits | if (joins) bit(.text_body) else 0;
 }
 
 /// One bit for each byte of up to 64.
@@ -271,7 +303,7 @@ fn nextBit(mask: u64, from: usize, len: usize) usize {
     return @min(from + @ctz(mask >> @intCast(from)), len);
 }
 
-fn readShort(value: []const u8, after_kind: *bool) u64 {
+fn readShort(value: []const u8, course: *Course) u64 {
     const masks: Masks = .of(value);
     const word_bytes = masks.small | masks.capital | masks.digit;
     const cuts = masks.capital & masks.small << 1;
@@ -292,9 +324,7 @@ fn readShort(value: []const u8, after_kind: *bool) u64 {
         const said = table.get(word);
         if (!has_digits) bits |= said & letter_bits;
         if (start < qualified_until) continue;
-        bits |= said & ~(letter_bits | kind_bit | part_bit);
-        if (said & part_bit != 0 and after_kind.*) bits |= bit(.text_body);
-        after_kind.* = said & kind_bit != 0;
+        bits |= course.word(said);
     }
     var classes = class_starts;
     while (classes != 0) : (classes &= classes - 1) {
@@ -319,7 +349,7 @@ fn readShort(value: []const u8, after_kind: *bool) u64 {
 }
 
 /// The same for a class of more than 64 bytes.
-fn readLong(value: []const u8, after_kind: *bool) u64 {
+fn readLong(value: []const u8, course: *Course) u64 {
     var bits: u64 = 0;
     var in_qualified = false;
     var at: usize = 0;
@@ -348,9 +378,7 @@ fn readLong(value: []const u8, after_kind: *bool) u64 {
         const said = table.get(word);
         if (!has_digits) bits |= said & letter_bits;
         if (in_qualified) continue;
-        bits |= said & ~(letter_bits | kind_bit | part_bit);
-        if (said & part_bit != 0 and after_kind.*) bits |= bit(.text_body);
-        after_kind.* = said & kind_bit != 0;
+        bits |= course.word(said);
     }
     return bits | cartBit(value);
 }
@@ -410,9 +438,9 @@ test "a long value is read like its classes" {
         var value: std.ArrayList(u8) = .initBuffer(&buffer);
         for (0..r.uintAtMost(usize, 20)) |_| value.appendSliceAssumeCapacity(pieces[r.uintLessThan(usize, pieces.len)]);
         var bits: u64 = 0;
-        var after_kind = false;
+        var course: Course = .{};
         var classes = std.mem.tokenizeAny(u8, value.items, " \t");
-        while (classes.next()) |class| bits |= readLong(class, &after_kind) | unseenBit(class);
+        while (classes.next()) |class| bits |= readLong(class, &course) | unseenBit(class);
         try std.testing.expectEqual(bits, read(value.items).bits);
     }
 }

@@ -140,7 +140,7 @@ fn rarest(needle: []const u8) [2]usize {
     var one: usize = 0;
     var other: usize = 1;
     if (commonness[needle[1]] < commonness[needle[0]]) std.mem.swap(usize, &one, &other);
-    for (needle[2..], 2..) |c, i| {
+    for (needle[2..@min(needle.len, 12)], 2..) |c, i| {
         if (commonness[c] < commonness[needle[one]]) {
             other = one;
             one = i;
@@ -237,11 +237,20 @@ pub fn weight(text: []const u8) usize {
 }
 
 pub fn weigh(text: []const u8) Weight {
+    return weighIn(text, 0, text.len);
+}
+
+/// The same for the part of a longer text. What comes behind it may be loaded, which saves a branch.
+pub fn weighIn(whole: []const u8, start: usize, end: usize) Weight {
+    const text = whole[start..end];
     var sums: Sums = .{};
     var i: usize = 0;
     inline for (widths) |width| while (i + width <= text.len) : (i += width) sums.add(width, text[i..][0..width].*);
     // The zeros behind the rest count nothing.
-    if (i < text.len) sums.add(16, @as([16]u8, @bitCast(names.keyOf(text[i..]))));
+    if (i < text.len) sums.add(16, @as([16]u8, @bitCast(if (whole.len - (start + i) >= 16)
+        names.keyIn(whole[start + i ..][0..16].*, text.len - i)
+    else
+        names.keyOf(text[i..]))));
     if (sums.has_kana) {
         var at: usize = 0;
         while (findPos(text, at, "\u{3000}")) |space| : (at = space + 3) sums.weight -= 2;

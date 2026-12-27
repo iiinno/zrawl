@@ -164,14 +164,18 @@ pub const Node = extern struct {
         return if (self.type == .element) @ptrCast(self) else null;
     }
 
-    /// The weight of a text, see `scan.zig`. `metadata.zig` leaves it on a node of `plain_tree.zig`, which
-    /// belongs to no document of lexbor and has no prefix.
-    pub fn textWeight(self: *const Node) usize {
-        return if (self.owner_document == null and self.prefix != 0) self.prefix - 1 else text_scan.weight(self.data());
+    /// See `scan.zig`. `plain_tree.zig` weighs a text while it is at hand. Its nodes belong to no document of
+    /// lexbor and have neither prefix nor name space.
+    pub fn textWeight(self: *const Node) text_scan.Weight {
+        if (self.owner_document != null or self.type != .text or self.ns == not_weighed) return text_scan.weigh(self.data());
+        return .{ .letters = self.ns, .weight = self.prefix };
     }
 
-    pub fn keepWeight(self: *Node, weight: usize) void {
-        if (self.owner_document == null) self.prefix = weight + 1;
+    pub const not_weighed = std.math.maxInt(usize);
+
+    pub fn keepWeight(self: *Node, weighed: text_scan.Weight) void {
+        self.ns = weighed.letters;
+        self.prefix = weighed.weight;
     }
 
     /// Text of a text, CDATA or comment node.

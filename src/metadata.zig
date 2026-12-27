@@ -147,9 +147,7 @@ pub fn classify(s: Signals) PageType {
 fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bool) bool {
     if (node.type == .text) {
         const text = node.data();
-        const weighed = scan.weigh(text);
-        const letters = weighed.letters;
-        node.keepWeight(weighed.weight);
+        const letters = node.textWeight().letters;
         if (in_link) s.link_text += letters else {
             s.text += letters;
             if (in_paragraph) s.paragraph_text += letters;
@@ -845,9 +843,13 @@ fn hrefOf(element: *lxb.Element) ?[]const u8 {
 }
 
 fn countLinks(arena: Allocator, hrefs: []const []const u8, base: Base) Error!usize {
+    // Menus, and pictures next to their captions, write the same address several times.
+    var written: std.StringHashMapUnmanaged(void) = .empty;
+    try written.ensureTotalCapacity(arena, @intCast(hrefs.len));
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     try seen.ensureTotalCapacity(arena, @intCast(hrefs.len));
     for (hrefs) |href| {
+        if (written.getOrPutAssumeCapacity(href).found_existing) continue;
         // A path on the site of the page stands for the whole address.
         const path = switch (Base.shapeOf(href)) {
             .rooted => |path| if (base.origin.len > 0) path else null,

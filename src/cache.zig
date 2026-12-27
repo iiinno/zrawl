@@ -115,6 +115,8 @@ pub const CacheStore = struct {
     db: *c.Db,
     /// `reserveHost` の文。どの取得も使うので、毎回は組み立てない。スレッドが分け合うので、`db` のミューテックスを取って使う。
     reserve: Query,
+    /// 順番を取らずに、休みが残っているかだけを読む文。
+    rest: Query,
 
     /// `dir` を必要なら作り、その中の `db_file_name` を開く。
     pub fn openDir(gpa: Allocator, io: std.Io, dir: []const u8) !CacheStore {
@@ -132,7 +134,7 @@ pub const CacheStore = struct {
         errdefer _ = c.sqlite3_close_v2(maybe_db);
         try check(rc);
         if (on_disk) try restrictToOwner(path);
-        var store: CacheStore = .{ .db = maybe_db orelse return error.SqliteFailed, .reserve = undefined };
+        var store: CacheStore = .{ .db = maybe_db orelse return error.SqliteFailed, .reserve = undefined, .rest = undefined };
         try store.exec(std.fmt.comptimePrint("PRAGMA busy_timeout={d};", .{busy_timeout_ms}));
         try store.enableWal();
         try store.exec("PRAGMA synchronous=NORMAL;");
@@ -188,11 +190,14 @@ pub const CacheStore = struct {
             \\) WITHOUT ROWID;
         );
         store.reserve = try .init(store.db, reserve_sql);
+        errdefer store.reserve.deinit();
+        store.rest = try .init(store.db, "SELECT next_ms FROM host_pace WHERE host = ?1");
         return store;
     }
 
     pub fn close(store: *CacheStore) void {
         store.reserve.deinit();
+        store.rest.deinit();
         _ = c.sqlite3_close_v2(store.db);
         store.* = undefined;
     }
@@ -415,6 +420,18 @@ pub const CacheStore = struct {
         const mutex = c.sqlite3_db_mutex(store.db);
         c.sqlite3_mutex_enter(mutex);
         defer c.sqlite3_mutex_leave(mutex);
+        const latest_ms = now_ms +| 2 * @as(i64, max_host_cooldown_ms);
+        if (interval_ms == 0) {
+            // 順番を取らないので、書くものはない。
+            const rest = store.rest;
+            defer _ = c.sqlite3_reset(rest.stmt);
+            try rest.bindText(1, host);
+            if (!try rest.next()) return 0;
+            const next_ms = rest.int(0);
+            if (next_ms < now_ms or next_ms > latest_ms) return 0;
+            const wait_ms: u64 = @intCast(next_ms - now_ms);
+            return if (wait_ms > max_wait_ms) null else wait_ms;
+        }
         const q = store.reserve;
         // 前の実行の失敗は、そのときに返している。
         defer _ = c.sqlite3_reset(q.stmt);
@@ -422,7 +439,7 @@ pub const CacheStore = struct {
         try q.bindInt(2, now_ms);
         try q.bindInt(3, interval_ms);
         try q.bindInt(4, std.math.lossyCast(i64, max_wait_ms));
-        try q.bindInt(5, now_ms +| 2 * @as(i64, max_host_cooldown_ms));
+        try q.bindInt(5, latest_ms);
         if (!try q.next()) return null;
         const wait_ms = q.int(0);
         // 書き込みは、文を最後まで進めて初めて確定する。

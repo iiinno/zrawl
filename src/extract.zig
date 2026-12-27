@@ -1354,7 +1354,7 @@ const Page = struct {
     }
 
     fn countText(self: *Page, node: *Node) Error!void {
-        const weight = node.textWeight();
+        const weight = node.textWeight().weight;
         if (weight == 0) return;
         const stat = statOf(node.parent orelse return) orelse return;
         stat.text += weight;
@@ -1468,14 +1468,14 @@ const Page = struct {
             var child = at.first_child;
             const parent = at;
             at = while (child) |c| : (child = c.next) {
-                if (c.type == .text and c.textWeight() > 0) break c;
+                if (c.type == .text and c.textWeight().weight > 0) break c;
                 if (statOf(c)) |first| if (first.text > 0) {
                     if (parent == node and isContainer(c.tag())) inner = first.text;
                     break c;
                 };
             } else return false;
         }
-        const words = at.textWeight() + 40;
+        const words = at.textWeight().weight + 40;
         if (stat.text < words or inner >= words) return false;
         const text = std.mem.trimStart(u8, at.data(), " \t\r\n");
         for (offer_headings) |heading| if (std.ascii.startsWithIgnoreCase(text, heading)) return true;
@@ -2056,7 +2056,7 @@ const Page = struct {
     fn isEmphasized(node: *Node) bool {
         var walk: Walk = .init(node);
         while (walk.next()) |inner| switch (inner.type) {
-            .text => if (inner.textWeight() > 1) return false,
+            .text => if (inner.textWeight().weight > 1) return false,
             .element => if (inner.tag() == .em or inner.tag() == .i) {
                 walk.skip = true;
             },
@@ -2099,7 +2099,7 @@ const Page = struct {
         var is_named = false;
         var walk: Walk = .init(root);
         while (walk.next()) |node| {
-            if (node.type == .text and node.textWeight() > 0) return;
+            if (node.type == .text and node.textWeight().weight > 0) return;
             if (node.type != .element) continue;
             const stat = statOf(node) orelse {
                 walk.skip = true;
@@ -2272,7 +2272,7 @@ fn proseOf(node: *Node) usize {
     var letters: usize = 0;
     var walk: Walk = .init(node);
     while (walk.next()) |n| switch (n.type) {
-        .text => letters += n.textWeight(),
+        .text => letters += n.textWeight().weight,
         .element => switch (n.tag()) {
             .a, .script, .style, .iframe, .svg => walk.skip = true,
             else => {},

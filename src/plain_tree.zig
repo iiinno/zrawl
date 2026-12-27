@@ -746,6 +746,12 @@ fn emptyNode(kind: lxb.NodeType, id: usize) Node {
     return node;
 }
 
+/// Old pages number these signs as Windows does, and browsers follow them.
+const old_signs = [_]u21{
+    0x20ac, 0,      0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+    0,      0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+};
+
 fn emptyElement(id: usize) Element {
     var element = std.mem.zeroes(Element);
     element.node.type = .element;
@@ -925,7 +931,12 @@ const Builder = struct {
     fn addText(self: *Builder, parent: *Node, value: []const u8) Error!void {
         if (value.len == 0) return;
         self.lookForProgram(value);
-        return self.addUnread(parent, value);
+        if (try self.addUnread(parent, value)) |node| node.keepWeight(self.weigh(value));
+    }
+
+    fn weigh(self: *Builder, value: []const u8) scan.Weight {
+        const start = @intFromPtr(value.ptr) -% @intFromPtr(self.html.ptr);
+        return if (start < self.html.len) scan.weighIn(self.html, start, start + value.len) else scan.weigh(value);
     }
 
     fn lookForProgram(self: *Builder, value: []const u8) void {
@@ -933,17 +944,20 @@ const Builder = struct {
     }
 
     /// The same for the text of a script, which is no program that somebody forgot to mark.
-    fn addUnread(self: *Builder, parent: *Node, value: []const u8) Error!void {
+    fn addUnread(self: *Builder, parent: *Node, value: []const u8) Error!?*Node {
         // An end tag that closes nothing does not divide the text around it.
         if (parent.last_child) |last| if (last.type == .text) {
             const before: *lxb.CharacterData = @ptrCast(last);
             before.data = string(try std.mem.concat(self.arena, u8, &.{ before.data.slice(), value }));
+            last.keepWeight(scan.weigh(before.data.slice()));
             self.lookForProgram(before.data.slice());
-            return;
+            return null;
         };
         const node = try self.make(lxb.CharacterData);
         node.* = .{ .node = emptyNode(.text, 0x02), .data = string(value) };
+        node.node.ns = Node.not_weighed;
         append(parent, &node.node);
+        return &node.node;
     }
 
     fn newlines(self: *Builder, raw: []const u8) Error![]const u8 {
@@ -976,7 +990,8 @@ const Builder = struct {
                     out.appendAssumeCapacity('&');
                     copied = mark + 1;
                 } else {
-                    const code = std.fmt.parseInt(u21, rest[from..end], if (is_hex) 16 else 10) catch return error.NotPlain;
+                    const written = std.fmt.parseInt(u21, rest[from..end], if (is_hex) 16 else 10) catch return error.NotPlain;
+                    const code = if (written >= 0x80 and written < 0xa0) old_signs[written - 0x80] else written;
                     if (code < 0x20 and code != '\n' and code != '\t' or code >= 0x7f and code < 0xa0) return error.NotPlain;
                     var buffer: [4]u8 = undefined;
                     const len = std.unicode.utf8Encode(code, &buffer) catch return error.NotPlain;
@@ -1435,7 +1450,10 @@ const Builder = struct {
             if (is_script and has_comment and std.ascii.findIgnoreCase(raw, "<script") != null) return error.NotPlain;
         }
         const value = try self.newlines(raw);
-        if (is_script or std.mem.eql(u8, tag.name, "style")) return self.addUnread(&tag.element.node, value);
+        if (is_script or std.mem.eql(u8, tag.name, "style")) {
+            _ = try self.addUnread(&tag.element.node, value);
+            return;
+        }
         try self.addText(&tag.element.node, value);
     }
 
