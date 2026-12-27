@@ -305,7 +305,16 @@ fn readShort(value: []const u8, after_kind: *bool) u64 {
             else => {},
         }
     }
-    if ((masks.d & masks.d << 1) | (masks.y & masks.u << 1) != 0) bits |= cartBit(value);
+    // `padding` has the letters of `add-to-cart` too, but not what comes next.
+    var pairs = masks.d & masks.d << 1;
+    const says_add = while (pairs != 0) : (pairs &= pairs - 1) {
+        const next: usize = @ctz(pairs) + 1;
+        if (next < value.len) switch (value[next]) {
+            '-', '_', 't', 'T' => break true,
+            else => {},
+        };
+    } else false;
+    if (says_add or masks.y & masks.u << 1 != 0) bits |= cartBit(value);
     return bits;
 }
 

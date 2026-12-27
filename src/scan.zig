@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const names = @import("names.zig");
 
 /// The portable build has SSE2 only, one for x86-64-v3 has AVX2.
 pub const lanes = if (builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .avx2)) 32 else 16;
@@ -236,43 +237,39 @@ pub fn weight(text: []const u8) usize {
 }
 
 pub fn weigh(text: []const u8) Weight {
-    var letters: usize = 0;
-    var doubled: usize = 0;
+    var sums: Sums = .{};
     var i: usize = 0;
-    var has_kana = false;
-    inline for (widths) |width| while (i + width <= text.len) : (i += width) {
-        const Wide = @Vector(width, u8);
-        const block: Wide = text[i..][0..width].*;
-        const Bits = @Int(.unsigned, width);
-        const signed: @Vector(width, i8) = @bitCast(block);
-        var begins: Bits = @bitCast(signed > @as(@Vector(width, i8), @splat(0x20)));
-        const outside: Bits = @bitCast(block >= @as(Wide, @splat(0x80)));
-        if (outside != 0) {
-            // The bytes that go on with a letter are below 0xC0.
-            begins |= @bitCast(block >= @as(Wide, @splat(0xC0)));
-            doubled += @popCount(@as(Bits, @bitCast(block >= @as(Wide, @splat(0xE3)))));
-            has_kana = has_kana or @reduce(.Or, block == @as(Wide, @splat(0xE3)));
-        }
-        letters += @popCount(begins);
-    };
-    for (text[i..]) |c| {
-        letters += @min(weights[c], 1);
-        doubled += weights[c] >> 1;
-        has_kana = has_kana or c == 0xE3;
-    }
-    if (has_kana) {
+    inline for (widths) |width| while (i + width <= text.len) : (i += width) sums.add(width, text[i..][0..width].*);
+    // The zeros behind the rest count nothing.
+    if (i < text.len) sums.add(16, @as([16]u8, @bitCast(names.keyOf(text[i..]))));
+    if (sums.has_kana) {
         var at: usize = 0;
-        while (findPos(text, at, "\u{3000}")) |space| : (at = space + 3) doubled -%= 2;
+        while (findPos(text, at, "\u{3000}")) |space| : (at = space + 3) sums.weight -= 2;
     }
-    return .{ .letters = letters, .weight = letters +% doubled };
+    return .{ .letters = sums.letters, .weight = sums.weight };
 }
 
-const weights: [256]u8 = table: {
-    var table: [256]u8 = @splat(0);
-    for (0x21..0x80) |c| table[c] = 1;
-    for (0xC0..0xE3) |c| table[c] = 1;
-    for (0xE3..0x100) |c| table[c] = 2;
-    break :table table;
+const Sums = struct {
+    letters: usize = 0,
+    weight: usize = 0,
+    has_kana: bool = false,
+
+    inline fn add(self: *Sums, comptime width: usize, block: @Vector(width, u8)) void {
+        const Wide = @Vector(width, u8);
+        const one: Wide = @splat(1);
+        const none: Wide = @splat(0);
+        const signed: @Vector(width, i8) = @bitCast(block);
+        var begins = @select(u8, signed > @as(@Vector(width, i8), @splat(0x20)), one, none);
+        if (@reduce(.Or, block >= @as(Wide, @splat(0x80)))) {
+            // The bytes that go on with a letter are below 0xC0.
+            begins += @select(u8, block >= @as(Wide, @splat(0xC0)), one, none);
+            self.weight += @reduce(.Add, @select(u8, block >= @as(Wide, @splat(0xE3)), one, none));
+            self.has_kana = self.has_kana or @reduce(.Or, block == @as(Wide, @splat(0xE3)));
+        }
+        const count = @reduce(.Add, begins);
+        self.letters += count;
+        self.weight += count;
+    }
 };
 
 test "the same answers as the standard library" {

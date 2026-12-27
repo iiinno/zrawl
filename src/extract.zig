@@ -3283,7 +3283,8 @@ const Writer = struct {
         }) |mark| {
             data = try std.mem.replaceOwned(u8, self.arena, data, mark, "");
         };
-        try self.line.ensureUnusedCapacity(self.arena, data.len + 1);
+        // Room for all of it, and for a whole block behind the last word.
+        try self.line.ensureUnusedCapacity(self.arena, data.len + 1 + copy_block);
         var i: usize = 0;
         while (i < data.len) {
             const c = data[i];
@@ -3302,16 +3303,22 @@ const Writer = struct {
             };
             if (skipped > 0) {
                 i += skipped;
-                if (is_space) try self.space();
+                if (is_space and self.wantsSpace()) self.line.appendAssumeCapacity(' ');
                 continue;
             }
             const start = i;
             i = scanWordEnd(data, i + 1);
             const word = data[start..i];
             if (word.len > max_word and !self.in_code and isMachineWord(word)) continue;
-            try self.line.appendSlice(self.arena, word);
+            const len = self.line.items.len;
+            if (word.len <= copy_block and start + copy_block <= data.len) {
+                self.line.items.ptr[len..][0..copy_block].* = data[start..][0..copy_block].*;
+                self.line.items.len = len + word.len;
+            } else self.line.appendSliceAssumeCapacity(word);
         }
     }
+
+    const copy_block = 16;
 
     /// SIMD 1-pass scan for the end of a non-whitespace word (stopping at <= 0x20 or C2/E2/E3/EF).
     fn scanWordEnd(data: []const u8, from: usize) usize {
@@ -3354,8 +3361,12 @@ const Writer = struct {
     }
 
     fn space(self: *Writer) Error!void {
+        if (self.wantsSpace()) try self.line.append(self.arena, ' ');
+    }
+
+    fn wantsSpace(self: *const Writer) bool {
         const items = self.line.items;
-        if (items.len > 0 and items[items.len - 1] != ' ' and items[items.len - 1] != '\n') try self.line.append(self.arena, ' ');
+        return items.len > 0 and items[items.len - 1] != ' ' and items[items.len - 1] != '\n';
     }
 
     /// Text of a subtree without any structure.

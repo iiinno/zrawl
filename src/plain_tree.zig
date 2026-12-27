@@ -746,6 +746,13 @@ fn emptyNode(kind: lxb.NodeType, id: usize) Node {
     return node;
 }
 
+fn emptyElement(id: usize) Element {
+    var element = std.mem.zeroes(Element);
+    element.node.type = .element;
+    element.node.local_name = id;
+    return element;
+}
+
 fn isSpace(c: u8) bool {
     return c == ' ' or c == '\n' or c == '\t' or c == '\r' or c == 0x0c;
 }
@@ -917,12 +924,21 @@ const Builder = struct {
 
     fn addText(self: *Builder, parent: *Node, value: []const u8) Error!void {
         if (value.len == 0) return;
+        self.lookForProgram(value);
+        return self.addUnread(parent, value);
+    }
+
+    fn lookForProgram(self: *Builder, value: []const u8) void {
         if (value.len >= 40 and !self.notes.may_have_programs and scan.findByte(value, 0, '{') != null) self.notes.may_have_programs = true;
+    }
+
+    /// The same for the text of a script, which is no program that somebody forgot to mark.
+    fn addUnread(self: *Builder, parent: *Node, value: []const u8) Error!void {
         // An end tag that closes nothing does not divide the text around it.
         if (parent.last_child) |last| if (last.type == .text) {
             const before: *lxb.CharacterData = @ptrCast(last);
-            self.notes.may_have_programs = true;
             before.data = string(try std.mem.concat(self.arena, u8, &.{ before.data.slice(), value }));
+            self.lookForProgram(before.data.slice());
             return;
         };
         const node = try self.make(lxb.CharacterData);
@@ -1043,8 +1059,7 @@ const Builder = struct {
         // Custom elements only have to differ from each other.
         const kind = (if (read.key) |key| kinds.getKey(key, name.len) else null) orelse Kind{ .id = std.hash.Wyhash.hash(0, name) | 1 << 63 };
         const element = try self.make(Element);
-        element.* = std.mem.zeroes(Element);
-        element.node = emptyNode(.element, kind.id);
+        element.* = emptyElement(kind.id);
 
         const in_svg = kind.rule == .svg or self.depth > 0 and self.current().in_svg;
         var i = read.end;
@@ -1132,8 +1147,7 @@ const Builder = struct {
     fn pushImplied(self: *Builder, name: []const u8) Error!void {
         const kind = kinds.get(name).?;
         const element = try self.make(Element);
-        element.* = std.mem.zeroes(Element);
-        element.node = emptyNode(.element, kind.id);
+        element.* = emptyElement(kind.id);
         try self.push(.{ .name = name, .kind = kind, .element = element, .closes_itself = false });
     }
 
@@ -1420,7 +1434,9 @@ const Builder = struct {
             // A script inside a comment inside a script does not end at its end tag.
             if (is_script and has_comment and std.ascii.findIgnoreCase(raw, "<script") != null) return error.NotPlain;
         }
-        try self.addText(&tag.element.node, try self.newlines(raw));
+        const value = try self.newlines(raw);
+        if (is_script or std.mem.eql(u8, tag.name, "style")) return self.addUnread(&tag.element.node, value);
+        try self.addText(&tag.element.node, value);
     }
 
     // -- What closes what ---------------------------------------------------
