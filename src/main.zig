@@ -1913,6 +1913,7 @@ const Engine = struct {
 
     /// 上流のプロキシのせいで開けないか、中身が欠けたら、時間が残っている間は次のプロキシで取り直す。
     fn fetchChrome(e: *Engine, tier: types.Tier, url: []const u8, timeout_ms: u32, passes: Passes) Allocator.Error!Fetched {
+        if (e.opts.by_hand and !chrome.hasScreen(e.env)) return .{ .failed = .{ .kind = .network_error, .detail = "--by-hand には、窓を出せる画面が要ります(DISPLAY か WAYLAND_DISPLAY がありません)" } };
         const asked = nowMs(e.io) + timeout_ms;
         var deadline = asked;
         defer if (passes.queued_ms) |total| {
@@ -1982,6 +1983,8 @@ const Engine = struct {
             .export_cookies = e.session != null,
             .upstream_proxy = upstream,
             .need_clearance = need_clearance,
+            .by_hand = e.opts.by_hand,
+            .resource_filter = if (e.opts.by_hand) .off else .smart,
             .observe_apis = mayUseApi(e.opts),
         };
         const shared: daemon.Request = .{ .url = url, .tier = tier, .public_only = e.opts.public_only, .options = options };
@@ -1992,7 +1995,7 @@ const Engine = struct {
                 else => |fetch_err| return fetch_err,
             }
         }
-        return e.browser.fetch(.{ .gpa = e.gpa, .io = e.io, .env = e.env, .public_only = e.opts.public_only }, tier, url, deadline, options);
+        return e.browser.fetch(.{ .gpa = e.gpa, .io = e.io, .env = e.env, .public_only = e.opts.public_only, .by_hand = e.opts.by_hand }, tier, url, deadline, options);
     }
 };
 
@@ -2261,7 +2264,7 @@ fn SharedBrowser(comptime Browser: type) type {
         seats: Io.Semaphore = .{ .permits = browser_pages },
 
         const Self = @This();
-        const Setup = struct { gpa: Allocator, io: Io, env: *const std.process.Environ.Map, public_only: bool };
+        const Setup = struct { gpa: Allocator, io: Io, env: *const std.process.Environ.Map, public_only: bool, by_hand: bool = false };
 
         /// Chrome が落ちたら、片付けて起動し直し、1 回だけやり直す。2 回目も落ちたら、ページのせいと見て諦める。
         /// 時間の上限は `options` でなく `deadline` で決める。席が空くのを待った分は、`deadline` を延ばす。
@@ -2306,7 +2309,7 @@ fn SharedBrowser(comptime Browser: type) type {
             deadline.* += nowMs(io) - asked;
             s.close();
             const browser = try Browser.launch(setup.gpa, io, setup.env, .{
-                .headless = tier == .browser,
+                .screen = if (tier == .browser) .headless else if (setup.by_hand) .window else .unseen,
                 .max_contexts = browser_pages,
                 .startup_timeout_ms = @intCast(std.math.clamp(deadline.* - nowMs(io), 1, 15_000)),
                 .public_only = setup.public_only,

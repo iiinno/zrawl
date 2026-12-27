@@ -11,6 +11,8 @@ const Io = std.Io;
 const Writer = Io.Writer;
 
 pub const default_timeout_ms: u32 = 30_000;
+/// 人が窓に気付き、確認を済ませるまでの時間。
+const by_hand_timeout_ms: u32 = 180_000;
 /// `--query` で `--max-chars` を省いたときの上限。
 pub const default_query_chars: usize = 3_000;
 /// `zrawl map` で `--limit` を省いたときの上限。
@@ -72,6 +74,8 @@ pub const usage =
     \\  --archive-fallback     消えたページと断られたページを、Wayback Machine の最後の写しから読む。論文なら、
     \\                         先に公開版の全文を探す。URL を archive.org、openalex.org、crossref.org に送る。
     \\                         写しの日付か、読んだ場所を必ず付ける
+    \\  --by-hand              Chrome の窓を開き、本人が確認画面を済ませるのを待ってから読む(既定で 180 秒まで)。
+    \\                         通った証しは残るので、同じサイトの次の取得は窓を開かずに済む
     \\  --no-js                ページのスクリプトを、ブラウザを使わずに実行する段を飛ばす
     \\  --no-daemon            常駐している Chrome を使わず、取得のたびに起動する
     \\
@@ -157,6 +161,8 @@ pub const AutoOptions = struct {
     token_files: []const TokenFile = &.{},
     /// 消えたページを Wayback Machine から読む。頼まれた URL を外へ送るので、既定では使わない。
     archive_fallback: bool = false,
+    /// 窓を開き、利用者が確認画面を済ませるのを待つ。
+    by_hand: bool = false,
     wait_for: ?[]const u8 = null,
     no_daemon: bool = false,
     /// 取得した HTML から、この CSS セレクタに合う要素だけを本文にする。空白だけではない。
@@ -274,6 +280,7 @@ const Flag = enum {
     @"--data",
     @"--token-file",
     @"--archive-fallback",
+    @"--by-hand",
 
     /// 値を誤りの報告に載せてはいけないか。
     fn isSecret(flag: Flag) bool {
@@ -359,7 +366,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
             after_secret = true;
         }
         switch (flag) {
-            .@"--archive-fallback", .@"--tables", .@"--wrap-untrusted", .@"--md", .@"--json", .@"--text", .@"--no-cache", .@"--public-only", .@"--allow-private", .@"--no-daemon", .@"--stdin", .@"--outline", .@"--prefer-markdown", .@"--links", .@"--keep-title", .@"--no-js" => {
+            .@"--by-hand", .@"--archive-fallback", .@"--tables", .@"--wrap-untrusted", .@"--md", .@"--json", .@"--text", .@"--no-cache", .@"--public-only", .@"--allow-private", .@"--no-daemon", .@"--stdin", .@"--outline", .@"--prefer-markdown", .@"--links", .@"--keep-title", .@"--no-js" => {
                 if (inline_value != null) return error.InvalidValue;
                 switch (flag) {
                     .@"--md" => format = .md,
@@ -373,6 +380,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                     .@"--outline" => try setView(&opts, .outline),
                     .@"--tables" => try setView(&opts, .tables),
                     .@"--archive-fallback" => opts.archive_fallback = true,
+                    .@"--by-hand" => opts.by_hand = true,
                     .@"--wrap-untrusted" => opts.wrap_untrusted = true,
                     .@"--prefer-markdown" => opts.prefer_markdown = true,
                     .@"--links" => {
@@ -534,6 +542,15 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
     if (opts.state_file != null and opts.cookie != null) {
         diag.argument = "--state-file";
         return error.ConflictingOptions;
+    }
+    if (opts.by_hand) {
+        diag.argument = "--by-hand";
+        // 窓は 1 つずつ開く。自動で試す段は、本人を待たせるだけになる。
+        if (opts.isBatch() or opts.tier != null or opts.max_age == .cache_only) return error.ConflictingOptions;
+        opts.tier = .headed;
+        opts.max_age = .refetch;
+        opts.no_daemon = true;
+        if (opts.timeout_ms == default_timeout_ms) opts.timeout_ms = by_hand_timeout_ms;
     }
     if (opts.wait_for != null and opts.tier == .http) {
         diag.argument = "--wait-for";
@@ -1652,6 +1669,18 @@ test "引数の誤り" {
     try expectParseError(error.MissingUrl, "", &.{"auto"});
     try expectParseError(error.InvalidUrl, "file:///etc/passwd", &.{ "auto", "file:///etc/passwd" });
     try expectParseError(error.ConflictingOptions, "--no-cache", &.{ "auto", url, "--no-cache", "--max-age-hours", "-1" });
+}
+
+test "--by-hand は窓を開く段だけを使い、待つ時間を延ばす" {
+    var diag: Diagnostic = .{};
+    const url = "https://example.com/";
+    const opts = (try parsePlain(&.{ "auto", url, "--by-hand" }, &diag)).auto;
+    try testing.expectEqual(.headed, opts.tier.?);
+    try testing.expect(opts.no_daemon);
+    try testing.expectEqual(by_hand_timeout_ms, opts.timeout_ms);
+    try testing.expectEqual(5000, (try parsePlain(&.{ "auto", url, "--by-hand", "--timeout-ms", "5000" }, &diag)).auto.timeout_ms);
+    try expectParseError(error.ConflictingOptions, "--by-hand", &.{ "auto", url, "--by-hand", "--tier", "http" });
+    try expectParseError(error.ConflictingOptions, "--by-hand", &.{ "auto", url, "--by-hand", "--max-age-hours", "-1" });
 }
 
 test "本文を選ぶオプション" {

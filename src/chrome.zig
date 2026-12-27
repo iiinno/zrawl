@@ -19,10 +19,19 @@ const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const Value = std.json.Value;
 
+/// Chrome が描く先。
+pub const Screen = enum {
+    headless,
+    /// `--headless` を付けないが、利用者の画面に窓は出さない。
+    unseen,
+    /// 利用者の画面に窓を出し、本人が確認を済ませられるようにする。
+    window,
+};
+
 pub const LaunchOptions = struct {
     /// 指定があれば自動検出をしない。
     chrome_path: ?[]const u8 = null,
-    headless: bool = true,
+    screen: Screen = .headless,
     /// 同時に開くページ数の上限。超えた取得は空きを待つ。
     max_contexts: u32 = 4,
     startup_timeout_ms: u32 = 15_000,
@@ -60,6 +69,8 @@ pub const FetchOptions = struct {
     upstream_proxy: ?[]const u8 = null,
     /// 偽なら `FetchResult.clearance` を読まない。HTTP 段が WAF に断られていないときは要らない。
     need_clearance: bool = true,
+    /// 利用者が窓で確認を済ませるまで、`timeout_ms` いっぱい待つ。`LaunchOptions.screen` を `.window` にして使う。
+    by_hand: bool = false,
     /// ページが読んだ公開の JSON を `FetchResult.observed_apis` に入れる。`false` なら本文を写さない。
     observe_apis: bool = false,
 };
@@ -195,9 +206,9 @@ pub const Browser = struct {
         var profile: Profile = try .create(gpa, io, tmp);
         errdefer profile.delete(gpa, io);
 
-        var child_env = try childEnv(arena, env, profile.path);
+        var child_env = try childEnv(arena, env, profile.path, options.screen);
         var child = std.process.spawn(io, .{
-            .argv = try launchArgs(arena, exe, profile.path, options.headless, if (proxy) |p| p.port else null),
+            .argv = try launchArgs(arena, exe, profile.path, options.screen, if (proxy) |p| p.port else null),
             .environ_map = &child_env,
             .pgid = 0,
             .stdin = .ignore,
@@ -224,7 +235,7 @@ pub const Browser = struct {
             .port = endpoint.port,
             .ws_path = ws_path,
             .user_agent = "",
-            .override_user_agent = options.headless,
+            .override_user_agent = options.screen == .headless,
             .slots = .{ .permits = @max(options.max_contexts, 1) },
         };
         var s = try Session.connect(b, gpa, deadline);
@@ -326,7 +337,7 @@ pub const Browser = struct {
         // 取り出しに使う時間を残して待つ。
         const limit = deadline - @min(2_000, options.timeout_ms / 5);
         const challenge = if (options.wait_for_selector) |selector| try s.waitForSelector(selector, limit) else null;
-        const settled = challenge orelse try s.settle(limit, options.content_wait_max_ms);
+        const settled = challenge orelse try s.settle(limit, options.content_wait_max_ms, options.by_hand);
         var result = try s.extract(settled, started);
         errdefer result.deinit();
         if (options.export_cookies) result.cookies = try s.exportCookies(result.arena.allocator(), opened.context_id);
@@ -589,9 +600,20 @@ fn findChrome(arena: Allocator, io: Io, env: *const Environ.Map, explicit: ?[]co
     return error.ChromeNotFound;
 }
 
-fn childEnv(arena: Allocator, env: *const Environ.Map, profile_dir: []const u8) Allocator.Error!Environ.Map {
+/// 利用者の画面の場所を表す環境変数。
+const screen_names = [_][]const u8{ "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY" };
+
+pub fn hasScreen(env: *const Environ.Map) bool {
+    for ([_][]const u8{ "DISPLAY", "WAYLAND_DISPLAY" }) |name| if (env.get(name)) |value| if (value.len > 0) return true;
+    return false;
+}
+
+fn childEnv(arena: Allocator, env: *const Environ.Map, profile_dir: []const u8, screen: Screen) Allocator.Error!Environ.Map {
     var map = try env.clone(arena);
-    for ([_][]const u8{ "LD_PRELOAD", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY" }) |name| _ = map.swapRemove(name);
+    _ = map.swapRemove("LD_PRELOAD");
+    if (screen != .window) for (screen_names) |name| {
+        _ = map.swapRemove(name);
+    };
     // セッションバスがあると Chrome は自分用の systemd scope へ移り、呼び出し側のメモリ上限から外れる。
     try map.put("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     // Chrome が一時ファイルを置く場所。プロファイルと一緒に消える。
@@ -642,7 +664,7 @@ const proxy_flags = [_][]const u8{
     "--disable-quic",
 };
 
-fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, headless: bool, proxy_port: ?u16) Allocator.Error![]const []const u8 {
+fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen: Screen, proxy_port: ?u16) Allocator.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, &.{
         "/proc/self/exe",
@@ -652,10 +674,14 @@ fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, headle
         try std.fmt.allocPrint(arena, "--user-data-dir={s}", .{profile_dir}),
     });
     try args.appendSlice(arena, &base_flags);
-    // headed 段も利用者の画面に窓を出さない。`--headless` を付けず、描画先だけをなくす。
+    // 本人の確認を待つとき以外は、headed 段も利用者の画面に窓を出さない。`--headless` を付けず、描画先だけをなくす。
     // 描画先がないと GPU を使えず、WebGL がなくなる。`--headless` は自分で SwiftShader に替えるが、
     // こちらは許可が要る。
-    try args.appendSlice(arena, if (headless) &.{ "--headless=new", "--disable-gpu" } else &.{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" });
+    try args.appendSlice(arena, switch (screen) {
+        .headless => &.{ "--headless=new", "--disable-gpu" },
+        .unseen => &.{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" },
+        .window => &.{"--ozone-platform-hint=auto"},
+    });
     if (proxy_port) |port| {
         try args.append(arena, try std.fmt.allocPrint(arena, "--proxy-server=http://127.0.0.1:{d}", .{port}));
         try args.appendSlice(arena, &proxy_flags);
@@ -1803,7 +1829,7 @@ const Session = struct {
 
     /// 本文が落ち着くか、検査ページを通過するまで待つ。`limit` で必ず戻る。
     /// 判定のために読んだ文書があれば返す。次の受信まで有効。
-    fn settle(s: *Session, limit: i64, content_wait_max_ms: u32) FetchError!?Document {
+    fn settle(s: *Session, limit: i64, content_wait_max_ms: u32, by_hand: bool) FetchError!?Document {
         const deadline = s.deadline;
         s.deadline = limit;
         defer s.deadline = deadline;
@@ -1829,7 +1855,7 @@ const Session = struct {
                     peeked = true;
                     if (text < max_challenge_text) if (s.readDocument()) |found| {
                         const verdict = challengeIn(found);
-                        if (verdict.blocked() and verdict.challenge == .unsolvable) return found;
+                        if (!by_hand and verdict.blocked() and verdict.challenge == .unsolvable) return found;
                     } else |err| switch (err) {
                         error.CommandRejected => {},
                         error.Timeout => return null,
@@ -1851,6 +1877,10 @@ const Session = struct {
                         else => return err,
                     };
                     const verdict = challengeIn(found);
+                    if (by_hand and (verdict.blocked() or found.status >= 400 or hasWidget(found.html))) {
+                        try s.pump(@min(limit, now + 400));
+                        continue;
+                    }
                     if (!verdict.blocked()) {
                         if (hurried or !wait.isBare()) return found;
                         // 時計を進めると、部品の通信と食い違って通らなくなる。
@@ -2297,7 +2327,7 @@ test "子プロセスへ画面・LD_PRELOAD・セッションバスを渡さな�
     const stripped = [_][]const u8{ "LD_PRELOAD", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY" };
     for (stripped) |name| try env.put(name, "x");
     try env.put("HOME", "/home/u");
-    var child = try childEnv(gpa, &env, "/tmp/p");
+    var child = try childEnv(gpa, &env, "/tmp/p", .unseen);
     defer child.deinit();
     for (stripped) |name| try testing.expect(!child.contains(name));
     try testing.expectEqualStrings("/home/u", child.get("HOME").?);
@@ -2309,14 +2339,14 @@ test "プロキシを使うときだけ、迂回を塞ぐフラグを付ける" 
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const guarded = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", true, 4321));
+    const guarded = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, 4321));
     for ([_][]const u8{
         "--proxy-server=http://127.0.0.1:4321",                "--proxy-bypass-list=<-loopback>",
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     }) |flag| try testing.expect(std.mem.find(u8, guarded, flag) != null);
     // 名前解決を止めるフラグは、プロキシと併用すると何も開けなくなる。
     try testing.expect(std.mem.find(u8, guarded, "--host-resolver-rules") == null);
-    const direct = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", true, null));
+    const direct = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, null));
     try testing.expect(std.mem.find(u8, direct, "proxy") == null);
     // 取得ごとの上流プロキシを、WebRTC が迂回しない。
     try testing.expect(std.mem.find(u8, direct, "--webrtc-ip-handling-policy=disable_non_proxied_udp") != null);
@@ -2325,7 +2355,7 @@ test "プロキシを使うときだけ、迂回を塞ぐフラグを付ける" 
 test "headed 段は窓を出さず、WebGL を失わない" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
-    const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", false, null));
+    const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", .unseen, null));
     for ([_][]const u8{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" }) |flag| {
         try testing.expect(std.mem.find(u8, headed, flag) != null);
     }
