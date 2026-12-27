@@ -27,6 +27,12 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
   it declares under its own address.
 - `zrawl map` lists the URLs of a site without a browser.
 
+- Well-formed pages are read without lexbor, and whole pages are searched 16
+  bytes at a time. A batch of saved pages takes about 40% less CPU time.
+- A list of goods is found when the page calls it related goods or hides it, and
+  sections such as "People who viewed this item" are left out of shop pages.
+- A price or a count that is the only one in the JSON-LD of a page is no longer
+  lost in the release build.
 - Laws in the e-Gov search and npm packages are read from their public APIs.
 - `--archive-fallback` reads a page that is gone from the Wayback Machine and
   says so, with the date of the copy.

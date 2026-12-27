@@ -40,8 +40,8 @@ Main-content extraction, scored on two third-party data sets:
 | Data set | Pages | Zrawl F1 | Best other result we compared |
 |---|---:|---:|---|
 | article-extraction-benchmark | 181 | 0.9778 | 0.9739 (rs_trafilatura) |
-| WCXB, test split | 511 | 0.8974, 0 false successes | 0.893 (rs-trafilatura) |
-| WCXB, dev split | 1,497 | 0.8794, 20 false successes | 0.859 (rs-trafilatura) |
+| WCXB, test split | 511 | 0.8982, 0 false successes | 0.893 (rs-trafilatura) |
+| WCXB, dev split | 1,497 | 0.8823, 20 false successes | 0.859 (rs-trafilatura) |
 
 The rs-trafilatura values for WCXB come from the data set's README. We did not measure them again. The scripts and the URL lists of these tests are not in this repository.
 

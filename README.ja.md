@@ -40,8 +40,8 @@ Zrawl は URL を Markdown、テキスト、JSON にするコマンドです。Z
 | データ | ページ | Zrawl の F1 | 比べた中で次に高い値 |
 |---|---:|---:|---|
 | article-extraction-benchmark | 181 | 0.9778 | 0.9739（rs_trafilatura） |
-| WCXB の test | 511 | 0.8974、偽の成功は 0 件 | 0.893（rs-trafilatura） |
-| WCXB の dev | 1,497 | 0.8794、偽の成功は 20 件 | 0.859（rs-trafilatura） |
+| WCXB の test | 511 | 0.8982、偽の成功は 0 件 | 0.893（rs-trafilatura） |
+| WCXB の dev | 1,497 | 0.8823、偽の成功は 20 件 | 0.859（rs-trafilatura） |
 
 WCXB の rs-trafilatura の値は、データの README にあるものです。こちらでは測り直していません。
 

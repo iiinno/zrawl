@@ -42,7 +42,7 @@
 ### 5. Zig 0.17.1 の 1 つのコアで作る
 
 - 旧 Rust 版は改修せず、Zig でゼロから作り直しました（D-079）。
-- 自作しない部分は、通信の TLS・HTTP/2・HTTP/3 の模倣（libcurl-impersonate）、HTML の解析（lexbor）、JavaScript の実行（QuickJS-NG）、保存（SQLite）、最終段の Chrome だけです。
+- 自作しない部分は、通信の TLS・HTTP/2・HTTP/3 の模倣（libcurl-impersonate）、崩れた HTML の解析（lexbor。整ったページは自分で読みます）、JavaScript の実行（QuickJS-NG）、保存（SQLite）、最終段の Chrome だけです。
 - Lightpanda は使いません。UA を変えられず Cloudflare に断られること、AGPL-3.0-only であること、実ページの通過率が 52.6% だったことが理由です。
 - Blood（`anomalyco/blood`）も使いません。2026-12 の時点で early pre-alpha であり、TLS が監査されていないためです。
 - GPL と LGPL のコードを実行ファイルに入れません。libidn2 を除いてビルドし、使ったものはすべて `NOTICE` に書き、ライセンスの本文を `licenses/` に置きます。
