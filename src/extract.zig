@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const scan = @import("scan.zig");
+const vocabulary = @import("vocabulary.zig");
 const lxb = @import("c_lexbor.zig");
 const metadata = @import("metadata.zig");
 const plain_tree = @import("plain_tree.zig");
@@ -883,75 +884,6 @@ const Noise = enum(u8) {
     control,
 };
 
-const noise_words = std.StaticStringMap(Noise).initComptime(.{
-    .{ "nav", .links },               .{ "navbar", .links },         .{ "navigation", .links },
-    .{ "menu", .links },              .{ "submenu", .links },        .{ "megamenu", .links },
-    .{ "sidebar", .links },           .{ "sidenav", .links },        .{ "footer", .footer },
-    .{ "topbar", .links },            .{ "masthead", .links },       .{ "toc", .links },
-    .{ "tableofcontents", .links },   .{ "breadcrumb", .links },     .{ "breadcrumbs", .links },
-    .{ "related", .teasers },         .{ "recommended", .teasers },  .{ "recommend", .teasers },
-    .{ "recommendations", .teasers }, .{ "trending", .teasers },     .{ "popular", .teasers },
-    .{ "share", .share },             .{ "sharing", .share },        .{ "social", .share },
-    .{ "sns", .share },               .{ "bio", .companion },        .{ "biography", .companion },
-    .{ "authorbox", .companion },     .{ "tags", .companion },       .{ "taglist", .companion },
-    .{ "recirculation", .companion }, .{ "recirc", .companion },     .{ "relatedposts", .companion },
-    .{ "outbrain", .companion },      .{ "taboola", .companion },    .{ "sharedaddy", .companion },
-    .{ "caption", .companion },       .{ "credit", .companion },     .{ "comment", .comments },
-    .{ "comments", .comments },       .{ "commentlist", .comments }, .{ "respond", .comments },
-    .{ "disqus", .comments },         .{ "pagination", .links },     .{ "pager", .links },
-    .{ "sitemap", .links },           .{ "skip", .links },           .{ "skiplink", .links },
-    .{ "editsection", .control },     .{ "votecell", .control },     .{ "voting", .control },
-    .{ "navbox", .links },            .{ "banner", .links },         .{ "cookie", .banner },
-    .{ "cookies", .banner },          .{ "cookiebanner", .banner },  .{ "consent", .banner },
-    .{ "gdpr", .banner },             .{ "onetrust", .banner },      .{ "cookiebot", .banner },
-    .{ "ad", .banner },               .{ "ads", .banner },           .{ "advert", .banner },
-    .{ "advertisement", .banner },    .{ "adsbygoogle", .banner },   .{ "sponsored", .banner },
-    .{ "promo", .banner },            .{ "popup", .banner },         .{ "modal", .banner },
-    .{ "newsletter", .banner },       .{ "subscribe", .banner },     .{ "paywall", .banner },
-});
-
-const unseen_classes = std.StaticStringMap(void).initComptime(.{
-    .{"sr-only"},      .{"visually-hidden"}, .{"visuallyhidden"}, .{"screen-reader-text"},  .{"sronly"},
-    // Only for paper.
-    .{"print-header"}, .{"print-only"},      .{"printonly"},      .{"visible-print-block"}, .{"d-print-block"},
-});
-
-const callout_words = std.StaticStringMap(void).initComptime(.{
-    .{"note"}, .{"tip"}, .{"warning"}, .{"callout"}, .{"admonition"}, .{"caution"}, .{"important"}, .{"alert"},
-});
-
-/// `article-body`, `entry-content` or `storyBody` name the text of an article.
-const text_body_words = std.StaticStringMap(enum { kind, part, body }).initComptime(.{
-    .{ "article", .kind },     .{ "entry", .kind },       .{ "post", .kind },
-    .{ "story", .kind },       .{ "body", .part },        .{ "content", .part },
-    .{ "text", .part },        .{ "articlebody", .body }, .{ "articlecontent", .body },
-    .{ "articletext", .body }, .{ "storybody", .body },   .{ "postbody", .body },
-    .{ "postcontent", .body },
-});
-
-/// Classes of what surrounds the posts of a thread.
-const thread_words = std.StaticStringMap(void).initComptime(.{
-    .{"signature"}, .{"sig"},    .{"avatar"},  .{"badge"},   .{"badges"},    .{"flair"},
-    .{"jumpbox"},   .{"teaser"}, .{"guest"},   .{"similar"}, .{"notice"},    .{"crumbs"},
-    .{"extras"},    .{"pairs"},  .{"toolbar"}, .{"likes"},   .{"reactions"}, .{"postprofile"},
-    .{"muted"},
-});
-
-/// Classes of what surrounds the description of a product.
-const shop_words = std.StaticStringMap(void).initComptime(.{
-    .{"review"},    .{"reviews"}, .{"rating"},       .{"ratings"},  .{"feedback"},        .{"upsell"},
-    .{"upsells"},   .{"teaser"},  .{"teasers"},      .{"related"},  .{"recommendations"}, .{"recommended"},
-    .{"crosssell"}, .{"similar"}, .{"filter"},       .{"filters"},  .{"tooltip"},         .{"flyout"},
-    .{"yotpo"},     .{"okendo"},  .{"testimonials"}, .{"viewed"},   .{"disclaimer"},      .{"disclaimers"},
-    .{"carousel"},  .{"legal"},   .{"newsletter"},   .{"quantity"},
-});
-
-/// Those of them that hold what customers wrote.
-const review_words = std.StaticStringMap(void).initComptime(.{ .{"review"}, .{"reviews"}, .{"feedback"}, .{"testimonials"} });
-
-/// Reviews that the shop has picked for the page.
-const testimonial_words = std.StaticStringMap(void).initComptime(.{ .{"testimonial"}, .{"testimonials"} });
-
 /// Classes of the controls and columns around a list of products.
 /// How shops begin a section of other goods.
 const offer_headings = [_][]const u8{
@@ -962,98 +894,22 @@ const offer_headings = [_][]const u8{
     "shop similar",         "better together",   "variations of this", "more from ",            "complete the look",
     "compare with similar", "compare similar",   "more items to",
 };
-const list_words = std.StaticStringMap(void).initComptime(.{
-    .{"review"},     .{"reviews"},     .{"filter"},    .{"filters"},  .{"facet"},  .{"facets"},
-    .{"toolbar"},    .{"sorting"},     .{"quickview"}, .{"wishlist"}, .{"swatch"}, .{"swatches"},
-    .{"refinement"}, .{"refinements"}, .{"tooltip"},
-});
-
-fn isForeign(kind: metadata.PageType, value: []const u8) bool {
+fn isForeign(kind: metadata.PageType, named: vocabulary.Facts) bool {
     return switch (kind) {
-        .forum => Words.anyIn(value, thread_words),
-        .product => Words.anyIn(value, shop_words),
-        .collection, .listing => Words.anyIn(value, list_words),
+        .forum => named.has(.thread),
+        .product => named.has(.shop),
+        .collection, .listing => named.has(.list),
         else => false,
     };
 }
 
-/// Classes of the lines with the author and the date, also inside the text.
-const stamp_words = std.StaticStringMap(void).initComptime(.{ .{"byline"}, .{"timestamp"}, .{"dateline"} });
-
-const byline_words = std.StaticStringMap(void).initComptime(.{
-    .{"byline"}, .{"author"}, .{"authors"}, .{"date"},      .{"dateline"}, .{"published"},
-    .{"time"},   .{"meta"},   .{"updated"}, .{"timestamp"}, .{"datetime"},
-});
-
-const panel_words = std.StaticStringMap(void).initComptime(.{
-    .{"accordion"}, .{"accordian"}, .{"collapse"}, .{"collapsible"}, .{"faq"},      .{"faqs"},
-    .{"answer"},    .{"tab"},       .{"tabs"},     .{"tabpanel"},    .{"expander"}, .{"expandable"},
-    .{"toggle"},    .{"panel"},     .{"readmore"},
-});
-
-const modal_words = std.StaticStringMap(void).initComptime(.{
-    .{"modal"},   .{"popup"},  .{"dialog"}, .{"overlay"},    .{"lightbox"}, .{"cookie"}, .{"cookies"}, .{"consent"},
-    .{"login"},   .{"signin"}, .{"signup"}, .{"newsletter"}, .{"menu"},     .{"nav"},    .{"search"},  .{"cart"},
-    .{"tooltip"},
-});
-
-const window_words = std.StaticStringMap(void).initComptime(.{ .{"modal"}, .{"popup"}, .{"lightbox"} });
-
-/// The same over the whole page. An `overlay` inside an article is on a picture.
-const cover_words = std.StaticStringMap(void).initComptime(.{ .{"modal"}, .{"popup"}, .{"lightbox"}, .{"overlay"} });
-
 /// Words of the longest text in such a window that is no content.
 const max_window = 150;
-
-const gutter_words = std.StaticStringMap(void).initComptime(.{
-    .{"gutter"}, .{"linenos"}, .{"lineno"}, .{"linenumber"}, .{"linenumbers"}, .{"copy"}, .{"copybtn"},
-});
 
 const dropped_roles = std.StaticStringMap(void).initComptime(.{
     .{"navigation"}, .{"contentinfo"}, .{"dialog"},  .{"alertdialog"},   .{"menu"},
     .{"menubar"},    .{"search"},      .{"toolbar"}, .{"complementary"}, .{"tooltip"},
 });
-
-/// The lower-case words of a class or id value: `siteNav main-menu` gives
-/// `site`, `nav`, `main`, `menu`. Classes such as `has-sidebar` describe the
-/// page around the thing they name and give no words.
-const Words = struct {
-    text: []const u8,
-    at: usize = 0,
-    buffer: [16]u8 = undefined,
-
-    fn next(self: *Words) ?[]const u8 {
-        while (self.at < self.text.len) {
-            const start = self.at;
-            while (self.at < self.text.len and std.ascii.isAlphanumeric(self.text[self.at]) and
-                !(self.at > start and std.ascii.isUpper(self.text[self.at]) and std.ascii.isLower(self.text[self.at - 1]))) self.at += 1;
-            const word = self.text[start..self.at];
-            if (word.len == 0) {
-                self.at += 1;
-                continue;
-            }
-            const starts_class = start == 0 or std.ascii.isWhitespace(self.text[start - 1]);
-            if (starts_class and self.at < self.text.len and self.text[self.at] == '-' and isQualifier(word)) {
-                while (self.at < self.text.len and !std.ascii.isWhitespace(self.text[self.at])) self.at += 1;
-                continue;
-            }
-            if (word.len > self.buffer.len) continue;
-            return std.ascii.lowerString(&self.buffer, word);
-        }
-        return null;
-    }
-
-    fn isQualifier(word: []const u8) bool {
-        for ([_][]const u8{ "has", "no", "with", "without", "js", "not", "hide" }) |q| if (std.mem.eql(u8, word, q)) return true;
-        return false;
-    }
-
-    fn anyIn(text: []const u8, set: anytype) bool {
-        var words: Words = .{ .text = text };
-        while (words.next()) |word| if (set.has(word)) return true;
-        return false;
-    }
-};
 
 /// `LXB_TAG_LABEL`
 const tag_label: Tag = @fromBackingInt(0x6f);
@@ -1184,7 +1040,7 @@ const Page = struct {
             if (node == body) break;
             const stat = statOf(node) orelse break;
             if (stat.has.h1 or stat.has.content or stat.is_content) break;
-            if (Words.anyIn(node.element().?.attr("class") orelse "", cover_words)) return true;
+            if (vocabulary.of(node.element().?.attr("class") orelse "").has(.cover)) return true;
         }
         return words < 40 and wordsUnder(body) >= 300;
     }
@@ -1224,18 +1080,12 @@ const Page = struct {
     /// Whether the only word for a banner in the class or id is one that also names
     /// parts of the content: a company promotes its own services, and a shop puts
     /// the details of a product into windows that the page already holds.
-    fn isSection(self: *const Page, value: []const u8) bool {
-        const name = switch (self.kind) {
-            .product => if (self.content_depth > 0) "modal" else return false,
-            .service, .collection, .listing => "promo",
-            .article, .documentation, .forum => return false,
+    fn isSection(self: *const Page, named: vocabulary.Facts) bool {
+        return !named.has(.bar) and switch (self.kind) {
+            .product => self.content_depth > 0 and !named.has(.banner_but_modal),
+            .service, .collection, .listing => !named.has(.banner_but_promo),
+            .article, .documentation, .forum => false,
         };
-        var words: Words = .{ .text = value };
-        while (words.next()) |word| {
-            // A `promo-bar` runs across the top of every page.
-            if (std.mem.eql(u8, word, "bar") or noise_words.get(word) == .banner and !std.mem.eql(u8, word, name)) return false;
-        }
-        return true;
     }
 
     fn newStat(self: *Page) Error!*Stat {
@@ -1330,20 +1180,21 @@ const Page = struct {
                 if (std.mem.endsWith(u8, value, "/Answer")) self.has_answers = true;
             } else if (id == lxb.attr_class or id == lxb.attr_id) {
                 if (is_page or tag == .main or tag == .article) continue;
+                const named = vocabulary.of(value);
                 if (self.pre_depth > 0) {
-                    if (tag != .code and Words.anyIn(value, gutter_words)) return false;
+                    if (tag != .code and named.has(.gutter)) return false;
                     continue;
                 }
-                if (tag == .sup and Words.anyIn(value, std.StaticStringMap(void).initComptime(.{.{"reference"}}))) return false;
-                if (tag == .aside) callout = callout or Words.anyIn(value, callout_words);
-                const noise = noiseOf(value);
-                stat.is_panel = stat.is_panel or id == lxb.attr_id and std.mem.startsWith(u8, value, "S:") or Words.anyIn(value, panel_words);
-                stat.is_modal = stat.is_modal or Words.anyIn(value, modal_words);
-                stat.is_window = stat.is_window or Words.anyIn(value, window_words);
-                stat.is_foreign = stat.is_foreign or isForeign(self.kind, value);
+                if (tag == .sup and named.has(.reference)) return false;
+                if (tag == .aside) callout = callout or named.has(.callout);
+                const noise = noiseOf(named);
+                stat.is_panel = stat.is_panel or id == lxb.attr_id and std.mem.startsWith(u8, value, "S:") or named.has(.panel);
+                stat.is_modal = stat.is_modal or named.has(.modal);
+                stat.is_window = stat.is_window or named.has(.window);
+                stat.is_foreign = stat.is_foreign or isForeign(self.kind, named);
                 // `toc-backref` and the like sit inside headings that are content.
                 if (self.heading_depth > 0 and noise != .control) continue;
-                if (noise == .banner and self.isSection(value)) {
+                if (noise == .banner and self.isSection(named)) {
                     // `promo__text` is a part of the `promo` around it.
                     if (self.section_depth > 0) continue;
                     stat.is_section = stat.noise != .banner;
@@ -1719,7 +1570,7 @@ const Page = struct {
             const stat = statOf(node).?;
             const is_part = if (reviews) |around| isInside(node, around) else false;
             if (is_part and keeps_reviews) continue;
-            if (!is_part and self.kind == .product and isNamed(node, review_words)) {
+            if (!is_part and self.kind == .product and isNamed(node, .review)) {
                 reviews = node;
                 keeps_reviews = isMostlyReviews(node, stat, total);
                 if (keeps_reviews) continue;
@@ -1746,15 +1597,15 @@ const Page = struct {
         var at: ?*Node = node;
         while (at) |around| : (at = around.parent) {
             if (around.tag() == .body) return false;
-            if (isNamed(around, testimonial_words)) return true;
+            if (isNamed(around, .testimonial)) return true;
         }
         return false;
     }
 
     /// Whether the class or id of the element has one of the words.
-    fn isNamed(node: *Node, set: anytype) bool {
+    fn isNamed(node: *Node, set: vocabulary.Set) bool {
         const element = node.element() orelse return false;
-        return Words.anyIn(element.attr("class") orelse "", set) or Words.anyIn(element.attr("id") orelse "", set);
+        return vocabulary.of(element.attr("class") orelse "").has(set) or vocabulary.of(element.attr("id") orelse "").has(set);
     }
 
     /// Remove an element and what it adds to the elements around it.
@@ -1905,17 +1756,7 @@ const Page = struct {
     fn isTextBody(node: *Node) bool {
         const element = node.element().?;
         if (std.mem.eql(u8, element.attr("itemprop") orelse "", "articleBody")) return true;
-        var words: Words = .{ .text = element.attr("class") orelse return false };
-        var after_kind = false;
-        while (words.next()) |word| {
-            const role = text_body_words.get(word) orelse {
-                after_kind = false;
-                continue;
-            };
-            if (role == .body or role == .part and after_kind) return true;
-            after_kind = role == .kind;
-        }
-        return false;
+        return vocabulary.of(element.attr("class") orelse "").has(.text_body);
     }
 
     /// Whether a sibling with more than `least` in paragraphs has the same tag and class.
@@ -1953,7 +1794,7 @@ const Page = struct {
             if (named and !stat.has.quote) {
                 walk.skip = true;
                 try self.drop(node);
-            } else if (stat.text < 120 and (node.tag() == .time or Words.anyIn(node.element().?.attr("class") orelse "", stamp_words))) {
+            } else if (stat.text < 120 and (node.tag() == .time or vocabulary.of(node.element().?.attr("class") orelse "").has(.stamp))) {
                 walk.skip = true;
                 try self.drop(node);
             } else if (self.kind == .product and isCardGrid(node, stat)) {
@@ -2108,7 +1949,7 @@ const Page = struct {
 
     /// Whether the element names the author or the date.
     fn isByline(node: *Node) bool {
-        if (Words.anyIn(node.element().?.attr("class") orelse "", byline_words)) return true;
+        if (vocabulary.of(node.element().?.attr("class") orelse "").has(.byline)) return true;
         var is_first = true;
         var walk: Walk = .init(node);
         while (walk.next()) |inner| {
@@ -2314,16 +2155,14 @@ fn proseOf(node: *Node) usize {
     return letters;
 }
 
-fn noiseOf(value: []const u8) Noise {
-    var classes = std.mem.tokenizeAny(u8, value, " \t\r\n");
-    while (classes.next()) |class| if (unseen_classes.has(class)) return .unseen;
-    var noise: Noise = .none;
-    var words: Words = .{ .text = value };
-    while (words.next()) |word| {
-        const found = noise_words.get(word) orelse continue;
-        if (@backingInt(found) > @backingInt(noise)) noise = found;
-    }
-    return noise;
+fn noiseOf(named: vocabulary.Facts) Noise {
+    if (named.has(.unseen)) return .unseen;
+    // The strongest one counts.
+    for ([_]struct { vocabulary.Set, Noise }{
+        .{ .control, .control }, .{ .banner, .banner }, .{ .comments, .comments },   .{ .footer, .footer }, .{ .links, .links },
+        .{ .teasers, .teasers }, .{ .share, .share },   .{ .companion, .companion },
+    }) |pair| if (named.has(pair[0])) return pair[1];
+    return .none;
 }
 
 /// Whether the script is the source of a formula.
@@ -3545,12 +3384,12 @@ const Writer = struct {
             const around = at_node orelse return "";
             const element = around.element() orelse return "";
             at_node = around.parent;
-            if (around.tag() != .figure and !Words.anyIn(element.attr("class") orelse "", caption_words)) continue;
+            if (around.tag() != .figure and !vocabulary.of(element.attr("class") orelse "").has(.caption)) continue;
             var walk: Walk = .init(around);
             while (walk.next()) |node| {
                 const inner = node.element() orelse continue;
                 if (node.user != null or node.tag() == .script or node.tag() == .style or node.tag() == .noscript) continue;
-                if (node.tag() != .figcaption and !Words.anyIn(inner.attr("class") orelse "", caption_words)) continue;
+                if (node.tag() != .figcaption and !vocabulary.of(inner.attr("class") orelse "").has(.caption)) continue;
                 const entry = try self.used_captions.getOrPut(self.arena, node);
                 if (entry.found_existing) return "";
                 var collected: std.ArrayList(u8) = .empty;
@@ -3562,8 +3401,6 @@ const Writer = struct {
         }
         return "";
     }
-
-    const caption_words = std.StaticStringMap(void).initComptime(.{ .{"caption"}, .{"figcaption"} });
 
     /// `IMG_1234` or `spring-sale-2024-03`: nobody has described the picture.
     fn isFileName(alt: []const u8) bool {

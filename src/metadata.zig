@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const scan = @import("scan.zig");
+const vocabulary = @import("vocabulary.zig");
 const extract = @import("extract.zig");
 const lxb = @import("c_lexbor.zig");
 const hostOf = @import("url.zig").hostOf;
@@ -177,16 +178,15 @@ fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bo
         const value = element.attr(if (id == lxb.attr_class) "class" else "id") orelse continue;
         // The first post and the replies in one element. `category-open-thread` is a blog.
         if (node.tag() == .article and id == lxb.attr_class and std.ascii.startsWithIgnoreCase(value, "thread")) s.forum_marks += 2;
+        const named = vocabulary.of(value);
         if (is_page) {
             // Forum software names itself or the page; `topic` may be a tag of a blog.
-            if (hasWord(value, &.{ "discussion", "discourse", "xenforo" })) s.forum_marks += 2 else if (hasWord(value, &.{ "forum", "thread", "topic" })) s.forum_marks += 1;
+            if (named.has(.names_forum)) s.forum_marks += 2 else if (named.has(.names_thread)) s.forum_marks += 1;
         } else {
-            if (hasWord(value, &.{ "post", "reply", "message", "answer", "topic" }) and
-                hasWord(value, &.{ "body", "content", "text", "post", "message", "reply", "answer" })) s.posts += 1;
-            if (id == lxb.attr_class and hasWord(value, &.{ "product", "products", "item" }) and
-                hasWord(value, &.{ "card", "tile", "item", "grid", "miniature", "list" })) s.products += 1;
-            if (containsAny(value, &.{ "add-to-cart", "add_to_cart", "addtocart", "AddToCart", "add-to-bag", "add-to-basket", "buy-now", "buynow" })) s.carts += 1;
-            if (hasWord(value, &.{ "docs", "doc", "sphinxsidebar", "documentation", "toctree" })) s.manual_marks += 1;
+            if (named.has(.post) and named.has(.post_part)) s.posts += 1;
+            if (id == lxb.attr_class and named.has(.product) and named.has(.product_part)) s.products += 1;
+            if (named.has(.cart)) s.carts += 1;
+            if (named.has(.manual)) s.manual_marks += 1;
         }
     }
     return true;
@@ -246,23 +246,6 @@ fn readJson(s: *Signals, json: []const u8) void {
 
 fn containsAny(text: []const u8, parts: []const []const u8) bool {
     for (parts) |part| if (scan.find(text, part) != null) return true;
-    return false;
-}
-
-/// Whether a run of letters in `text` is one of `words`: `Post-body` has `post`.
-fn hasWord(text: []const u8, words: []const []const u8) bool {
-    var start: usize = 0;
-    while (start < text.len) {
-        if (!std.ascii.isAlphabetic(text[start])) {
-            start += 1;
-            continue;
-        }
-        var end = start + 1;
-        while (end < text.len and std.ascii.isAlphabetic(text[end]) and
-            !(std.ascii.isUpper(text[end]) and std.ascii.isLower(text[end - 1]))) end += 1;
-        for (words) |word| if (std.ascii.eqlIgnoreCase(text[start..end], word)) return true;
-        start = end;
-    }
     return false;
 }
 
