@@ -1732,7 +1732,7 @@ const Engine = struct {
             .max_body_bytes = (pdf.ExtractOptions{}).max_bytes,
         });
         defer e.clients.put(e.io, client);
-        try client.resetForReuse(timeout_ms);
+        try client.resetForReuse(url, timeout_ms);
         return client.fetch(url, options);
     }
 

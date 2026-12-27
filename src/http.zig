@@ -116,6 +116,7 @@ const OPT_PROXYUSERNAME: c.Option = 10175;
 const OPT_PROXYPASSWORD: c.Option = 10176;
 const OPT_NOPROXY: c.Option = 10177;
 const INFO_REDIRECT_URL: c.Info = 0x100000 + 31;
+const INFO_REDIRECT_COUNT: c.Info = 0x200000 + 20;
 const INFO_HTTP_CONNECTCODE: c.Info = 0x200000 + 22;
 const INFO_PROXY_ERROR: c.Info = 0x200000 + 59;
 const E_COULDNT_RESOLVE_PROXY: c.Code = 5;
@@ -164,6 +165,8 @@ pub const HttpClient = struct {
     route: u64 = direct_route,
     /// 内部アドレスへ直接つないだ接続が残っているかもしれない。
     opened_internal: bool = false,
+    /// 残っている内部への接続が、リダイレクトなしで取った 1 つの宛先だけのものなら、そのオリジン。
+    internal_origin: ?u64 = null,
 
     pub fn init(gpa: std.mem.Allocator, options: Options) Error!HttpClient {
         var self: HttpClient = .{
@@ -213,10 +216,12 @@ pub const HttpClient = struct {
 
     /// 前の取得の Cookie と時間の上限を持ち越さないようにする。使い回す前に必ず呼ぶ。
     /// 内部アドレスへの接続が残っていれば、それも捨てる。つないだままの接続には、開くときの検査が働かない。
-    pub fn resetForReuse(self: *HttpClient, timeout_ms: u31) Error!void {
+    /// 次に取る `url` がその接続と同じ宛先なら、利用者が自分で頼んだ相手なので残す。
+    pub fn resetForReuse(self: *HttpClient, url: []const u8, timeout_ms: u31) Error!void {
         self.timeout_ms = timeout_ms;
         self.connect_timeout_ms = @min(timeout_ms, default_connect_timeout_ms);
-        if (self.opened_internal) return self.replaceHandle(null, direct_route);
+        const keeps_internal = self.internal_origin != null and self.internal_origin == originHash(url);
+        if (self.opened_internal and !keeps_internal) return self.replaceHandle(null, direct_route);
         try set(self.handle, c.OPT_COOKIELIST, @as([*:0]const u8, "ALL"));
         try set(self.handle, c.OPT_TIMEOUT_MS, @as(c_long, self.timeout_ms));
         try set(self.handle, c.OPT_CONNECTTIMEOUT_MS, @as(c_long, self.connect_timeout_ms));
@@ -242,6 +247,7 @@ pub const HttpClient = struct {
         self.multi = null;
         self.route = route;
         self.opened_internal = false;
+        self.internal_origin = null;
     }
 
     fn closeHandles(self: *HttpClient) void {
@@ -299,7 +305,10 @@ pub const HttpClient = struct {
         var error_buffer: [c.ERROR_SIZE]u8 = @splat(0);
 
         // プロキシ自身が内部にあるのは構わない。
+        var sole_origin: ?u64 = null;
         defer if (options.proxy == null and transfer.opened_internal) {
+            const only_this = !self.opened_internal or self.internal_origin == sole_origin;
+            self.internal_origin = if (only_this) sole_origin else null;
             self.opened_internal = true;
         };
 
@@ -389,7 +398,9 @@ pub const HttpClient = struct {
         if (options.proxy != null and self.responseStatus() == 407) return error.ProxyFailed;
 
         if (options.jar) |jar| try self.exportCookies(&jar.after);
-        return self.finish(&transfer, elapsed_us);
+        const response = try self.finish(&transfer, elapsed_us);
+        if (redirects == 0 and self.redirectCount() == 0) sole_origin = originHash(url_z);
+        return response;
     }
 
     /// Netscape 形式の 1 行にして渡す。項目を区切るタブは `Cookie.validate` が断っている。
@@ -523,6 +534,12 @@ pub const HttpClient = struct {
         var elapsed_us: i64 = 0;
         _ = c.curl_easy_getinfo(self.handle, c.INFO_TOTAL_TIME_T, &elapsed_us);
         return elapsed_us;
+    }
+
+    fn redirectCount(self: *HttpClient) c_long {
+        var count: c_long = 0;
+        _ = c.curl_easy_getinfo(self.handle, INFO_REDIRECT_COUNT, &count);
+        return count;
     }
 
     fn finish(self: *HttpClient, transfer: *Transfer, elapsed_us: i64) Error!Response {
@@ -746,6 +763,15 @@ pub fn keepsSecrets(from: []const u8, to: []const u8) bool {
     const to_port = portOf(to, to_host) orelse return false;
     if (isHttps(from) == isHttps(to)) return from_port == to_port;
     return isHttps(to) and from_port == 80 and to_port == 443;
+}
+
+/// スキーム・ホスト・ポートが同じ URL なら同じ値。読めない URL では null。
+fn originHash(url: []const u8) ?u64 {
+    const host = hostOf(url) orelse return null;
+    var hasher: std.hash.Wyhash = .init(portOf(url, host) orelse return null);
+    hasher.update(if (isHttps(url)) "s" else "p");
+    for (host) |byte| hasher.update(&.{std.ascii.toLower(byte)});
+    return hasher.final();
 }
 
 fn isHttps(url: []const u8) bool {
@@ -1666,14 +1692,31 @@ test "resetForReuse は Cookie と内部アドレスへの接続を捨て、時�
     defer client.deinit();
 
     freeResponse(testing.allocator, try client.fetch(inner_url, .{}));
-    try client.resetForReuse(2_000);
     // 残った接続があれば、検査を受けずにそこへ届いてしまう。
     var buffer: [64]u8 = undefined;
+    try client.resetForReuse(outer.url(&buffer, "/"), 2_000);
     try testing.expectError(error.BlockedAddress, client.fetch(outer.url(&buffer, "/"), .{}));
     try expectNotSent(outer.request, "Cookie:");
 
-    try client.resetForReuse(150);
+    try client.resetForReuse(slow.url(&buffer, "/"), 150);
     try testing.expectError(error.Timeout, client.fetch(slow.url(&buffer, "/"), .{}));
+}
+
+test "resetForReuse は、次も同じ宛先のときだけ内部への接続を残す" {
+    var server: TestServer = undefined;
+    try server.start(&.{ ok_response, ok_response });
+    defer server.stop();
+    var buffer: [64]u8 = undefined;
+    const url = server.url(&buffer, "/a");
+    var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    freeResponse(testing.allocator, try client.fetch(url, .{}));
+
+    const first = client.handle;
+    try client.resetForReuse(url, 2_000);
+    try testing.expectEqual(first, client.handle);
+    try client.resetForReuse("http://127.0.0.1:1/", 2_000);
+    try testing.expect(!client.opened_internal);
 }
 
 test "追加ヘッダと Cookie を送ってよいリダイレクト先を見分ける" {
