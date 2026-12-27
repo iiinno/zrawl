@@ -215,6 +215,8 @@ pub const HttpClient = struct {
         try set(handle, c.OPT_CONNECTTIMEOUT_MS, @as(c_long, self.connect_timeout_ms));
         try set(handle, c.OPT_TIMEOUT_MS, @as(c_long, self.timeout_ms));
         try set(handle, c.OPT_NOSIGNAL, @as(c_long, 1));
+        // 既定の 16 KiB では、1 ページを読むのに何度も受信とコールバックを繰り返す。
+        try set(handle, c.OPT_BUFFERSIZE, @as(c_long, 64 * 1024));
         try setProxy(handle, proxy);
         // 空文字列は、ファイルを読まずに Cookie の受け渡しだけを有効にする。
         try set(handle, c.OPT_COOKIEFILE, @as([*:0]const u8, ""));
@@ -844,6 +846,8 @@ const Transfer = struct {
     /// 最後の応答のヘッダだけを持つ。
     headers: std.ArrayList(u8) = .empty,
     body: std.ArrayList(u8) = .empty,
+    /// `Content-Length` の値。なければ 0。
+    told_length: usize = 0,
     /// コールバックが転送を止めた理由。
     failure: ?Error = null,
     refused_address: bool = false,
@@ -874,6 +878,10 @@ const Transfer = struct {
 
 fn onBody(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const transfer: *Transfer = @ptrCast(@alignCast(userdata.?));
+    if (transfer.body.capacity == 0) {
+        // 圧縮された本文では、知らされた長さより長くなる。足りない分は、ふだんどおりに伸ばす。
+        transfer.body.ensureTotalCapacityPrecise(transfer.gpa, @min(transfer.told_length, transfer.max_body_bytes, large_body)) catch {};
+    }
     // 少しずつ伸ばすと、大きな本文を何度も写し直す。書かないページは実メモリを使わない。
     // 取れなければ、ふだんどおりに伸ばす。
     if (transfer.body.items.len >= large_body)
@@ -886,7 +894,12 @@ fn onHeader(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) 
     transfer.answered = true;
     const line = ptr[0 .. size * nmemb];
     // リダイレクトや 103 Early Hints の後には、次の応答のステータス行が来る。
-    if (std.mem.startsWith(u8, line, "HTTP/")) transfer.headers.clearRetainingCapacity();
+    if (std.mem.startsWith(u8, line, "HTTP/")) {
+        transfer.headers.clearRetainingCapacity();
+        transfer.told_length = 0;
+    }
+    if (std.ascii.startsWithIgnoreCase(line, "content-length:"))
+        transfer.told_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t\r\n"), 10) catch 0;
     return transfer.append(&transfer.headers, line, transfer.max_header_bytes, error.HeadersTooLarge);
 }
 

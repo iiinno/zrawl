@@ -117,29 +117,21 @@ const unseen_classes = [_][]const u8{ "sr-only", "visually-hidden", "visuallyhid
 
 const cart_marks = [_][]const u8{ "add-to-cart", "add_to_cart", "addtocart", "AddToCart", "add-to-bag", "add-to-basket", "buy-now", "buynow" };
 
-const BodyPart = enum { kind, part, body };
-const body_words = std.StaticStringMap(BodyPart).initComptime(.{
-    .{ "article", .kind },
-    .{ "entry", .kind },
-    .{ "post", .kind },
-    .{ "story", .kind },
-    .{ "body", .part },
-    .{ "content", .part },
-    .{ "text", .part },
-    .{ "articlebody", .body },
-    .{ "articlecontent", .body },
-    .{ "articletext", .body },
-    .{ "storybody", .body },
-    .{ "postbody", .body },
-    .{ "postcontent", .body },
-});
+/// The words that make a `text_body`, in the same table as the vocabularies.
+const kind_bit = 1 << 63;
+const part_bit = 1 << 62;
+const body_roles = .{
+    .{ kind_bit, .{ "article", "entry", "post", "story" } },
+    .{ part_bit, .{ "body", "content", "text" } },
+    .{ bit(.text_body), .{ "articlebody", "articlecontent", "articletext", "storybody", "postbody", "postcontent" } },
+};
 
 const longest_word = 16;
 
-/// The lower-case letters of a word as one number.
+/// The lower-case letters and digits of a word as one number.
 fn wordKey(word: []const u8) u128 {
     var bytes: [longest_word]u8 = @splat(0);
-    for (word, bytes[0..word.len]) |c, *b| b.* = std.ascii.toLower(c);
+    for (word, bytes[0..word.len]) |c, *b| b.* = c | 0x20;
     return @bitCast(bytes);
 }
 
@@ -152,24 +144,29 @@ fn slotOf(key: u128) usize {
 fn Table(comptime sources: anytype) type {
     return struct {
         const slots = 1 << 10;
-        const built: struct { [slots]u128, [slots]u64 } = build: {
+        const built: struct { [slots]u128, [slots]u64, [32]u32 } = build: {
             @setEvalBranchQuota(2_000_000);
             var k: [slots]u128 = @splat(0);
             var m: [slots]u64 = @splat(0);
+            var l: [32]u32 = @splat(0);
             for (sources) |source| for (source[1]) |word| {
                 const key = wordKey(word);
                 var at = slotOf(key);
                 while (k[at] != 0 and k[at] != key) at = (at + 1) % slots;
                 k[at] = key;
-                m[at] |= bit(source[0]);
+                m[at] |= if (@TypeOf(source[0]) == Set) bit(source[0]) else source[0];
+                l[word[0] & 0x1f] |= 1 << word.len;
             };
-            break :build .{ k, m };
+            break :build .{ k, m, l };
         };
 
         const keys = built[0];
         const masks = built[1];
+        /// The lengths of the words that begin with a letter. Most words of a page are turned away here.
+        const lengths = built[2];
 
         fn get(word: []const u8) u64 {
+            if (lengths[word[0] & 0x1f] >> @intCast(word.len) & 1 == 0) return 0;
             const key = wordKey(word);
             var at = slotOf(key);
             while (keys[at] != key) : (at = (at + 1) % slots) if (keys[at] == 0) return 0;
@@ -178,7 +175,7 @@ fn Table(comptime sources: anytype) type {
     };
 }
 
-const words_table = Table(vocabularies);
+const words_table = Table(vocabularies ++ body_roles);
 const letters_table = Table(letter_vocabularies);
 
 const Words = struct {
@@ -217,15 +214,17 @@ fn read(value: []const u8) Facts {
     var words: Words = .{ .text = value };
     var after_kind = false;
     while (words.next()) |word| {
-        bits |= words_table.get(word);
-        var buffer: [longest_word]u8 = undefined;
-        const role = body_words.get(std.ascii.lowerString(&buffer, word));
-        if (role == .body or role == .part and after_kind) bits |= bit(.text_body);
-        after_kind = role == .kind;
+        const said = words_table.get(word);
+        bits |= said & ~@as(u64, kind_bit | part_bit);
+        if (said & part_bit != 0 and after_kind) bits |= bit(.text_body);
+        after_kind = said & kind_bit != 0;
     }
     var classes = std.mem.tokenizeAny(u8, value, " \t\r\n");
-    while (classes.next()) |class| for (unseen_classes) |unseen| if (std.mem.eql(u8, class, unseen)) {
-        bits |= bit(.unseen);
+    while (classes.next()) |class| switch (class[0]) {
+        's', 'v', 'p', 'd' => for (unseen_classes) |unseen| if (std.mem.eql(u8, class, unseen)) {
+            bits |= bit(.unseen);
+        },
+        else => {},
     };
     var start: usize = 0;
     while (start < value.len) {
@@ -239,7 +238,7 @@ fn read(value: []const u8) Facts {
         if (end - start <= longest_word) bits |= letters_table.get(value[start..end]);
         start = end;
     }
-    for (cart_marks) |mark| if (scan.find(value, mark) != null) {
+    if (scan.find(value, "dd") != null or scan.find(value, "uy") != null) for (cart_marks) |mark| if (scan.find(value, mark) != null) {
         bits |= bit(.cart);
     };
     return .{ .bits = bits };
@@ -247,12 +246,13 @@ fn read(value: []const u8) Facts {
 
 /// The answers for the values seen last, by their hash. Pages of one site share them.
 const Kept = struct { hash: u64 = 0, facts: Facts = .{} };
-threadlocal var kept: [1024]Kept = @splat(.{});
+const kept_bits = 12;
+threadlocal var kept: [1 << kept_bits]Kept = @splat(.{});
 
 pub fn of(value: []const u8) Facts {
     if (value.len == 0) return .{};
     const hash = std.hash.Wyhash.hash(0, value) | 1;
-    const slot = &kept[@intCast(hash >> (64 - 10))];
+    const slot = &kept[@intCast(hash >> (64 - kept_bits))];
     if (slot.hash != hash) slot.* = .{ .hash = hash, .facts = read(value) };
     return slot.facts;
 }

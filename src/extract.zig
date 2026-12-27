@@ -254,6 +254,7 @@ fn nextDataOf(arena: Allocator, html: []const u8) Error!?[]const u8 {
 }
 
 pub fn needsDecoding(html: []const u8) bool {
+    if (scan.isPlainUtf8(html)) return false;
     // ISO-2022-JP is made of ASCII bytes only; its escape sequences give it away.
     return !std.unicode.utf8ValidateSlice(html) or scan.find(html, "\x1b$") != null;
 }
@@ -1269,7 +1270,7 @@ const Page = struct {
     }
 
     fn countText(self: *Page, node: *Node) void {
-        const weight = textWeight(node.data());
+        const weight = scan.weight(node.data());
         if (weight == 0) return;
         const stat = statOf(node.parent orelse return) orelse return;
         stat.text += weight;
@@ -1376,14 +1377,14 @@ const Page = struct {
             var child = at.first_child;
             const parent = at;
             at = while (child) |c| : (child = c.next) {
-                if (c.type == .text and textWeight(c.data()) > 0) break c;
+                if (c.type == .text and scan.weight(c.data()) > 0) break c;
                 if (statOf(c)) |first| if (first.text > 0) {
                     if (parent == node and isContainer(c.tag())) inner = first.text;
                     break c;
                 };
             } else return false;
         }
-        const words = textWeight(at.data()) + 40;
+        const words = scan.weight(at.data()) + 40;
         if (stat.text < words or inner >= words) return false;
         const text = std.mem.trimStart(u8, at.data(), " \t\r\n");
         for (offer_headings) |heading| if (std.ascii.startsWithIgnoreCase(text, heading)) return true;
@@ -1946,7 +1947,7 @@ const Page = struct {
     fn isEmphasized(node: *Node) bool {
         var walk: Walk = .init(node);
         while (walk.next()) |inner| switch (inner.type) {
-            .text => if (textWeight(inner.data()) > 1) return false,
+            .text => if (scan.weight(inner.data()) > 1) return false,
             .element => if (inner.tag() == .em or inner.tag() == .i) {
                 walk.skip = true;
             },
@@ -1989,7 +1990,7 @@ const Page = struct {
         var is_named = false;
         var walk: Walk = .init(root);
         while (walk.next()) |node| {
-            if (node.type == .text and textWeight(node.data()) > 0) return;
+            if (node.type == .text and scan.weight(node.data()) > 0) return;
             if (node.type != .element) continue;
             const stat = statOf(node) orelse {
                 walk.skip = true;
@@ -2153,7 +2154,7 @@ fn proseOf(node: *Node) usize {
     var letters: usize = 0;
     var walk: Walk = .init(node);
     while (walk.next()) |n| switch (n.type) {
-        .text => letters += textWeight(n.data()),
+        .text => letters += scan.weight(n.data()),
         .element => switch (n.tag()) {
             .a, .script, .style, .iframe, .svg => walk.skip = true,
             else => {},
@@ -2232,34 +2233,6 @@ fn isBlock(tag: Tag) bool {
     };
 }
 
-/// Letters of a text, with ideographs and kana counting double because they
-/// carry about as much as two letters.
-fn textWeight(text: []const u8) usize {
-    var weight: usize = 0;
-    var i: usize = 0;
-    const Vec = @Vector(32, u8);
-    const sp: Vec = @splat(0x20);
-    const hi: Vec = @splat(0x80);
-    while (i + 32 <= text.len) : (i += 32) {
-        const v: Vec = text[i..][0..32].*;
-        if (!@reduce(.Or, v >= hi)) {
-            weight += @popCount(@as(u32, @bitCast(v > sp)));
-            continue;
-        }
-        for (text[i .. i + 32], i..) |c, pos| weight += switch (c) {
-            0...0x20, 0x80...0xBF => 0,
-            0x21...0x7F, 0xC0...0xE2 => @as(usize, 1),
-            0xE3...0xFF => if (std.mem.startsWith(u8, text[pos..], "\u{3000}")) 0 else 2,
-        };
-    }
-    for (text[i..], i..) |c, pos| weight += switch (c) {
-        0...0x20, 0x80...0xBF => 0,
-        0x21...0x7F, 0xC0...0xE2 => @as(usize, 1),
-        0xE3...0xFF => if (std.mem.startsWith(u8, text[pos..], "\u{3000}")) 0 else 2,
-    };
-    return weight;
-}
-
 /// Words of all text that is not a script or a style sheet. Ideographs and kana
 /// have no spaces between them; two of them count as a word.
 fn wordsUnder(root: *Node) usize {
@@ -2306,23 +2279,38 @@ pub const Size = struct { chars: usize = 0, weight: usize = 0 };
 pub fn measure(markdown: []const u8) Size {
     var size: Size = .{};
     var i: usize = 0;
-    while (i < markdown.len) : (i += 1) {
-        const c = markdown[i];
-        switch (c) {
-            0...0x20, 0x80...0xBF, '#', '*', '|', '`', '>', '[', '!', '~', '\\' => {},
-            ']' => if (std.mem.startsWith(u8, markdown[i..], "](")) {
-                // A picture may have its caption behind the address.
-                const target = std.mem.findAnyPos(u8, markdown, i, ")\"\n") orelse i;
-                if (markdown[target] == '"') i = scan.findPos(markdown, target, "\")") orelse i;
-                i = std.mem.findScalarPos(u8, markdown, i, ')') orelse i;
-            },
-            else => {
-                size.chars += 1;
-                size.weight += if (c >= 0xE3) 2 else 1;
-            },
-        }
+    while (scan.findPos(markdown, i, "](")) |link| {
+        addLetters(&size, markdown[i..link]);
+        // A picture may have its caption behind the address.
+        i = link;
+        const target = std.mem.findAnyPos(u8, markdown, i, ")\"\n") orelse i;
+        if (markdown[target] == '"') i = scan.findPos(markdown, target, "\")") orelse i;
+        i = (std.mem.findScalarPos(u8, markdown, i, ')') orelse i) + 1;
     }
+    addLetters(&size, markdown[i..]);
     return size;
+}
+
+/// Marks of Markdown do not count.
+fn addLetters(size: *Size, text: []const u8) void {
+    const lanes = 16;
+    const Block = @Vector(lanes, u8);
+    var i: usize = 0;
+    while (i < text.len) : (i += lanes) {
+        var rest: [lanes]u8 = @splat(' ');
+        const left = text.len - i;
+        if (left >= lanes) rest = text[i..][0..lanes].* else for (text[i..], rest[0..left]) |c, *r| {
+            r.* = c;
+        }
+        const block: Block = rest;
+        const signed: @Vector(lanes, i8) = @bitCast(block);
+        var counted: u16 = @bitCast(signed > @as(@Vector(lanes, i8), @splat(0x20)));
+        inline for ("#*|`>[]!~\\") |mark| counted &= ~@as(u16, @bitCast(block == @as(Block, @splat(mark))));
+        const leads: u16 = @bitCast(block >= @as(Block, @splat(0xC0)));
+        const wide: u16 = @bitCast(block >= @as(Block, @splat(0xE3)));
+        size.chars += @popCount(counted | leads);
+        size.weight += @as(usize, @popCount(counted | leads)) + @popCount(wide);
+    }
 }
 
 // ---------------------------------------------------------------------------

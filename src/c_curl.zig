@@ -30,6 +30,7 @@ pub const OPT_IMPERSONATE: Option = OBJECTPOINT + 999;
 pub const OPT_FOLLOWLOCATION: Option = LONG + 52;
 pub const OPT_MAXREDIRS: Option = LONG + 68;
 pub const OPT_HTTP_VERSION: Option = LONG + 84;
+pub const OPT_BUFFERSIZE: Option = LONG + 98;
 pub const OPT_NOSIGNAL: Option = LONG + 99;
 pub const OPT_TIMEOUT_MS: Option = LONG + 155;
 pub const OPT_CONNECTTIMEOUT_MS: Option = LONG + 156;

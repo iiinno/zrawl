@@ -147,8 +147,7 @@ pub fn classify(s: Signals) PageType {
 fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bool) bool {
     if (node.type == .text) {
         const text = node.data();
-        var letters: usize = 0;
-        for (text) |c| letters += @intFromBool(c > 0x20 and (c < 0x80 or c >= 0xC0));
+        const letters = scan.letters(text);
         if (in_link) s.link_text += letters else {
             s.text += letters;
             if (in_paragraph) s.paragraph_text += letters;
