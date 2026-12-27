@@ -9,6 +9,7 @@ const std = @import("std");
 const scan = @import("scan.zig");
 const lxb = @import("c_lexbor.zig");
 const metadata = @import("metadata.zig");
+const plain_tree = @import("plain_tree.zig");
 const rsc = @import("rsc.zig");
 const sns = @import("sns.zig");
 const types = @import("types.zig");
@@ -387,13 +388,75 @@ extern "c" fn lxb_html_document_parse_chunk_end(document: *anyopaque) lxb.Status
 /// Parse the page with non-data scripts, style sheets, and inline SVGs empty.
 /// JSON-LD and MathJax formulas are kept because they are read from the tree.
 pub fn parseLean(html: []const u8) Error!lxb.Document {
+    return try parsePlain(html) orelse parseAny(html);
+}
+
+/// Null when the page needs the full rules of HTML.
+fn parsePlain(html: []const u8) Error!?lxb.Document {
+    const gpa = std.heap.c_allocator;
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    arena.* = .init(gpa);
+    var doc: lxb.Document = .{ .raw = undefined, .plain = arena };
+    errdefer doc.deinit();
+    const root = try plain_tree.parse(arena.allocator(), html, RawTexts) orelse {
+        doc.deinit();
+        return null;
+    };
+    doc.raw = @ptrCast(root);
+    return doc;
+}
+
+/// For tests: whether the tree of `plain_tree.zig` is the one of lexbor.
+fn sameTrees(html: []const u8) Error!enum { no_plain, same, different } {
+    const plain = try parsePlain(html) orelse return .no_plain;
+    defer plain.deinit();
+    const full = try parseAny(html);
+    defer full.deinit();
+    return if (isSameTree(plain.root(), full.root())) .same else .different;
+}
+
+fn isSameTree(plain: *Node, full: *Node) bool {
+    if (plain.type != full.type) return false;
+    if (plain.element()) |element| {
+        const other = full.element().?;
+        var length: usize = 0;
+        const name = (lxb_dom_element_local_name(other, &length) orelse return false)[0..length];
+        const custom = 1 << 63;
+        if (if (plain.local_name >= custom) plain.local_name != std.hash.Wyhash.hash(0, name) | custom else plain.local_name != full.local_name) return false;
+        var a = element.first_attr;
+        var b = other.first_attr;
+        while (a) |attr| : ({
+            a = attr.next;
+            b = b.?.next;
+        }) {
+            const twin = b orelse return false;
+            const id = twin.node.local_name;
+            for ([_]usize{ lxb.attr_class, lxb.attr_id, lxb.attr_href, lxb.attr_alt, lxb.attr_style }) |fixed| {
+                if ((attr.node.local_name == fixed) != (id == fixed)) return false;
+            }
+            if (!std.mem.eql(u8, attr.value(), twin.value())) return false;
+            if (other.attr(attr.plainName()) == null) return false;
+        }
+        if (b != null) return false;
+    } else if (!std.mem.eql(u8, plain.data(), full.data())) return false;
+    var a = plain.first_child;
+    var b = full.first_child;
+    while (true) {
+        while (b) |node| : (b = node.next) if (node.type != .document_type) break;
+        const child = a orelse return b == null;
+        if (!isSameTree(child, b orelse return false)) return false;
+        a = child.next;
+        b = b.?.next;
+    }
+}
+
+fn parseAny(html: []const u8) Error!lxb.Document {
     var doc: ?lxb.Document = null;
     errdefer if (doc) |started| started.deinit();
     var fed: usize = 0;
     var texts: RawTexts = .{ .html = html };
     while (texts.next()) |raw| {
-        if (raw.end - raw.start < large_script) continue;
-        if (raw.is_script and (scan.find(raw.tag, "ld+json") != null or scan.find(raw.tag, "math/tex") != null or scan.find(html[raw.start..raw.end], "<!--") != null)) continue;
+        if (!RawTexts.isDropped(raw, html)) continue;
         if (doc == null) {
             doc = try .parse("");
             if (lxb_html_document_parse_chunk_begin(doc.?.raw) != lxb.status_ok) return error.ParseFailed;
@@ -413,7 +476,13 @@ const RawTexts = struct {
     at: usize = 0,
 
     /// `tag` is the start tag without its brackets; the text is `html[start..end]`.
-    const RawText = struct { tag: []const u8, start: usize, end: usize, is_script: bool };
+    pub const RawText = struct { tag: []const u8, start: usize, end: usize, is_script: bool };
+
+    pub fn isDropped(raw: RawText, html: []const u8) bool {
+        if (raw.end - raw.start < large_script) return false;
+        return !raw.is_script or scan.find(raw.tag, "ld+json") == null and scan.find(raw.tag, "math/tex") == null and
+            scan.find(html[raw.start..raw.end], "<!--") == null;
+    }
 
     fn isTagDelim(c: u8) bool {
         return c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '/' or c == '>';
@@ -470,7 +539,7 @@ const RawTexts = struct {
         return null;
     }
 
-    fn findSvgEnd(html: []const u8, start: usize) ?usize {
+    pub fn findSvgEnd(html: []const u8, start: usize) ?usize {
         var depth: usize = 1;
         var pos = start;
         while (std.mem.findScalarPos(u8, html, pos, '<')) |lt| {
@@ -4835,3 +4904,39 @@ test "parseLean strips inline SVG bodies and metadata_out reuses the same DOM wi
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{});
 }
+
+test "the plain tree is the tree of lexbor" {
+    const pieces = [_][]const u8{
+        "text",       " ",          "\n",             "a & b",                             "&amp;",                               "&copy;",                         "&copy 1",               "&bogus;",                  "&#8217;",                       "&#x1F600;",                      "1 < 2",                   "\r\n",
+        "<p>",        "</p>",       "<div>",          "</div>",                            "<b>",                                 "</b>",                           "<a href=/x>",           "</a>",                     "<span>",                        "</span>",                        "<ul>",                    "</ul>",
+        "<ol>",       "</ol>",      "<li>",           "</li>",                             "<dl>",                                "</dl>",                          "<dt>",                  "<dd>",                     "</dd>",                         "<h2>",                           "</h2>",                   "</h3>",
+        "<pre>",      "</pre>",     "<form>",         "</form>",                           "<button>",                            "</button>",                      "<select>",              "</select>",                "<option>",                      "</option>",                      "<optgroup>",              "<br>",
+        "</br>",      "<hr>",       "<table>",        "</table>",                          "<tbody>",                             "</tbody>",                       "<tr>",                  "</tr>",                    "<td>",                          "</td>",                          "<th>",                    "</th>",
+        "<thead>",    "<caption>",  "</caption>",     "<colgroup>",                        "<col>",                               "</colgroup>",                    "<article>",             "</article>",               "<x-y>",                         "</x-y>",                         "<noscript>",              "</noscript>",
+        "<svg>",      "</svg>",     "<path d='M0'/>", "<g>",                               "</g>",                                "<svg/>",                         "<title>t&amp;</title>", "<textarea>a<b</textarea>", "<template><p>t</template>",     "<script>if (a < b) {}</script>", "<style>p > a {}</style>", "<iframe><p></iframe>",
+        "<!-- c -->", "<![endif]>", "<?xml?>",        "<img src=a.png alt=\"A &quot;B\">", "<div class=A id='b' class=c HIDDEN>", "<p title='a&b=c&amp;d' data-x>", "<input type=hidden />", "</head>",                  "<body class=x lang=en>",        "</body>",                        "</html>",                 "<meta name=a>",
+        "<label>",    "</label>",   "<i>",            "</i>",                              "<section>",                           "</section>",                     "<address>",             "</address>",               "<use xlink:href=#a href=#b />",
+    };
+    const before = [_][]const u8{ "<!DOCTYPE html><html lang=en><head>", "<!doctype html>\n<html>\n<head>\n<title>T</title></head>\n<body>", "<!doctype html><html><head></head><body><main>", "<!doctype html><html><head></head><body><table><tr><td>" };
+    var random: std.Random.DefaultPrng = .init(7);
+    const r = random.random();
+    var html: std.ArrayList(u8) = .empty;
+    defer html.deinit(testing.allocator);
+    var plain: usize = 0;
+    for (0..runs) |_| {
+        html.clearRetainingCapacity();
+        try html.appendSlice(testing.allocator, before[r.uintLessThan(usize, before.len)]);
+        for (0..r.intRangeAtMost(usize, 1, 14)) |_| try html.appendSlice(testing.allocator, pieces[r.uintLessThan(usize, pieces.len)]);
+        switch (try sameTrees(html.items)) {
+            .same => plain += 1,
+            .no_plain => {},
+            .different => {
+                std.debug.print("{s}\n", .{html.items});
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    // Giving up on everything would pass too.
+    try testing.expect(plain * 8 > runs);
+}
+const runs = 20_000;

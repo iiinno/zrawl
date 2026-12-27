@@ -6,6 +6,7 @@
 //! with lexbor's own accessors, so a library update that moves a field fails there.
 
 const std = @import("std");
+const plain_tree = @import("plain_tree.zig");
 
 pub const Status = c_uint;
 pub const status_ok: Status = 0;
@@ -180,7 +181,14 @@ pub const Element = extern struct {
     first_attr: ?*Attr,
     last_attr: ?*Attr,
 
+    /// `name` is in lower case.
     pub fn attr(self: *Element, name: []const u8) ?[]const u8 {
+        // An element of `plain_tree.zig` belongs to no document of lexbor.
+        if (self.node.owner_document == null) {
+            var at = self.first_attr;
+            while (at) |a| : (at = a.next) if (std.mem.eql(u8, a.plainName(), name)) return a.value();
+            return null;
+        }
         var len: usize = 0;
         const value = lxb_dom_element_get_attribute(self, name.ptr, name.len, &len) orelse {
             return if (lxb_dom_element_has_attribute(self, name.ptr, name.len)) "" else null;
@@ -200,6 +208,12 @@ pub const Attr = extern struct {
 
     pub fn value(self: *const Attr) []const u8 {
         return if (self.str) |s| s.slice() else "";
+    }
+
+    /// The name of an attribute that `plain_tree.zig` made: it has no table of
+    /// names to point to, so the two fields hold the slice.
+    pub fn plainName(self: *const Attr) []const u8 {
+        return @as([*]const u8, @ptrFromInt(self.upper_name))[0..self.qualified_name];
     }
 };
 
@@ -229,6 +243,8 @@ const without_events: u32 = 1;
 
 pub const Document = struct {
     raw: *HtmlDocument,
+    /// Holds the nodes when `plain_tree.zig` made them; `raw` is then just the root.
+    plain: ?*std.heap.ArenaAllocator = null,
 
     pub const Error = error{ OutOfMemory, ParseFailed };
 
@@ -241,7 +257,11 @@ pub const Document = struct {
     }
 
     pub fn deinit(self: Document) void {
-        _ = lxb_html_document_destroy(self.raw);
+        if (self.plain) |arena| {
+            const gpa = arena.child_allocator;
+            arena.deinit();
+            gpa.destroy(arena);
+        } else _ = lxb_html_document_destroy(self.raw);
     }
 
     fn dom(self: Document) *DomDocument {
@@ -255,6 +275,7 @@ pub const Document = struct {
     /// Id that `Attr.node.local_name` holds for a name without a fixed id, or
     /// null when no element of the document carries that attribute.
     pub fn attrId(self: Document, name: []const u8) ?usize {
+        if (self.plain != null) return plain_tree.attrId(name);
         const attrs = self.dom().attrs orelse return null;
         const entry = lxb_dom_attr_data_by_local_name(attrs, name.ptr, name.len) orelse return null;
         return @intFromPtr(entry);
