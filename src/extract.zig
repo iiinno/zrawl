@@ -115,6 +115,17 @@ fn isFrontPage(url: []const u8) bool {
     return std.mem.eql(u8, rest[end..], "/");
 }
 
+/// Whether the path is one plain word, as in `/science/`. Articles have dates, numbers or a title there.
+fn isSectionPage(url: []const u8) bool {
+    const at = scan.find(url, "://") orelse return false;
+    const rest = url[at + 3 ..];
+    const path = std.mem.trim(u8, rest[std.mem.findScalar(u8, rest, '/') orelse return false ..], "/");
+    if (path.len == 0 or path.len > 16) return false;
+    return for (path) |c| {
+        if (!std.ascii.isAlphabetic(c)) break false;
+    } else true;
+}
+
 pub fn isJson(content_type: []const u8) bool {
     const essence = std.mem.trim(u8, std.mem.sliceTo(content_type, ';'), " ");
     return std.ascii.endsWithIgnoreCase(essence, "/json") or std.ascii.endsWithIgnoreCase(essence, "+json");
@@ -300,6 +311,7 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Ma
     var page: Page = .init(arena, doc, data);
     page.kind = if (collected_meta) |m| m.page_type else metadata.classify(metadata.collect(doc, url));
     page.is_front = isFrontPage(url);
+    page.is_section = isSectionPage(url);
     page.html = html;
     page.keep_title = options.keep_title or switch (page.kind) {
         .article, .forum => page.is_front,
@@ -1011,6 +1023,7 @@ const Page = struct {
     keep_title: bool = true,
     /// The front page of a site is a list, even when it calls itself an article.
     is_front: bool = false,
+    is_section: bool = false,
     /// Elements that hold comments, inner ones first.
     comments: std.ArrayList(*Node) = .empty,
     /// What the last trimming removed, in order.
@@ -2112,7 +2125,16 @@ const Page = struct {
         }
         if (scope != body) return scope;
         if (self.kind == .collection) return densestText(body, 75);
-        return densest(body, 75);
+        const root = densest(body, 75);
+        // The notes under a table of figures are prose, and the figures are not.
+        const stat = statOf(root).?;
+        const figures = page.text - @min(page.text, page.link + page.paragraphs);
+        if (stat.text * 3 < page.text and figures * 2 > stat.text) if (self.h1) |h1| {
+            if (isKept(h1, body) and !isKept(h1, root)) return densestText(body, 75);
+        };
+        // The summary of the first story on the page of a section.
+        if (self.is_section and stat.prose < 2 * min_article and stat.text * 6 < page.text) return densestText(body, 75);
+        return root;
     }
 
     fn firstHeading(root: *Node, only_h1: bool) ?*Node {
@@ -4948,6 +4970,23 @@ test "a list of goods is found under a misleading name or hidden, a menu is not"
         const result = try extract(testing.allocator, html, .{ .url = "https://example.com/category/cups" });
         defer deinit(testing.allocator, result);
         try testing.expectEqual(is_found, scan.find(result.markdown, "blue glass") != null);
+    }
+}
+
+test "figures and lists are not lost to the one piece of prose beside them" {
+    const row = "<tr><td>Net sales of the year</td><td>480,367</td><td>506,849</td></tr>";
+    const figures = "<div><h1>Example Motor (7203)</h1><table>" ++ comptime repeat(row, 40) ++ "</table></div>";
+    const note = "<div><p>" ++ comptime repeat("The figures come from the reports of the company, and nobody promises that they are right. ", 4) ++ "</p></div>";
+    const stock = try extract(testing.allocator, "<body>" ++ figures ++ note, .{ .url = "https://example.com/stock/7203" });
+    defer deinit(testing.allocator, stock);
+    try testing.expect(scan.find(stock.markdown, "506,849") != null);
+
+    const lead = "<div class=lead><p>" ++ comptime repeat("Shooting stars will be seen from the early morning of the fourth. ", 4) ++ "</p></div>";
+    const more = "<ul>" ++ comptime repeat("<li><h3><a href=/science/2>A prize winner speaks to the students of a school</a></h3><time>12:27</time></li>", 40) ++ "</ul>";
+    inline for (.{ .{ "https://example.com/science/", true }, .{ "https://example.com/science/20261227-star/", false } }) |case| {
+        const list = try extract(testing.allocator, "<body>" ++ lead ++ more, .{ .url = case[0] });
+        defer deinit(testing.allocator, list);
+        try testing.expectEqual(case[1], scan.find(list.markdown, "prize winner") != null);
     }
 }
 
