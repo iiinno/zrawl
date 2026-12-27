@@ -1518,7 +1518,7 @@ const Engine = struct {
             extract.deinit(e.gpa, page.extract);
             e.gpa.free(page.author);
         }
-        if (page.is_html and page.extract.text_len < max_frameset_chars and std.ascii.findIgnoreCase(response.body, "<frameset") != null)
+        if (page.is_html and page.extract.text_len < max_frameset_chars and scan.findIgnoreCasePos(response.body, 0, "<frameset") != null)
             try e.joinFrames(&page, deadline, as);
         if (page.is_html and response.status == 200 and page.extract.defect != .none and !e.needsHtml()) try e.readDataEndpoints(&page, deadline, as.identity);
         return .{ .page = page };

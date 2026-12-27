@@ -474,10 +474,15 @@ const code_scan_bytes = 16 * 1024;
 /// that the page shows as code does not count.
 fn isCode(markdown: []const u8, response: types.HttpResponse) bool {
     if (response.body.len == 0 or !waf.mayBeHtml(response.content_type)) return false;
+    const start = markdown[0..@min(markdown.len, code_scan_bytes)];
+    // Nearly every page is done here.
+    for (script_marks ++ .{"{{"}) |mark| {
+        if (scan.find(start, mark) != null) break;
+    } else return false;
     var marked = false;
     var code: usize = 0;
     var total: usize = 0;
-    var lines: ProseLines = .of(markdown[0..@min(markdown.len, code_scan_bytes)]);
+    var lines: ProseLines = .of(start);
     while (lines.next()) |line| {
         total += line.len;
         if (hasScriptMark(line)) {

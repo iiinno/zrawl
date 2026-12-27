@@ -1434,7 +1434,13 @@ fn stringField(js: *std.json.Stringify, name: []const u8, value: ?[]const u8) Wr
 /// また U+0085 / U+2028 / U+2029 をそのまま出すと Python の `splitlines()` 等で NDJSON の行が割れる。
 /// 壊れたバイトは U+FFFD に替え、Unicode 改行文字は \uXXXX に逃がして必ず 1 行の文字列で出す。
 fn writeString(js: *std.json.Stringify, s: []const u8) Writer.Error!void {
-    if (std.unicode.utf8ValidateSlice(s) and !hasUnicodeLineBreak(s)) return js.write(s);
+    if (std.unicode.utf8ValidateSlice(s) and !hasUnicodeLineBreak(s)) {
+        try js.beginWriteRaw();
+        try js.writer.writeByte('"');
+        try writeEscaped(js.writer, s);
+        try js.writer.writeByte('"');
+        return js.endWriteRaw();
+    }
     return writeStringParts(js, &.{s});
 }
 
@@ -1480,7 +1486,7 @@ fn writeStringChars(out: *Writer, s: []const u8) Writer.Error!void {
     var i: usize = 0;
     while (i < s.len) {
         if (unicodeLineBreakEscape(s[i..])) |lb| {
-            try std.json.Stringify.encodeJsonStringChars(s[valid_from..i], .{}, out);
+            try writeEscaped(out, s[valid_from..i]);
             try out.writeAll(lb.esc);
             i += lb.len;
             valid_from = i;
@@ -1490,12 +1496,51 @@ fn writeStringChars(out: *Writer, s: []const u8) Writer.Error!void {
             i += len;
             continue;
         }
-        try std.json.Stringify.encodeJsonStringChars(s[valid_from..i], .{}, out);
+        try writeEscaped(out, s[valid_from..i]);
         try out.writeAll("\u{FFFD}");
         i += 1;
         valid_from = i;
     }
-    try std.json.Stringify.encodeJsonStringChars(s[valid_from..], .{}, out);
+    try writeEscaped(out, s[valid_from..]);
+}
+
+/// `encodeJsonStringChars` と同じ結果を、逃がす文字のない所をまとめて写して出す。
+fn writeEscaped(out: *Writer, s: []const u8) Writer.Error!void {
+    const Vec = @Vector(16, u8);
+    var from: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i + 16 <= s.len) {
+            const v: Vec = s[i..][0..16].*;
+            const special: u16 = @as(u16, @bitCast(v < @as(Vec, @splat(0x20)))) | @as(u16, @bitCast(v == @as(Vec, @splat('"')))) | @as(u16, @bitCast(v == @as(Vec, @splat('\\'))));
+            if (special == 0) {
+                i += 16;
+                continue;
+            }
+            i += @ctz(special);
+        } else if (s[i] >= 0x20 and s[i] != '"' and s[i] != '\\') {
+            i += 1;
+            continue;
+        }
+        try out.writeAll(s[from..i]);
+        try std.json.Stringify.encodeJsonStringChars(s[i..][0..1], .{}, out);
+        i += 1;
+        from = i;
+    }
+    try out.writeAll(s[from..]);
+}
+
+test writeEscaped {
+    const text = "plain words that fill a block, \"quoted\" and \\ and \n\t\x01 and 日本語\x7f, then the end\"";
+    for (0..text.len + 1) |end| {
+        var expected: Writer.Allocating = .init(std.testing.allocator);
+        defer expected.deinit();
+        try std.json.Stringify.encodeJsonStringChars(text[0..end], .{}, &expected.writer);
+        var got: Writer.Allocating = .init(std.testing.allocator);
+        defer got.deinit();
+        try writeEscaped(&got.writer, text[0..end]);
+        try std.testing.expectEqualStrings(expected.written(), got.written());
+    }
 }
 
 fn validSequenceLen(s: []const u8) ?usize {

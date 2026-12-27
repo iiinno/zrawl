@@ -175,47 +175,75 @@ fn Table(comptime sources: anytype) type {
     };
 }
 
-const words_table = Table(vocabularies ++ body_roles);
-const letters_table = Table(letter_vocabularies);
+const table = Table(vocabularies ++ body_roles ++ letter_vocabularies);
 
-const Words = struct {
-    text: []const u8,
-    at: usize = 0,
-
-    fn next(self: *Words) ?[]const u8 {
-        while (self.at < self.text.len) {
-            const start = self.at;
-            while (self.at < self.text.len and std.ascii.isAlphanumeric(self.text[self.at]) and
-                !(self.at > start and std.ascii.isUpper(self.text[self.at]) and std.ascii.isLower(self.text[self.at - 1]))) self.at += 1;
-            const word = self.text[start..self.at];
-            if (word.len == 0) {
-                self.at += 1;
-                continue;
-            }
-            const starts_class = start == 0 or std.ascii.isWhitespace(self.text[start - 1]);
-            if (starts_class and self.at < self.text.len and self.text[self.at] == '-' and isQualifier(word)) {
-                while (self.at < self.text.len and !std.ascii.isWhitespace(self.text[self.at])) self.at += 1;
-                continue;
-            }
-            if (word.len > longest_word) continue;
-            return word;
-        }
-        return null;
-    }
-
-    fn isQualifier(word: []const u8) bool {
-        for ([_][]const u8{ "has", "no", "with", "without", "js", "not", "hide" }) |q| if (std.mem.eql(u8, word, q)) return true;
-        return false;
-    }
+/// The bits that a run of letters can set, whatever is around it. The others need a whole word.
+const letter_bits: u64 = bits: {
+    var bits: u64 = 0;
+    for (letter_vocabularies) |vocabulary| bits |= bit(vocabulary[0]);
+    break :bits bits;
 };
+
+const Byte = enum { other, space, small, capital, digit };
+const byte_kinds: [256]Byte = kinds: {
+    var kinds: [256]Byte = @splat(.other);
+    for (" \t\n\r\x0b\x0c") |c| kinds[c] = .space;
+    for ('a'..'z' + 1) |c| kinds[c] = .small;
+    for ('A'..'Z' + 1) |c| kinds[c] = .capital;
+    for ('0'..'9' + 1) |c| kinds[c] = .digit;
+    break :kinds kinds;
+};
+
+fn isQualifier(word: []const u8) bool {
+    for ([_][]const u8{ "has", "no", "with", "without", "js", "not", "hide" }) |q| if (std.mem.eql(u8, word, q)) return true;
+    return false;
+}
+
+fn lettersIn(word: []const u8) u64 {
+    var bits: u64 = 0;
+    var start: usize = 0;
+    for (0..word.len + 1) |i| if (i == word.len or byte_kinds[word[i]] == .digit) {
+        if (i > start and i - start <= longest_word) bits |= table.get(word[start..i]);
+        start = i + 1;
+    };
+    return bits & letter_bits;
+}
 
 fn read(value: []const u8) Facts {
     var bits: u64 = 0;
-    var words: Words = .{ .text = value };
     var after_kind = false;
-    while (words.next()) |word| {
-        const said = words_table.get(word);
-        bits |= said & ~@as(u64, kind_bit | part_bit);
+    var starts_class = true;
+    var in_qualified = false;
+    var at: usize = 0;
+    while (at < value.len) {
+        const start = at;
+        var before: Byte = .other;
+        var has_digits = false;
+        while (at < value.len) : (at += 1) {
+            const kind = byte_kinds[value[at]];
+            switch (kind) {
+                .other, .space => break,
+                .capital => if (before == .small) break,
+                .digit => has_digits = true,
+                .small => {},
+            }
+            before = kind;
+        }
+        if (at == start) {
+            starts_class = byte_kinds[value[at]] == .space;
+            if (starts_class) in_qualified = false;
+            at += 1;
+            continue;
+        }
+        const word = value[start..at];
+        if (starts_class and at < value.len and value[at] == '-' and isQualifier(word)) in_qualified = true;
+        starts_class = false;
+        if (has_digits) bits |= lettersIn(word);
+        if (word.len > longest_word) continue;
+        const said = table.get(word);
+        if (!has_digits) bits |= said & letter_bits;
+        if (in_qualified) continue;
+        bits |= said & ~(letter_bits | kind_bit | part_bit);
         if (said & part_bit != 0 and after_kind) bits |= bit(.text_body);
         after_kind = said & kind_bit != 0;
     }
@@ -226,18 +254,6 @@ fn read(value: []const u8) Facts {
         },
         else => {},
     };
-    var start: usize = 0;
-    while (start < value.len) {
-        if (!std.ascii.isAlphabetic(value[start])) {
-            start += 1;
-            continue;
-        }
-        var end = start + 1;
-        while (end < value.len and std.ascii.isAlphabetic(value[end]) and
-            !(std.ascii.isUpper(value[end]) and std.ascii.isLower(value[end - 1]))) end += 1;
-        if (end - start <= longest_word) bits |= letters_table.get(value[start..end]);
-        start = end;
-    }
     if (scan.find(value, "dd") != null or scan.find(value, "uy") != null) for (cart_marks) |mark| if (scan.find(value, mark) != null) {
         bits |= bit(.cart);
     };
@@ -255,6 +271,18 @@ pub fn of(value: []const u8) Facts {
     const slot = &kept[@intCast(hash >> (64 - kept_bits))];
     if (slot.hash != hash) slot.* = .{ .hash = hash, .facts = read(value) };
     return slot.facts;
+}
+
+test "the words of a value" {
+    const same = std.testing.expectEqual;
+    for ([_][2][]const u8{
+        .{ "has-sidebar nav", "nav" }, .{ "with-post-body", "post" },           .{ "nav2 x", "x" },
+        .{ "Nav-Bar", "nav bar" },     .{ "mainNAV", "nav" },                   .{ "xNav", "nav" },
+        .{ "NAVx", "navx" },           .{ "averyveryverylongword nav", "nav" }, .{ "no-nav-menu footer", "footer" },
+        .{ "x-has-nav", "nav" },       .{ "article\tbody", "article body" },    .{ "has nav", "nav" },
+    }) |pair| try same(of(pair[1]).bits & ~letter_bits, of(pair[0]).bits & ~letter_bits);
+    try std.testing.expect(of("with-post-body").has(.post) and of("with-reply7-x").has(.post));
+    try std.testing.expect(!of("article-averyveryverylongword").has(.text_body) and of("article-averyveryverylongword-body").has(.text_body));
 }
 
 test "a value is read for all vocabularies at once" {

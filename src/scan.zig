@@ -39,6 +39,31 @@ pub fn findPos(haystack: []const u8, from: usize, needle: []const u8) ?usize {
     return null;
 }
 
+/// The same answer as `std.ascii.findIgnoreCasePos`.
+pub fn findIgnoreCasePos(haystack: []const u8, from: usize, needle: []const u8) ?usize {
+    if (needle.len < 2) return std.ascii.findIgnoreCasePos(haystack, from, needle);
+    if (needle.len > haystack.len or from > haystack.len - needle.len) return null;
+    const last = needle.len - 1;
+    const starts = haystack.len - last;
+    // One bit makes a letter small; other bytes that it changes fail the full comparison.
+    const small: Block = @splat(0x20);
+    const one, const other = rarest(needle);
+    const one_byte: Block = @splat(needle[one] | 0x20);
+    const other_byte: Block = @splat(needle[other] | 0x20);
+    var i = from;
+    while (i + lanes <= starts) : (i += lanes) {
+        const ones: Block = haystack[i + one ..][0..lanes].*;
+        const others: Block = haystack[i + other ..][0..lanes].*;
+        var hits: Mask = @as(Mask, @bitCast(ones | small == one_byte)) & @as(Mask, @bitCast(others | small == other_byte));
+        while (hits != 0) : (hits &= hits - 1) {
+            const at = i + @ctz(hits);
+            if (std.ascii.eqlIgnoreCase(haystack[at..][0..needle.len], needle)) return at;
+        }
+    }
+    while (i < starts) : (i += 1) if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return i;
+    return null;
+}
+
 /// How often a byte is met in HTML, roughly. `<script` is found by its `<` and `c`, not by `<` and `t`.
 const commonness = table: {
     var rank: [256]u8 = @splat(20);
@@ -151,6 +176,10 @@ test "the same answers as the standard library" {
         for (needle) |*c| c.* = 'a' + r.uintLessThan(u8, 3);
         const from = r.uintAtMost(usize, hay.len);
         try std.testing.expectEqual(std.mem.findPos(u8, hay, from, needle), findPos(hay, from, needle));
+        for (hay) |*c| if (r.boolean()) {
+            c.* ^= 0x20;
+        };
+        if (needle.len > 0) try std.testing.expectEqual(std.ascii.findIgnoreCasePos(hay, from, needle), findIgnoreCasePos(hay, from, needle));
     }
 }
 

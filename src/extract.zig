@@ -298,7 +298,7 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Optio
     var page: Page = .init(arena, doc, data);
     page.kind = if (collected_meta) |m| m.page_type else metadata.classify(metadata.collect(doc, url));
     page.is_front = isFrontPage(url);
-    page.has_tex = scan.find(html, "\"math/tex") != null;
+    page.html = html;
     page.keep_title = options.keep_title or switch (page.kind) {
         .article, .forum => page.is_front,
         // The name of a list or a product is a part of what the page says.
@@ -751,6 +751,7 @@ fn dropPrograms(doc: lxb.Document) void {
 /// Whether a text that is not marked as code is the source of a script or a style
 /// sheet: a statement for the browser, and signs of its grammar all over it.
 fn isProgram(text: []const u8) bool {
+    if (text.len < 40 or std.mem.findScalar(u8, text, '{') == null) return false;
     const source = std.mem.trim(u8, text, " \t\r\n");
     if (source.len < 40 or std.mem.findScalar(u8, source, '{') == null or std.mem.findScalar(u8, source, '}') == null) return false;
     var signs: usize = 0;
@@ -864,11 +865,37 @@ const Print = struct {
         self.shift = times(self.shift, next.shift);
     }
 
+    /// The powers of the base that a step of `of` needs.
+    const powers: [step + 1]u64 = table: {
+        var p: [step + 1]u64 = @splat(1);
+        for (1..step + 1) |i| p[i] = times(p[i - 1], base);
+        break :table p;
+    };
+    const step = 8;
+
     /// White space does not count.
     fn of(text: []const u8) Print {
         var print: Print = .{};
-        for (text) |c| if (c > 0x20) print.add(.{ .hash = c, .shift = base });
+        var kept: [step + 1]u8 = undefined;
+        var n: usize = 0;
+        for (text) |c| {
+            kept[n] = c;
+            n += @intFromBool(c > 0x20);
+            if (n == step) {
+                print.addBytes(kept[0..step]);
+                n = 0;
+            }
+        }
+        if (n > 0) print.addBytes(kept[0..n]);
         return print;
+    }
+
+    inline fn addBytes(self: *Print, bytes: []const u8) void {
+        var sum = @as(u128, self.hash) * powers[bytes.len];
+        for (bytes, 1..) |c, i| sum += @as(u128, powers[bytes.len - i]) * c;
+        const folded = @as(u64, @intCast(sum & modulus)) + @as(u64, @intCast(sum >> 61));
+        self.hash = folded % modulus;
+        self.shift = times(self.shift, powers[bytes.len]);
     }
 };
 
@@ -957,7 +984,7 @@ const Page = struct {
     dropped_teasers: bool = false,
     scripts_read: bool = false,
     /// Formulas are in scripts.
-    has_tex: bool = false,
+    html: []const u8 = "",
     /// The page says about itself that it is one article.
     is_article: bool = false,
     kind: metadata.PageType = .article,
@@ -1050,7 +1077,7 @@ const Page = struct {
     /// Whether a page of 300 words or more came down to less than 40: a loading
     /// message or the labels around content that a script draws.
     fn isRemnant(self: *Page, markdown: []const u8) bool {
-        const words = wordsOf(markdown);
+        const words = wordsOf(markdown, max_window);
         if (words >= max_window) return false;
         const body = self.body orelse return false;
         // All that is left is a question to the reader in a window over the page.
@@ -1183,7 +1210,7 @@ const Page = struct {
             else => {},
         }
         // What MathJax 2 has drawn from that source.
-        if (self.has_tex) if (element.attr("class")) |class| if (std.mem.startsWith(u8, class, "MathJax")) return false;
+        if (element.attr("class")) |class| if (std.mem.startsWith(u8, class, "MathJax") and scan.find(self.html, "\"math/tex") != null) return false;
 
         const is_page = tag == .html or tag == .body;
         var stat: Stat = .{ .is_content = tag == .main or tag == .article };
@@ -2272,12 +2299,13 @@ fn wordCount(text: []const u8) usize {
     return words + ideographs / 2;
 }
 
-/// Words of Markdown without the addresses of its links.
-fn wordsOf(markdown: []const u8) usize {
+/// Words of Markdown without the addresses of its links. Stops counting at `enough`.
+fn wordsOf(markdown: []const u8, enough: usize) usize {
     var words: usize = 0;
     var rest = markdown;
     while (scan.find(rest, "](")) |target| {
         words += wordCount(rest[0..target]);
+        if (words >= enough) return words;
         rest = rest[std.mem.findScalarPos(u8, rest, target, ')') orelse rest.len ..];
     }
     return words + wordCount(rest);
@@ -4657,7 +4685,7 @@ test "a few words that are left of a long page are no content" {
         errdefer std.debug.print("{s}\n", .{result.markdown});
         try testing.expectEqual(case[1], result.defect);
     }
-    try testing.expectEqual(4, wordsOf("[Green tea](https://example.com/a/b/c) is good\n"));
+    try testing.expectEqual(4, wordsOf("[Green tea](https://example.com/a/b/c) is good\n", 100));
     try testing.expectEqual(3, wordCount("緑茶の話です"));
 }
 

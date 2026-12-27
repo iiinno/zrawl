@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const lxb = @import("c_lexbor.zig");
+const names = @import("names.zig");
 const scan = @import("scan.zig");
 
 const Allocator = std.mem.Allocator;
@@ -66,7 +67,7 @@ fn known(id: usize, rule: Rule, special: bool) Kind {
     return .{ .id = id, .rule = rule, .special = special };
 }
 
-const kinds = std.StaticStringMap(Kind).initComptime(.{
+const kinds = names.Table(Kind, .{
     .{ "a", known(0x06, .formatting, false) },                .{ "abbr", known(0x07, .plain, false) },
     .{ "acronym", known(0x08, .plain, false) },               .{ "address", known(0x09, .block, true) },
     .{ "applet", known(0x11, .island, true) },                .{ "area", known(0x12, .empty, true) },
@@ -681,7 +682,7 @@ fn oldEntity(text: []const u8) ?[]const u8 {
 
 /// The attributes that somebody reads. One takes 160 bytes in the tree, and most of a page's are for its
 /// scripts, so the others are left out.
-const attr_ids = std.StaticStringMap(usize).initComptime(ids: {
+const attr_ids = names.Table(usize, ids: {
     const own = [_][]const u8{
         "hidden", "aria-hidden", "role",    "itemprop", "itemtype",  "property",      "name",       "content", "type",
         "start",  "value",       "alttext", "encoding", "display",   "src",           "data-src",   "lang",    "xml:lang",
@@ -962,23 +963,33 @@ const Builder = struct {
 
     // -- Tags ---------------------------------------------------------------
 
-    fn nameEnd(self: *Builder, from: usize) usize {
-        var i = from;
-        while (i < self.html.len and !isSpace(self.html[i]) and self.html[i] != '/' and self.html[i] != '>') i += 1;
-        return i;
+    /// The name in lower case and where it ends.
+    fn readName(self: *Builder, from: usize, what: enum { tag, attribute }) Error!struct { []const u8, usize } {
+        var has_capitals = false;
+        const end = for (self.html[from..], from..) |c, i| switch (bytes[c]) {
+            .other => {},
+            .capital => has_capitals = true,
+            .equals => if (what == .attribute) break i,
+            .end => break i,
+        } else self.html.len;
+        const name = self.html[from..end];
+        return .{ if (has_capitals) try std.ascii.allocLowerString(self.arena, name) else name, end };
     }
 
-    fn lower(self: *Builder, name: []const u8) Error![]const u8 {
-        for (name) |c| if (std.ascii.isUpper(c)) return std.ascii.allocLowerString(self.arena, name);
-        return name;
-    }
+    const Byte = enum { other, capital, equals, end };
+    const bytes: [256]Byte = table: {
+        var of: [256]Byte = @splat(.other);
+        for ('A'..'Z' + 1) |c| of[c] = .capital;
+        for (" \n\t\r\x0c/>") |c| of[c] = .end;
+        of['='] = .equals;
+        break :table of;
+    };
 
     const Tag = struct { name: []const u8, kind: Kind, element: *Element, closes_itself: bool };
 
     fn readTag(self: *Builder) Error!Tag {
         const html = self.html;
-        const name_end = self.nameEnd(self.at + 1);
-        const name = try self.lower(html[self.at + 1 .. name_end]);
+        const name, const name_end = try self.readName(self.at + 1, .tag);
         // Custom elements only have to differ from each other.
         const kind = kinds.get(name) orelse Kind{ .id = std.hash.Wyhash.hash(0, name) | 1 << 63 };
         const element = try self.arena.create(Element);
@@ -1002,9 +1013,8 @@ const Builder = struct {
                 continue;
             }
             const start = i;
-            while (i < html.len and !isSpace(html[i]) and html[i] != '/' and html[i] != '>' and html[i] != '=') i += 1;
+            const attribute, i = try self.readName(start, .attribute);
             if (i == start) return error.NotPlain;
-            const attribute = try self.lower(html[start..i]);
             while (i < html.len and isSpace(html[i])) i += 1;
             var value: []const u8 = "";
             if (i < html.len and html[i] == '=') {
@@ -1293,7 +1303,7 @@ const Builder = struct {
                     .template => depth += 1,
                     .raw, .rcdata => {
                         const close = try std.mem.concat(self.arena, u8, &.{ "</", tag.name });
-                        self.at = std.ascii.findIgnoreCasePos(html, self.at, close) orelse return error.NotPlain;
+                        self.at = scan.findIgnoreCasePos(html, self.at, close) orelse return error.NotPlain;
                     },
                     // Its elements with these names hold tags.
                     .svg => if (!tag.closes_itself) {
@@ -1627,8 +1637,7 @@ const Builder = struct {
             return;
         }
         if (!std.ascii.isAlphabetic(html[start])) return self.bogusComment(start);
-        const end = self.nameEnd(start);
-        const name = try self.lower(html[start..end]);
+        const name, const end = try self.readName(start, .tag);
         const gt = std.mem.findScalarPos(u8, html, end, '>') orelse return error.NotPlain;
         if (std.mem.findAny(u8, html[end..gt], "\"'") != null) return error.NotPlain;
         self.at = gt + 1;
@@ -1791,8 +1800,8 @@ const Builder = struct {
     }
 };
 
-fn isOne(name: []const u8, names: []const []const u8) bool {
-    for (names) |other| if (std.mem.eql(u8, name, other)) return true;
+fn isOne(name: []const u8, others: []const []const u8) bool {
+    for (others) |other| if (std.mem.eql(u8, name, other)) return true;
     return false;
 }
 

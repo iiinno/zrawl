@@ -1000,9 +1000,9 @@ pub fn stateToHtml(arena: Allocator, html: []const u8) Error!?[]const u8 {
     var other: ?[]const u8 = null;
     var stream: std.ArrayList(u8) = .empty;
     var at: usize = 0;
-    while (std.ascii.findIgnoreCasePos(html, at, "<script")) |start| {
+    while (scan.findIgnoreCasePos(html, at, "<script")) |start| {
         const open = std.mem.findScalarPos(u8, html, start, '>') orelse break;
-        const end = std.ascii.findIgnoreCasePos(html, open, "</script") orelse break;
+        const end = scan.findIgnoreCasePos(html, open, "</script") orelse break;
         at = end;
         const attributes = html[start..open];
         const script = html[open + 1 .. end];
@@ -1064,8 +1064,8 @@ fn keepLonger(arena: Allocator, best: *?[]const u8, value: Value) Error!void {
 /// The value in `name = ...`, `window["name"] = ...`.
 fn assigned(arena: Allocator, script: []const u8, name: []const u8) Error!?Value {
     var rest = script;
-    while (std.mem.cut(u8, rest, name)) |parts| {
-        rest = parts[1];
+    while (scan.find(rest, name)) |at| {
+        rest = rest[at + name.len ..];
         const after = std.mem.trimStart(u8, rest, "\"'] \t\r\n");
         if (after.len < 2 or after[0] != '=' or after[1] == '=') continue;
         return Literal.parse(arena, after[1..]);
