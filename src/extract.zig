@@ -2215,10 +2215,12 @@ const Page = struct {
         const h1 = self.h1 orelse return root;
         if (!isKept(h1, root)) return root;
         const whole = statOf(root).?;
+        // Half of a short page may be its introduction, and the other half what the page is for.
+        const percent: usize = if (self.kind != .product and whole.text < 1500) 75 else 50;
         var at = h1;
         while (at != root) : (at = at.parent.?) {
             const stat = statOf(at).?;
-            if (stat.paragraphs * 2 >= whole.paragraphs and stat.text * 2 >= whole.text and stat.prose >= min_article) return at;
+            if (stat.paragraphs * 2 >= whole.paragraphs and stat.text * 100 >= whole.text * percent and stat.prose >= min_article) return at;
         }
         return root;
     }
@@ -4826,6 +4828,13 @@ test "a short block with a heading is written once" {
     const result = try extract(testing.allocator, "<title>Tea</title><article>" ++ service_text ++ card ++ "<p>Between the two there is a text of some length, which is not repeated.</p>" ++ card ++ "</article>", .{ .url = test_url });
     defer deinit(testing.allocator, result);
     try testing.expectEqual(1, std.mem.count(u8, result.markdown, "a dog who like tea and rain"));
+}
+
+test "a short page of a company is more than its introduction" {
+    const mission = "<div><h1>Our mission</h1><p>We save the dogs and cats of our county, find each of them a home, and teach their new owners how to look after them. " ++
+        "All of us are volunteers, and every gift goes to the animals, for food, for medicine and for the shelter. Nobody here is paid, and nobody has ever asked to be.</p></div>";
+    const help = "<div><h2>Volunteer</h2><p>Walk a dog on Saturday, drive a cat to the vet, or answer the phone for an hour.</p><p>Write to us, and we will find a day that suits you.</p></div>";
+    try expectParts("https://example.com/about", "<title>Our mission</title><main>" ++ mission ++ help ++ "</main>", &.{ "every gift", "Walk a dog", "suits you" }, &.{});
 }
 
 test "the sections that a company or a shop puts forward are content" {

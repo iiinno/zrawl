@@ -128,7 +128,8 @@ pub fn classify(s: Signals) PageType {
         (s.forum_marks == 1 and s.posts >= 3 and s.path != .article)) return .forum;
     if (s.path == .documentation or s.manual_marks >= 100) return .documentation;
     if (s.og == .product_group or s.json.offers and s.json.collection) return .collection;
-    if (s.path == .product and s.path != .article or s.og == .product) return .product;
+    // Some shops write the same `og:type` on every page, their lists included.
+    if (s.path == .product or s.og == .product and !(s.path == .collection and sells)) return .product;
     if (s.path == .collection and (sells or s.json.collection or s.json.item_list)) return .collection;
     if (s.path == .article) return .article;
     if (s.json.product and !s.json.article and s.path != .front and s.path != .listing)
@@ -1054,6 +1055,10 @@ test "each kind of page is told from its address and markup" {
     try expectType(.article, "https://a.example/x", "<meta property='og:type' content='article'><article class='post category-open-thread'><p>Text</p></article>");
     try expectType(.product, "https://a.example/products/sock", "<p>Text</p>");
     try expectType(.collection, "https://a.example/collections/socks", "<script type='application/ld+json'>{\"@type\": [\"CollectionPage\"]}</script>");
+    const goods = "<meta property='og:type' content='product'>" ++ "<p>$12</p><p>$14</p><p>$9</p><p>$21</p>";
+    try expectType(.collection, "https://a.example/categories/socks", goods ++ "<p>$18</p>");
+    try expectType(.product, "https://a.example/categories/socks", goods);
+    try expectType(.product, "https://a.example/x", goods ++ "<p>$18</p>");
     try expectType(.listing, "https://a.example/tags/zig", "<a href=/1>One</a>");
     try expectType(.service, "https://a.example/pricing", "<h1>Plans</h1><a href=/1>One</a>");
 }
