@@ -132,7 +132,12 @@ fetch_sqlite() {
   actual="$(sha3_256 "$archive")"
   [ "${actual%% *}" = "$SQLITE_SHA3_256" ] || die "SQLite の SHA3-256 が違う: ${actual%% *}"
   mkdir "$out"
-  unzip -q -j "$archive" '*/sqlite3.c' '*/sqlite3.h' -d "$out"
+  if [ "$os" = windows ]; then
+    # Git Bash に unzip はないが、Windows の tar は zip も読める。
+    "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$archive" -C "$out" --strip-components 1 '*/sqlite3.c' '*/sqlite3.h'
+  else
+    unzip -q -j "$archive" '*/sqlite3.c' '*/sqlite3.h' -d "$out"
+  fi
   grep -q "^#define SQLITE_VERSION  *\"$SQLITE_VERSION\"" "$out/sqlite3.h" || die "SQLite の版が $SQLITE_VERSION と違う"
   publish sqlite3 "$out" "$SQLITE_VERSION"
 }
@@ -292,7 +297,8 @@ check_no_idn2() {
   fi
 }
 
-need curl openssl unzip
+need curl openssl
+[ "$os" = windows ] || need unzip
 [ "$sqlite_only" = 1 ] || need git
 if [ "$os" = linux ]; then
   need flock
