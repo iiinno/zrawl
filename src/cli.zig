@@ -15,11 +15,12 @@ pub const default_timeout_ms: u32 = 30_000;
 pub const default_query_chars: usize = 4_000;
 /// `zrawl map` で `--limit` を省いたときの上限。
 pub const default_map_limit: usize = 100;
-/// `--stdin` で同時に取得するページの数。
-pub const batch_workers = 4;
+/// 一括取得で同時に取得するページの数。`--concurrency` で変えられる。
+pub const default_concurrency = 4;
+pub const max_concurrency = 16;
 
 pub const usage =
-    \\使い方: zrawl auto <URL> [オプション]
+    \\使い方: zrawl auto <URL か手元のファイル>… [オプション]
     \\        zrawl auto --stdin [オプション] < URL の一覧
     \\        zrawl map <URL> [--limit <N>] [オプション]
     \\                               サイトの URL を、サイトマップとページ内のリンクから集める
@@ -46,8 +47,14 @@ pub const usage =
     \\  --token-budget <N>     本文を約 N トークンまでにする。段落、表の行、文の終わりで切る
     \\
     \\取得
-    \\  --stdin                標準入力から 1 行に 1 つの URL を読み、同時に 4 件まで取得する
-    \\                         結果は終わった順に、1 行に 1 つの JSON で出す
+    \\  --stdin                標準入力から 1 行に 1 つの URL を読む。空の行と # で始まる行は飛ばす
+    \\                         引数に 2 つ以上書いたときと同じく、終わった順に 1 行に 1 つの JSON で出す
+    \\  --concurrency <N>      一括取得で同時に取得する数。1 から 16(既定 4)
+    \\  --checkpoint <パス>    一括取得で済んだ URL をこのファイルに書き足し、次の実行で飛ばす
+    \\                         取れたものと、取り直しても同じ失敗(404 など)だけを済んだことにする
+    \\  --method get|post      POST は HTTP の段だけで送り、キャッシュを使わない(既定 get)
+    \\  --data <本文>          POST の本文。@パス ならファイルから読む。--method は省ける
+    \\                         JSON なら application/json、ほかはフォームの形で送る
     \\  --tier auto|http|browser|headed
     \\                         使う取得段(既定 auto)
     \\  --timeout-ms <N>       1 ページの制限時間(既定 30000)
@@ -98,8 +105,16 @@ pub const View = union(enum) {
 };
 
 pub const AutoOptions = struct {
-    /// `stdin` のときは空。
+    /// 取る URL か、手元のファイルのパス。一括取得のときは空。
     url: []const u8,
+    /// 引数に 2 つ以上あったときの全部。どれも改行を含まない。
+    urls: []const []const u8 = &.{},
+    /// 一括取得で同時に取得する数。
+    concurrency: usize = default_concurrency,
+    /// 一括取得で済んだ URL を書き足すファイル。
+    checkpoint: ?[]const u8 = null,
+    /// あれば POST。`main` が読む前は `--data` に書かれたまま。秘密情報として扱う。
+    post: ?[]const u8 = null,
     /// URL を標準入力から読む。`runBatch` に渡す。
     stdin: bool = false,
     view: View = .full,
@@ -141,6 +156,11 @@ pub const AutoOptions = struct {
     keep_title: bool = false,
     /// ブラウザを使わずにスクリプトを動かす段(Tier 1.5)を飛ばす。
     no_js: bool = false,
+
+    /// 結果を 1 行に 1 つの JSON で出す取得か。
+    pub fn isBatch(opts: AutoOptions) bool {
+        return opts.stdin or opts.urls.len > 0;
+    }
 
     pub fn style(opts: AutoOptions) Style {
         return .{ .format = opts.format, .fields = opts.fields, .boundary = if (opts.wrap_untrusted) opts.boundary else null };
@@ -225,11 +245,15 @@ const Flag = enum {
     @"--fields",
     @"--wrap-untrusted",
     @"--out",
+    @"--concurrency",
+    @"--checkpoint",
+    @"--method",
+    @"--data",
 
     /// 値を誤りの報告に載せてはいけないか。
     fn isSecret(flag: Flag) bool {
         return switch (flag) {
-            .@"--proxy", .@"--header", .@"--cookie" => true,
+            .@"--proxy", .@"--header", .@"--cookie", .@"--data" => true,
             else => false,
         };
     }
@@ -273,6 +297,8 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
     var header_lines: std.ArrayList([]const u8) = .empty;
     // 引用符を忘れた `--header Authorization: Bearer x` では、秘密の値が後ろの引数にこぼれる。
     var after_secret = false;
+    var targets: std.ArrayList([]const u8) = .empty;
+    var method: ?enum { get, post } = null;
     // 保存したページには、ほかのヘッダや Cookie で取ったもの、要素を待たずに取ったものが混ざる。
     // 保存するのは本文の Markdown だけなので、HTML から選び直すことも、リンクを集めることもできない。
     var uncacheable: ?[]const u8 = null;
@@ -282,9 +308,15 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
         diag.argument = arg;
         if (!std.mem.startsWith(u8, arg, "-")) {
             if (after_secret) diag.argument = "";
-            if (opts.url.len != 0) return error.UnexpectedArgument;
-            if (!isHttpUrl(arg)) return error.InvalidUrl;
-            opts.url = arg;
+            if (command == .map and opts.url.len != 0) return error.UnexpectedArgument;
+            // 一括取得では 1 行に 1 つとして読む。
+            if (!isHttpUrl(arg) and (command == .map or after_secret or std.mem.find(u8, arg, "://") != null or hasControl(arg))) return error.InvalidUrl;
+            if (opts.url.len == 0) {
+                opts.url = arg;
+            } else {
+                if (targets.items.len == 0) try targets.append(arena, opts.url);
+                try targets.append(arena, arg);
+            }
             continue;
         }
         const name, const inline_value = splitFlag(arg);
@@ -325,7 +357,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                     else => unreachable,
                 }
             },
-            .@"--format", .@"--tier", .@"--max-age-hours", .@"--timeout-ms", .@"--cache-dir", .@"--section", .@"--query", .@"--max-chars", .@"--proxy", .@"--header", .@"--cookie", .@"--state-file", .@"--wait-for", .@"--select", .@"--limit", .@"--token-budget", .@"--fields", .@"--out" => {
+            .@"--format", .@"--tier", .@"--max-age-hours", .@"--timeout-ms", .@"--cache-dir", .@"--section", .@"--query", .@"--max-chars", .@"--proxy", .@"--header", .@"--cookie", .@"--state-file", .@"--wait-for", .@"--select", .@"--limit", .@"--token-budget", .@"--fields", .@"--out", .@"--concurrency", .@"--checkpoint", .@"--method", .@"--data" => {
                 const value = inline_value orelse value: {
                     i += 1;
                     if (i == args.len) return error.MissingValue;
@@ -368,6 +400,19 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                     },
                     .@"--max-chars" => opts.max_chars = try parseCount(value),
                     .@"--limit" => limit = try parseCount(value),
+                    .@"--concurrency" => {
+                        opts.concurrency = try parseCount(value);
+                        if (opts.concurrency > max_concurrency) return error.InvalidValue;
+                    },
+                    .@"--checkpoint" => {
+                        if (value.len == 0) return error.InvalidValue;
+                        opts.checkpoint = value;
+                    },
+                    .@"--method" => method = if (std.ascii.eqlIgnoreCase(value, "get")) .get else if (std.ascii.eqlIgnoreCase(value, "post")) .post else return error.InvalidValue,
+                    .@"--data" => {
+                        opts.post = value;
+                        uncacheable = name;
+                    },
                     .@"--select" => {
                         if (std.mem.trim(u8, value, " \t\r\n").len == 0) return error.InvalidValue;
                         opts.select = value;
@@ -417,15 +462,36 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
         uncacheable = "--format";
         if (command == .map) return error.InvalidValue;
     }
+    if (method == .post) {
+        opts.post = opts.post orelse "";
+        uncacheable = uncacheable orelse "--method";
+    }
+    opts.urls = targets.items;
     if (opts.stdin) {
         diag.argument = "--stdin";
         if (opts.url.len != 0) return error.ConflictingOptions;
-        if (format orelse .json != .json) return error.ConflictingOptions;
-        opts.format = .json;
     } else {
         diag.argument = "";
         if (opts.url.len == 0) return error.MissingUrl;
-        opts.format = format orelse .md;
+        // 済んだ URL を飛ばすのは一括取得だけ。1 つだけ渡されても、同じ形で答える。
+        if (opts.checkpoint != null and opts.urls.len == 0) {
+            try targets.append(arena, opts.url);
+            opts.urls = targets.items;
+        }
+    }
+    if (opts.isBatch()) {
+        if (!opts.stdin) {
+            opts.url = "";
+            diag.argument = "複数の URL";
+        }
+        if (format orelse .json != .json or opts.post != null) return error.ConflictingOptions;
+        opts.format = .json;
+    } else opts.format = format orelse .md;
+    if (opts.post != null) {
+        diag.argument = "--data";
+        // 本文を送れるのは HTTP の段だけ。ほかの段で開き直すと、送っていないページを返してしまう。
+        if (method == .get or opts.wait_for != null or (opts.tier != null and opts.tier.? != .http)) return error.ConflictingOptions;
+        opts.tier = .http;
     }
     if (uncacheable != null or command == .map) opts.no_cache = true;
     if (opts.no_cache and opts.max_age == .cache_only) {
@@ -554,7 +620,8 @@ fn requestedFormat(args: []const [:0]const u8) types.OutputFormat {
     return format;
 }
 
-fn isHttpUrl(url: []const u8) bool {
+/// http か https の URL か。`AutoOptions.url` がこれでなければ、手元のファイルのパス。
+pub fn isHttpUrl(url: []const u8) bool {
     const uri = std.Uri.parse(url) catch return false;
     const known = std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https");
     return known and hostOf(url) != null;
@@ -795,6 +862,8 @@ pub const BatchSummary = struct {
     failed: usize = 0,
     /// 書き出したバイト数。
     bytes: usize = 0,
+    /// 前の実行で済んでいたので、飛ばした数。
+    skipped: usize = 0,
 
     pub fn exitCode(summary: BatchSummary) u8 {
         return if (summary.failed == 0) 0 else 1;
@@ -803,8 +872,26 @@ pub const BatchSummary = struct {
 
 pub const BatchError = Allocator.Error || Io.Cancelable || error{ ReadFailed, WriteFailed };
 
-/// `--stdin` の本体。`input` の URL を最大 `batch_workers` 件ずつ取得し、終わった順に 1 行の JSON で出す。
-/// 1 行ごとに flush する。空行は飛ばし、URL でない行は `invalid_url` の結果にする。
+/// `--checkpoint` のファイルの中身。
+pub const Ledger = struct {
+    /// 前の実行までに済んだ URL。
+    done: *const std.StringHashMapUnmanaged(void),
+    /// 済んだ URL を、結果を出し終えてから書き足す。
+    out: *Writer,
+
+    /// 取り直しても同じ結果になるものだけを、済んだことにする。
+    fn settles(report: Report) bool {
+        if (report.ok()) return report.error_kind == null;
+        return !report.retryable() and switch (report.error_kind orelse .internal) {
+            .http_error, .invalid_url, .unsupported_type, .section_not_found, .no_tables, .select_no_match => true,
+            else => false,
+        };
+    }
+};
+
+/// 一括取得の本体。`input` の URL を最大 `opts.concurrency` 件ずつ取得し、終わった順に 1 行の JSON で出す。
+/// 1 行ごとに flush する。空行と `#` で始まる行は飛ばし、URL でない行は `invalid_url` の結果にする。
+/// 手元のファイルは、引数に書かれたときだけ読む。標準入力の一覧は、外から来たものかもしれない。
 /// `fetchOne` は複数のスレッドから同時に呼ばれる。渡す `opts` には URL が入っている。
 /// `gpa` はスレッドセーフであること。`input` のバッファより長い行は URL として読まない。
 pub fn runBatch(
@@ -813,6 +900,7 @@ pub fn runBatch(
     input: *Io.Reader,
     out: *Writer,
     opts: AutoOptions,
+    ledger: ?Ledger,
     context: anytype,
     comptime fetchOne: fn (@TypeOf(context), Allocator, AutoOptions) Report,
 ) BatchError!BatchSummary {
@@ -825,6 +913,9 @@ pub fn runBatch(
         /// 書きかけの 1 行。
         line: Writer.Allocating,
         opts: AutoOptions,
+        ledger: ?Ledger,
+        /// `input_lock` が守る。
+        skipped: usize = 0,
         context: @TypeOf(context),
         /// `out`、`line`、`summary`、`failure` を守る。
         output_lock: Io.Mutex = .init,
@@ -853,7 +944,7 @@ pub fn runBatch(
             const line = try batch.nextLine(arena) orelse return false;
             const report: Report = switch (line) {
                 .too_long => .{ .url = "", .error_kind = .invalid_url, .error_message = "行が長すぎます" },
-                .url => |url| if (isHttpUrl(url)) fetched: {
+                .url => |url| if (isHttpUrl(url) or batch.opts.urls.len > 0) fetched: {
                     var one = batch.opts;
                     one.url = url;
                     break :fetched try applyView(arena, fetchOne(batch.context, arena, one), one);
@@ -871,6 +962,10 @@ pub fn runBatch(
             batch.summary.total += 1;
             batch.summary.bytes += batch.line.written().len;
             if (!report.ok()) batch.summary.failed += 1;
+            if (batch.ledger) |kept| if (line == .url and Ledger.settles(report)) {
+                try kept.out.print("{s}\n", .{line.url});
+                try kept.out.flush();
+            };
             return true;
         }
 
@@ -889,16 +984,21 @@ pub fn runBatch(
                     },
                 } orelse return null;
                 const url = std.mem.trim(u8, raw, " \t\r");
-                if (url.len > 0) return .{ .url = try arena.dupe(u8, url) };
+                if (url.len == 0 or url[0] == '#') continue;
+                if (batch.ledger) |kept| if (kept.done.contains(url)) {
+                    batch.skipped += 1;
+                    continue;
+                };
+                return .{ .url = try arena.dupe(u8, url) };
             }
             return null;
         }
     };
 
-    var batch: Batch = .{ .gpa = gpa, .io = io, .input = input, .out = out, .line = .init(gpa), .opts = opts, .context = context };
+    var batch: Batch = .{ .gpa = gpa, .io = io, .input = input, .out = out, .line = .init(gpa), .opts = opts, .ledger = ledger, .context = context };
     defer batch.line.deinit();
     var group: Io.Group = .init;
-    for (0..batch_workers) |started| {
+    for (0..opts.concurrency) |started| {
         group.concurrent(io, Batch.work, .{&batch}) catch {
             // スレッドを作れないときは、ここで順に処理する。
             if (started == 0) batch.work();
@@ -907,6 +1007,7 @@ pub fn runBatch(
     }
     try group.await(io);
     if (batch.failure) |err| return err;
+    batch.summary.skipped = batch.skipped;
     return batch.summary;
 }
 
@@ -966,7 +1067,7 @@ pub fn writeReceipt(out: *Writer, path: []const u8, bytes: usize, report: Report
 
 /// `--out` を付けた一括取得の控え。
 pub fn writeBatchReceipt(out: *Writer, path: []const u8, bytes: usize, summary: BatchSummary) Writer.Error!void {
-    try std.json.Stringify.value(.{ .ok = summary.failed == 0, .out = path, .bytes = bytes, .total = summary.total, .failed = summary.failed }, .{}, out);
+    try std.json.Stringify.value(.{ .ok = summary.failed == 0, .out = path, .bytes = bytes, .total = summary.total, .failed = summary.failed, .skipped = summary.skipped }, .{}, out);
     try out.writeByte('\n');
 }
 
@@ -1331,9 +1432,7 @@ test "引数の誤り" {
     try expectParseError(error.InvalidValue, "--max-age-hours", &.{ "auto", url, "--max-age-hours", "-2" });
     try expectParseError(error.InvalidValue, "--timeout-ms", &.{ "auto", url, "--timeout-ms", "0" });
     try expectParseError(error.InvalidValue, "--no-cache=1", &.{ "auto", url, "--no-cache=1" });
-    try expectParseError(error.UnexpectedArgument, "b", &.{ "auto", url, "b" });
     try expectParseError(error.MissingUrl, "", &.{"auto"});
-    try expectParseError(error.InvalidUrl, "example.com", &.{ "auto", "example.com" });
     try expectParseError(error.InvalidUrl, "file:///etc/passwd", &.{ "auto", "file:///etc/passwd" });
     try expectParseError(error.ConflictingOptions, "--no-cache", &.{ "auto", url, "--no-cache", "--max-age-hours", "-1" });
 }
@@ -1562,7 +1661,7 @@ test "プロキシ、ヘッダ、Cookie の値は、取得の結果に出ない"
     var input: Io.Reader = .fixed("https://a.test/\nhttps://a.test/blocked\nnot a url\n");
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, opts, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, opts, null, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([2]usize{ 3, 2 }, [2]usize{ summary.total, summary.failed });
     try testing.expectEqual(null, std.mem.find(u8, out.written(), "SECRET"));
 }
@@ -1738,7 +1837,7 @@ test "--stdin は同時に取得し、1 行に 1 つの JSON を出す" {
     var input: Io.Reader = .fixed("https://a.test/meet1\r\n\n  https://b.test/meet2\nftp://c.test/\nhttps://d.test/blocked\nhttps://e.test/last");
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .view = .outline }, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .view = .outline }, null, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([2]usize{ 5, 2 }, [2]usize{ summary.total, summary.failed });
     try testing.expectEqual(1, summary.exitCode());
 
@@ -1774,7 +1873,7 @@ test "--stdin で長すぎる行があっても、次の行から続ける" {
     var input = source.limited(.unlimited, &buffer);
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const summary = try runBatch(testing.allocator, testing.io, &input.interface, &out.writer, .{ .url = "", .stdin = true }, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input.interface, &out.writer, .{ .url = "", .stdin = true }, null, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([2]usize{ 2, 1 }, [2]usize{ summary.total, summary.failed });
     try testing.expect(std.mem.find(u8, out.written(), "\"url\":\"https://b.test/\"") != null);
 }
@@ -1784,7 +1883,7 @@ test "--stdin は書き出せなくなったら止まる" {
     var input: Io.Reader = .fixed("https://a.test/\nhttps://b.test/\nhttps://c.test/\n");
     var buffer: [16]u8 = undefined;
     var out: Writer = .fixed(&buffer);
-    try testing.expectError(error.WriteFailed, runBatch(testing.allocator, testing.io, &input, &out, .{ .url = "", .stdin = true }, &site, FakeSite.fetchOne));
+    try testing.expectError(error.WriteFailed, runBatch(testing.allocator, testing.io, &input, &out, .{ .url = "", .stdin = true }, null, &site, FakeSite.fetchOne));
 }
 
 const Output = struct {
@@ -2013,4 +2112,80 @@ test {
     _ = headers;
     _ = proxy;
     _ = query;
+}
+
+test "URL を 2 つ以上書くと、手元のファイルも混ぜて一括で取る" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diagnostic = .{};
+    const url = "https://a.test/";
+    const one = (try parsePlain(&.{ "auto", "page.html" }, &diag)).auto;
+    try testing.expectEqualStrings("page.html", one.url);
+    try testing.expect(!one.isBatch() and one.format == .md);
+    const many = (try parseCommand(arena, &.{ "auto", url, "--concurrency", "8", "page.html", url }, null, &diag)).auto;
+    try testing.expect(many.isBatch() and many.format == .json);
+    try testing.expectEqual(8, many.concurrency);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ url, "page.html", url }), many.urls);
+    try testing.expectError(error.ConflictingOptions, parseCommand(arena, &.{ "auto", url, url, "--md" }, null, &diag));
+    for ([_][:0]const u8{ "0", "17", "x" }) |bad| try expectParseError(error.InvalidValue, "--concurrency", &.{ "auto", url, "--concurrency", bad });
+
+    var site: FakeSite = .{ .io = testing.io };
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var input: Io.Reader = .fixed("page.html\n# https://a.test/skipped\n");
+    _ = try runBatch(testing.allocator, testing.io, &input, &out.writer, many, null, &site, FakeSite.fetchOne);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "{\"ok\":true,\"url\":\"page.html\""));
+    // 標準入力の一覧から、手元のファイルは読まない。
+    out.clearRetainingCapacity();
+    input = .fixed("/etc/hostname\n");
+    _ = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .format = .json }, null, &site, FakeSite.fetchOne);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "{\"ok\":false,\"url\":\"/etc/hostname\""));
+}
+
+test "--checkpoint は、済んだ URL を飛ばし、取り直せば変わる失敗は記録しない" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var diag: Diagnostic = .{};
+    // 1 つだけでも一括取得の形で答える。
+    try testing.expect((try parseCommand(arena_state.allocator(), &.{ "auto", "https://a.test/", "--checkpoint", "c.txt" }, null, &diag)).auto.isBatch());
+    var done: std.StringHashMapUnmanaged(void) = .empty;
+    try done.put(arena_state.allocator(), "https://a.test/old", {});
+    var written: Writer.Allocating = .init(testing.allocator);
+    defer written.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var site: FakeSite = .{ .io = testing.io };
+    var input: Io.Reader = .fixed("https://a.test/old\nhttps://a.test/new\nhttps://a.test/blocked\n");
+    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .format = .json }, .{ .done = &done, .out = &written.writer }, &site, FakeSite.fetchOne);
+    try testing.expectEqualDeep([3]usize{ 2, 1, 1 }, [3]usize{ summary.total, summary.failed, summary.skipped });
+    try testing.expectEqualStrings("https://a.test/new\n", written.written());
+    for ([_]struct { bool, Report }{
+        .{ true, .{ .url = "u", .error_kind = .http_error, .status = 404 } },
+        .{ false, .{ .url = "u", .error_kind = .http_error, .status = 503 } },
+        .{ false, .{ .url = "u", .error_kind = .timeout } },
+        .{ false, .{ .url = "u", .error_kind = .blocked } },
+        .{ false, .{ .url = "u", .error_kind = .needs_login } },
+        .{ false, .{ .url = "u", .source = .stale_cache, .error_kind = .timeout } },
+    }) |case| try testing.expectEqual(case[0], Ledger.settles(case[1]));
+}
+
+test "POST は HTTP の段だけで送り、本文を誤りの報告に出さない" {
+    var diag: Diagnostic = .{};
+    const url = "https://a.test/";
+    const opts = (try parsePlain(&.{ "auto", url, "--data", "{\"q\":1}" }, &diag)).auto;
+    try testing.expectEqualStrings("{\"q\":1}", opts.post.?);
+    try testing.expect(opts.no_cache and opts.tier == .http);
+    try testing.expectEqualStrings("", (try parsePlain(&.{ "auto", url, "--method", "POST" }, &diag)).auto.post.?);
+    try testing.expectEqual(null, (try parsePlain(&.{ "auto", url, "--method", "get" }, &diag)).auto.post);
+    try expectParseError(error.InvalidValue, "--method", &.{ "auto", url, "--method", "delete" });
+    for ([_][]const [:0]const u8{
+        &.{ "auto", url, "--data", "SECRET", "--method", "get" },
+        &.{ "auto", url, "--data", "SECRET", "--tier", "browser" },
+        &.{ "auto", url, "--data", "SECRET", "--wait-for", "p" },
+        &.{ "auto", "--stdin", "--data", "SECRET" },
+    }) |args| {
+        try testing.expectError(error.ConflictingOptions, parsePlain(args, &diag));
+        try testing.expectEqual(null, std.mem.find(u8, diag.argument, "SECRET"));
+    }
 }

@@ -75,8 +75,8 @@ pub const FetchOptions = struct {
     /// Markdown を返せるサーバー(Cloudflare の Markdown for Agents など)に、HTML より優先して頼む。
     /// 対応していなければ HTML が返るので、`isMarkdown` で見分ける。`accept_header` があれば、そちらを使う。
     prefer_markdown: bool = false,
-    /// あれば GET でなく POST にし、この JSON を `Content-Type: application/json` で送る。
-    post_json: ?[]const u8 = null,
+    /// あれば GET でなく POST にする。別オリジンへのリダイレクトには本文を送らず、GET で追う。
+    post: ?Post = null,
     /// 上流プロキシの URL。認証情報を含んでよい。null なら直接つなぎ、環境変数のプロキシも使わない。
     /// `Options.public_only` とは併用できない。
     proxy: ?[]const u8 = null,
@@ -93,6 +93,12 @@ pub const FetchOptions = struct {
     /// 保存したセッション。`sent` を curl に預け、送り先は curl がリダイレクトのたびに選ぶ。取得できたら
     /// `after` に終わったときの一覧が入る。`resetForReuse` の後の最初の取得で使うこと。
     jar: ?*state.Jar = null,
+};
+
+pub const Post = struct {
+    body: []const u8,
+    /// `extra_headers` に `Content-Type` があれば、そちらを使う。
+    content_type: []const u8 = "application/json",
 };
 
 const markdown_accept: []const u8 = "text/markdown, text/html;q=0.9, */*;q=0.8";
@@ -269,7 +275,7 @@ pub const HttpClient = struct {
 
         const accept_value = options.accept_header orelse if (options.prefer_markdown) markdown_accept else null;
         if (accept_value) |accept| if (accept.len == 0 or hasControlByte(accept)) return error.InvalidHeader;
-        var posting = options.post_json != null;
+        var posting = options.post;
         var lines: HeaderLines = try .init(self.gpa, options.extra_headers, accept_value, hints, posting);
         defer lines.deinit(self.gpa);
 
@@ -279,8 +285,8 @@ pub const HttpClient = struct {
             try self.exportCookies(&jar.before);
         }
         // curl に追わせると、追加ヘッダを別のホストにも送り、内部アドレスの検査ではプロキシのアドレスを見る。
-        // Cookie も、同じホストなら https から http への格下げで送ってしまう。
-        const follow_here = options.proxy != null or options.extra_headers.len > 0 or options.extra_cookie != null;
+        // Cookie も、同じホストなら https から http への格下げで送ってしまう。POST の本文も別のホストへ送り直す。
+        const follow_here = options.proxy != null or options.extra_headers.len > 0 or options.extra_cookie != null or options.post != null;
         const response_limit_ms = if (options.proxy != null) options.proxy_response_timeout_ms else null;
 
         var transfer: Transfer = .{
@@ -304,11 +310,11 @@ pub const HttpClient = struct {
         defer _ = c.curl_easy_setopt(self.handle, OPT_HTTPHEADER, @as(?*const HeaderList, null));
         try set(self.handle, OPT_HTTPHEADER, lines.head());
         // 本文も複製されない。次の取得が GET に戻るよう、抜ける前に外す。
-        defer if (options.post_json != null) self.stopPosting() catch {};
-        if (options.post_json) |json| {
-            const len = std.math.cast(c_long, json.len) orelse return error.BodyTooLarge;
+        defer if (options.post != null) self.stopPosting() catch {};
+        if (options.post) |post| {
+            const len = std.math.cast(c_long, post.body.len) orelse return error.BodyTooLarge;
             try set(self.handle, OPT_POSTFIELDSIZE, len);
-            try set(self.handle, OPT_POSTFIELDS, json.ptr);
+            try set(self.handle, OPT_POSTFIELDS, post.body.ptr);
         }
         try set(self.handle, c.OPT_WRITEDATA, &transfer);
         try set(self.handle, c.OPT_HEADERDATA, &transfer);
@@ -341,8 +347,8 @@ pub const HttpClient = struct {
             // 公開の宛先から始まったなら、同じホストでも、名前の解決先が内部に変わることがある。
             const guarded = options.proxy == null and !(trusted and starts_internal);
             const status = self.responseStatus();
-            if (posting and status != 307 and status != 308) {
-                posting = false;
+            if (posting != null and (!trusted or (status != 307 and status != 308))) {
+                posting = null;
                 try self.stopPosting();
             }
             const next_lines: HeaderLines = try .init(self.gpa, if (trusted) options.extra_headers else &.{}, accept_value, hints, posting);
@@ -644,11 +650,11 @@ const HeaderLines = struct {
     /// すべての行の本体。追加ヘッダは秘密情報を含む。
     text: []u8,
 
-    const json_line = "Content-Type: application/json";
+    const type_name = "Content-Type: ";
     const accept_name = "Accept: ";
 
-    fn init(gpa: std.mem.Allocator, extra: []const []const u8, accept: ?[]const u8, hints: ?ClientHints, json: bool) Error!HeaderLines {
-        var text_len = json_line.len + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1;
+    fn init(gpa: std.mem.Allocator, extra: []const []const u8, accept: ?[]const u8, hints: ?ClientHints, post: ?Post) Error!HeaderLines {
+        var text_len = type_name.len + (if (post) |p| p.content_type.len else 0) + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1;
         for (extra) |line| text_len += line.len + 1;
         const hint_lines: []const []const u8 = if (hints) |*found| &found.lines else &.{};
         for (hint_lines) |line| text_len += line.len + 1;
@@ -664,7 +670,7 @@ const HeaderLines = struct {
             lines.add(&w, &.{if (header.value.len == 0) header.name else line}, if (header.value.len == 0) ";" else "");
         }
         for (hint_lines) |line| lines.add(&w, &.{line}, "");
-        if (json and findHeader(extra, "Content-Type") == null) lines.add(&w, &.{json_line}, "");
+        if (post) |p| if (findHeader(extra, "Content-Type") == null) lines.add(&w, &.{ type_name, p.content_type }, "");
         if (accept) |value| if (findHeader(extra, "Accept") == null) lines.add(&w, &.{ accept_name, value }, "");
         return lines;
     }
@@ -1175,13 +1181,39 @@ test "JSON を POST し、次の取得は GET に戻る" {
     var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
     defer client.deinit();
     var buffer: [64]u8 = undefined;
-    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/api"), .{ .post_json = "{\"id\":1}" }));
+    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/api"), .{ .post = .{ .body = "{\"id\":1}" } }));
     for ([_][]const u8{ "POST /api HTTP/1.1\r\n", "Content-Type: application/json\r\n", "Content-Length: 8\r\n" }) |line| {
         try testing.expect(std.mem.find(u8, server.request, line) != null);
     }
     freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/next"), .{}));
     try testing.expect(std.mem.find(u8, server.request, "GET /next HTTP/1.1\r\n") != null);
     try testing.expect(std.mem.find(u8, server.request, "Content-Type:") == null);
+}
+
+test "POST の本文は、同じオリジンへの 307 にだけ送り直す" {
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    var other: TestServer = undefined;
+    try other.start(&.{ok});
+    defer other.stop();
+    var other_url: [64]u8 = undefined;
+    var away: [128]u8 = undefined;
+    var server: TestServer = undefined;
+    try server.start(&.{
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n",
+        ok,
+        try std.fmt.bufPrint(&away, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {s}\r\nContent-Length: 0\r\n\r\n", .{other.url(&other_url, "/away")}),
+    });
+    defer server.stop();
+    var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    var buffer: [64]u8 = undefined;
+    const post: Post = .{ .body = "q=secret", .content_type = "application/x-www-form-urlencoded" };
+    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/a"), .{ .post = post }));
+    try expectSent(server.request, "POST /again HTTP/1.1\r\n");
+    try expectSent(server.request, "Content-Type: application/x-www-form-urlencoded\r\n");
+    // 別のポートは別のオリジン。127.0.0.1 から始まっても、移った先の内部アドレスは開かない。
+    try testing.expectError(error.BlockedAddress, client.fetch(server.url(&buffer, "/b"), .{ .post = post }));
+    try testing.expect(std.mem.find(u8, other.request, "secret") == null);
 }
 
 test "全角のホストを ASCII に直して接続する" {
@@ -1386,7 +1418,7 @@ test "同じオリジンへのリダイレクトには追加ヘッダと Cookie 
     defer client.deinit();
     var buffer: [64]u8 = undefined;
     const response = try client.fetch(server.url(&buffer, "/start"), .{
-        .post_json = "{}",
+        .post = .{ .body = "{}" },
         .extra_headers = &.{"X-Api-Key: k1"},
         .extra_cookie = "a=1",
     });

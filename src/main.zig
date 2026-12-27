@@ -83,6 +83,21 @@ pub fn main(init: std.process.Init) !u8 {
         .auto => |parsed| opts: {
             var opts = parsed;
             if (opts.wrap_untrusted) opts.boundary = try arena.print("{x:0>16}", .{randomInt(io)});
+            // 1 件も取らないうちに断る。
+            const refused: ?cli.Report = if (try missingFile(arena, io, opts)) |report| report else if (opts.post) |data| refused: {
+                opts.post = readPost(arena, io, data) catch |err| break :refused .{
+                    .url = opts.url,
+                    .error_kind = .usage,
+                    .error_message = try arena.print("--data のファイルを読めません({s})", .{@errorName(err)}),
+                };
+                break :refused null;
+            } else null;
+            if (refused) |report| {
+                try cli.writeReport(&stdout.interface, &stderr.interface, opts.style(), report);
+                try stdout.interface.flush();
+                try stderr.interface.flush();
+                return report.exitCode();
+            }
             break :opts opts;
         },
     };
@@ -106,22 +121,36 @@ pub fn main(init: std.process.Init) !u8 {
     if (session) |*s| engine.session = s;
 
     // `--no-cache` でも、一括取得の順番は守る。
-    var turns = store orelse if (opts.stdin) try cache.CacheStore.open(":memory:") else null;
+    var turns = store orelse if (opts.isBatch()) try cache.CacheStore.open(":memory:") else null;
     defer if (store == null) if (turns) |*s| s.close();
     const run: Run = .{ .gpa = init.gpa, .io = io, .store = store, .turns = turns, .engine = &engine };
-    if (opts.stdin) {
+    if (opts.isBatch()) {
         var stdin_buffer: [16 * 1024]u8 = undefined;
         var stdin = Io.File.stdin().readerStreaming(io, &stdin_buffer);
-        const file: ?Io.File = if (opts.out) |path| Io.Dir.cwd().createFile(io, path, .{}) catch |err|
+        var listed: Io.Reader = .fixed(try std.mem.join(arena, "\n", opts.urls));
+
+        var ledger: ?LedgerFile = if (opts.checkpoint) |path| LedgerFile.open(arena, io, path) catch |err| {
+            try stderr.interface.print("エラー: --checkpoint を使えません({s}): {s}\n", .{ @errorName(err), path });
+            try stderr.interface.flush();
+            return 1;
+        } else null;
+        defer if (ledger) |*l| l.file.close(io);
+        var ledger_buffer: [1024]u8 = undefined;
+        var ledger_writer = if (ledger) |l| l.file.writerStreaming(io, &ledger_buffer) else undefined;
+
+        // 続きから始めるときは、前の結果に書き足す。
+        const continues = if (ledger) |l| l.done.count() > 0 else false;
+        const file: ?Io.File = if (opts.out) |path| openToAppend(path, !continues) catch |err|
             return outFailed(&stderr.interface, path, err) else null;
         defer if (file) |f| f.close(io);
         var file_buffer: [16 * 1024]u8 = undefined;
         var file_writer = if (file) |f| f.writerStreaming(io, &file_buffer) else undefined;
         const out = if (file != null) &file_writer.interface else &stdout.interface;
-        const summary = cli.runBatch(init.gpa, io, &stdin.interface, out, opts, run, Run.fetchOne) catch |err| {
+        const summary = cli.runBatch(init.gpa, io, if (opts.stdin) &stdin.interface else &listed, out, opts, if (ledger) |*l| .{ .done = &l.done, .out = &ledger_writer.interface } else null, run, Run.fetchOne) catch |err| {
             std.log.err("一括取得を続けられません: {s}", .{@errorName(err)});
             return 1;
         };
+        if (summary.skipped > 0) std.log.info("済んでいる {d} 件を飛ばしました", .{summary.skipped});
         if (opts.out) |path| {
             try cli.writeBatchReceipt(&stdout.interface, path, summary.bytes, summary);
             try stdout.interface.flush();
@@ -150,6 +179,60 @@ fn outFailed(stderr: *Io.Writer, path: []const u8, err: anyerror) Io.Writer.Erro
     return 1;
 }
 
+/// `--checkpoint` のファイル。1 行に 1 つ、済んだ URL が並ぶ。
+const LedgerFile = struct {
+    file: Io.File,
+    done: std.StringHashMapUnmanaged(void),
+
+    fn open(arena: Allocator, io: Io, path: []const u8) !LedgerFile {
+        const file = try openToAppend(path, false);
+        errdefer file.close(io);
+        const text = try arena.alloc(u8, @intCast(try file.length(io)));
+        const read = text[0..try file.readPositionalAll(io, text, 0)];
+        var done: std.StringHashMapUnmanaged(void) = .empty;
+        var lines = std.mem.splitScalar(u8, read, '\n');
+        while (lines.next()) |line| {
+            // 改行のない最後の行は、書いている途中で止まったもの。
+            if (lines.peek() == null) {
+                if (line.len > 0) try file.setLength(io, read.len - line.len);
+                break;
+            }
+            try done.put(arena, line, {});
+        }
+        return .{ .file = file, .done = done };
+    }
+};
+
+/// 末尾に書き足すファイル。`clear` なら、前の中身を捨てる。
+fn openToAppend(path: []const u8, clear: bool) !Io.File {
+    const fd = try std.posix.openat(Io.Dir.cwd().handle, path, .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .TRUNC = clear, .CLOEXEC = true }, 0o666);
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+/// 引数に書かれた手元のファイルのうち、読めないもの。URL の打ち間違いもここで分かる。
+fn missingFile(arena: Allocator, io: Io, opts: cli.AutoOptions) Allocator.Error!?cli.Report {
+    const targets: []const []const u8 = if (opts.urls.len > 0) opts.urls else if (opts.url.len > 0) &.{opts.url} else &.{};
+    for (targets) |target| {
+        if (cli.isHttpUrl(target)) continue;
+        const stat = Io.Dir.cwd().statFile(io, target, .{}) catch null;
+        if (stat != null and stat.?.kind == .file) continue;
+        return .{
+            .url = target,
+            .error_kind = .invalid_url,
+            .error_message = try arena.print("http か https の URL でも、手元のファイルでもありません: {s}", .{target}),
+        };
+    }
+    return null;
+}
+
+/// `--data` の本文。`@` で始まればファイルから読む。
+fn readPost(arena: Allocator, io: Io, data: []const u8) ![]const u8 {
+    const path = std.mem.cutPrefix(u8, data, "@") orelse return data;
+    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_post_bytes));
+}
+
+const max_post_bytes = 16 * 1024 * 1024;
+
 /// 途中まで書いたファイルを見せない。
 fn writeFile(arena: Allocator, io: Io, path: []const u8, text: []const u8) !void {
     const dir = Io.Dir.cwd();
@@ -172,7 +255,12 @@ const Run = struct {
     engine: *Engine,
 
     fn fetchOne(run: Run, arena: Allocator, opts: cli.AutoOptions) cli.Report {
-        defer if (opts.stdin) heap.release(nowMs(run.io));
+        defer if (opts.isBatch()) heap.release(nowMs(run.io));
+        if (!cli.isHttpUrl(opts.url)) return readLocal(arena, run.gpa, run.io, opts) catch |err| .{
+            .url = opts.url,
+            .error_kind = .internal,
+            .error_message = @errorName(err),
+        };
         var report = runAuto(arena, run.gpa, run.io, run.store, run.turns, run.engine, opts) catch |err| return .{
             .url = opts.url,
             .error_kind = .internal,
@@ -437,11 +525,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     };
     const reach: cache.Reach = if (opts.public_only) .public_only else .any;
     if (sns.refusal(url)) |refusal| return .{ .url = opts.url, .error_kind = cli.ErrorKind.fromFail(refusal.failKind()), .error_message = refusal.message() };
-    if (opts.select) |selector| if (!try isSelector(gpa, selector)) return .{
-        .url = opts.url,
-        .error_kind = .usage,
-        .error_message = try std.fmt.allocPrint(arena, "CSS セレクタとして読めません: {s}", .{selector}),
-    };
+    if (opts.select) |selector| if (!try isSelector(gpa, selector)) return badSelector(arena, opts.url, selector);
 
     if (store) |s| {
         const found: cache.Lookup = s.lookup(arena, url, cache_format, opts.max_age, reach, now) catch |err| switch (err) {
@@ -669,6 +753,70 @@ fn excerptOf(arena: Allocator, page: types.ExtractResult) Allocator.Error!?[]con
     return try arena.dupe(u8, query.truncate(if (text.len > 0) text else if (page.title.len > 0) page.title else return null, max_excerpt_chars));
 }
 
+/// 手元のファイルから本文を作る。通信もキャッシュも使わない。スクリプトは動かさないので、それが描く本文は入らない。
+fn readLocal(arena: Allocator, gpa: Allocator, io: Io, opts: cli.AutoOptions) !cli.Report {
+    const started = nowMs(io);
+    if (opts.select) |selector| if (!try isSelector(gpa, selector)) return badSelector(arena, opts.url, selector);
+    const body = Io.Dir.cwd().readFileAlloc(io, opts.url, gpa, .limited((pdf.ExtractOptions{}).max_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .url = opts.url, .error_kind = .invalid_url, .error_message = try arena.print("ファイルを読めません: {s}", .{@errorName(err)}) },
+    };
+    defer gpa.free(body);
+    const response: types.HttpResponse = .{ .status = 0, .final_url = "", .content_type = localType(opts.url, body), .headers_raw = "", .body = body, .elapsed_ms = 0 };
+    const found = extractResponse(gpa, response) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseFailed => return .{ .url = opts.url, .error_kind = .empty, .error_message = describe(.empty) },
+    };
+    const page = found.page(response);
+    defer {
+        extract.deinit(gpa, page.extract);
+        gpa.free(page.author);
+    }
+    var report: cli.Report = .{ .url = opts.url, .title = try arena.dupe(u8, page.extract.title), .elapsed_ms = elapsedSince(io, started) };
+    const defect = page.extract.defect;
+    if (page.extract.markdown.len == 0 or defect == .unsupported_type) {
+        const kind: types.FailKind = if (defect == .none) .empty else defect;
+        report.error_kind = cli.ErrorKind.fromFail(kind);
+        report.error_message = if (page.detail.len == 0) describe(kind) else try arena.print("{s}: {s}", .{ describe(kind), page.detail });
+        return report;
+    }
+    report.source = .live;
+    report.markdown = try arena.dupe(u8, page.extract.markdown);
+    // ほかの段で開き直すことはできない。短いことだけを知らせる。
+    if (defect != .none) {
+        report.error_kind = cli.ErrorKind.fromFail(defect);
+        report.error_message = "本文がほとんどありません。スクリプトが描く部分は、ファイルからは読めません";
+    }
+    if (opts.view == .links) report.links = try linksOf(arena, page);
+    report.metadata = try factsOf(arena, page, report.links);
+    if (opts.select) |selector| if (try selectFrom(arena, gpa, page, selector)) |markdown| {
+        if (markdown.len == 0) {
+            report.source = null;
+            report.markdown = "";
+            report.error_kind = .select_no_match;
+            report.error_message = try arena.print("--select に合う要素がありません: {s}", .{selector});
+            return report;
+        }
+        report.markdown = markdown;
+        report.selected = true;
+    };
+    if (opts.format == .html and page.is_html) report.html = try arena.dupe(u8, try utf8Html(arena, response));
+    return report;
+}
+
+/// 拡張子と中身から決めた種類。PDF と Office は、中身を見て `extractResponse` が見分ける。
+fn localType(path: []const u8, body: []const u8) []const u8 {
+    const extension = std.fs.path.extension(path);
+    for ([_][2][]const u8{
+        .{ ".html", "text/html" },      .{ ".htm", "text/html" },   .{ ".xhtml", "application/xhtml+xml" },
+        .{ ".md", "text/markdown" },    .{ ".txt", "text/plain" },  .{ ".markdown", "text/markdown" },
+        .{ ".json", "application/json" }, .{ ".csv", "text/csv" },
+    }) |known| if (std.ascii.eqlIgnoreCase(extension, known[0])) return known[1];
+    const head = std.mem.trimStart(u8, body[0..@min(body.len, 1024)], " \t\r\n\u{FEFF}");
+    if (std.mem.startsWith(u8, head, "<")) return "text/html";
+    return if (std.unicode.utf8ValidateSlice(body)) "text/plain" else "application/octet-stream";
+}
+
 fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata, reach: cache.Reach, now: i64) Allocator.Error!cache.PageData {
     return .{
         .title = try arena.dupe(u8, page.extract.title),
@@ -686,7 +834,7 @@ fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata,
 /// 一括取得は同じホストへの要求の間隔を空ける。1 件だけの取得は、429 の後の休みだけを守る。
 fn waitForTurn(turns: cache.CacheStore, io: Io, host: []const u8, opts: cli.AutoOptions, remaining_ms: u64) Allocator.Error!?u64 {
     // 自分のネットワークのサーバーに遠慮は要らない。
-    const interval: u32 = if (opts.stdin and (opts.public_only or !ssrf_proxy.isInternalHost(host))) cache.host_interval_ms else 0;
+    const interval: u32 = if (opts.isBatch() and (opts.public_only or !ssrf_proxy.isInternalHost(host))) cache.host_interval_ms else 0;
     return turns.reserveHost(host, unixMs(io), interval, remaining_ms / 2) catch |err| {
         warnCache(err);
         return 0;
@@ -803,6 +951,14 @@ fn utf8Html(arena: Allocator, response: types.HttpResponse) Allocator.Error![]co
     return lexbor.decodeToUtf8(arena, response.body, response.content_type) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.ParseFailed => response.body,
+    };
+}
+
+fn badSelector(arena: Allocator, url: []const u8, selector: []const u8) Allocator.Error!cli.Report {
+    return .{
+        .url = url,
+        .error_kind = .usage,
+        .error_message = try std.fmt.allocPrint(arena, "CSS セレクタとして読めません: {s}", .{selector}),
     };
 }
 
@@ -1063,7 +1219,7 @@ const Engine = struct {
         return switch (tier) {
             .http => {
                 // 公開 JSON から作る本文には、選ぶ要素もリンクもない。
-                if (!e.needsHtml()) if (try e.fetchSns(url, timeout_ms)) |found| return found;
+                if (!e.needsHtml() and e.opts.post == null) if (try e.fetchSns(url, timeout_ms)) |found| return found;
                 return e.fetchHttp(url, timeout_ms, passes.replay);
             },
             .js => unreachable, // 呼び出し側が `runScripts` を使う。
@@ -1132,7 +1288,7 @@ const Engine = struct {
     /// 応答が届かなければ null。宛先は頼まれたサイトではないので、利用者のヘッダと Cookie は渡さない。
     fn fetchEndpoint(e: *Engine, endpoint: sns.Endpoint, remaining_ms: i64) Allocator.Error!?types.HttpResponse {
         if (remaining_ms <= 0) return null;
-        return e.request(endpoint.url, @intCast(remaining_ms), .{ .post_json = endpoint.post_json, .extra_headers = endpoint.headers }) catch |err| {
+        return e.request(endpoint.url, @intCast(remaining_ms), .{ .post = if (endpoint.post_json) |json| .{ .body = json } else null, .extra_headers = endpoint.headers }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return null;
         };
@@ -1140,7 +1296,10 @@ const Engine = struct {
 
     fn fetchHttp(e: *Engine, url: []const u8, timeout_ms: u32, clearance: ?cache.ClearanceEntry) Allocator.Error!Fetched {
         const deadline = nowMs(e.io) + timeout_ms;
-        const response = e.requestAsUser(url, timeout_ms, clearance, .{ .prefer_markdown = e.opts.prefer_markdown and !e.needsHtml() }) catch |err| {
+        const response = e.requestAsUser(url, timeout_ms, clearance, .{
+            .prefer_markdown = e.opts.prefer_markdown and !e.needsHtml(),
+            .post = if (e.opts.post) |body| .{ .body = body, .content_type = if (isJsonText(e.gpa, body)) "application/json" else "application/x-www-form-urlencoded" } else null,
+        }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return .{ .failed = .{ .kind = http.failKind(err), .detail = @errorName(err) } };
         };
@@ -1470,8 +1629,8 @@ const Engine = struct {
             .observe_apis = mayUseApi(e.opts),
         };
         const shared: daemon.Request = .{ .url = url, .tier = tier, .public_only = e.opts.public_only, .options = options };
-        // `--stdin` は、自分で起動した 1 つの Chrome を使い回す。
-        if (!e.opts.no_daemon and !e.opts.stdin and daemon.canUseDaemon(shared)) {
+        // 一括取得は、自分で起動した 1 つの Chrome を使い回す。
+        if (!e.opts.no_daemon and !e.opts.isBatch() and daemon.canUseDaemon(shared)) {
             if (e.via_daemon(e.gpa, shared)) |result| return result else |err| switch (err) {
                 error.DaemonUnavailable => {},
                 else => |fetch_err| return fetch_err,
@@ -1480,6 +1639,12 @@ const Engine = struct {
         return e.browser.fetch(.{ .gpa = e.gpa, .io = e.io, .env = e.env, .public_only = e.opts.public_only }, tier, url, deadline, options);
     }
 };
+
+fn isJsonText(gpa: Allocator, text: []const u8) bool {
+    const start = std.mem.trimStart(u8, text, " \t\r\n");
+    if (start.len == 0 or (start[0] != '{' and start[0] != '[')) return false;
+    return std.json.validate(gpa, text) catch false;
+}
 
 /// 本文が見つかるとは限らない取得なので、次の段の時間を使わせない。
 const max_endpoint_ms = 2_000;
@@ -1580,7 +1745,7 @@ const Subrequests = struct {
         }
         const posting = std.mem.eql(u8, method, "POST");
         if (!posting and !std.mem.eql(u8, method, "GET")) return error.UnsupportedMethod;
-        const response = try s.request(url, .{ .accept_header = "*/*", .post_json = if (posting) body orelse "" else null });
+        const response = try s.request(url, .{ .accept_header = "*/*", .post = if (posting) .{ .body = body orelse "" } else null });
         defer http.freeResponse(s.engine.gpa, response);
         return .{
             .status = response.status,
@@ -1666,7 +1831,7 @@ const Proxies = struct {
 /// 最後に返したものから貸す。続けて取るワーカーは、つないだままの接続と TLS セッションを使える。
 const HttpClients = struct {
     lock: Io.Mutex = .init,
-    idle: [cli.batch_workers]http.HttpClient = undefined,
+    idle: [cli.max_concurrency]http.HttpClient = undefined,
     len: usize = 0,
 
     fn take(s: *HttpClients, io: Io, public_only: bool) ?http.HttpClient {
@@ -1835,7 +2000,12 @@ fn extractResponse(gpa: Allocator, response: types.HttpResponse) extract.Error!E
         .result = try extract.extract(gpa, response.body, .{ .url = response.final_url, .content_type = response.content_type }),
         .is_html = !extract.isJson(response.content_type),
     };
-    const text = if (kind == .text) std.mem.trim(u8, response.body, " \t\r\n") else "";
+    const decoded = if (kind == .text and extract.needsDecoding(response.body)) lexbor.decodeToUtf8(gpa, response.body, response.content_type) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseFailed => null,
+    } else null;
+    defer if (decoded) |text| gpa.free(text);
+    const text = if (kind == .text) std.mem.trim(u8, decoded orelse response.body, " \t\r\n") else "";
     const title = if (http.isMarkdown(response.content_type)) markdownTitle(text) else "";
     return .{ .result = try plainResult(gpa, title, text, if (kind == .binary) .unsupported_type else if (text.len == 0) .empty else .none) };
 }
@@ -2771,8 +2941,8 @@ test "前に開いた内部アドレスの接続が残っていても、そこ�
 test "HttpClients は置き場所が足りなければ、余りを片付ける" {
     var clients: HttpClients = .{};
     defer clients.deinit();
-    for (0..cli.batch_workers + 1) |_| clients.put(testing.io, try .init(testing.allocator, .{}));
-    try testing.expectEqual(cli.batch_workers, clients.len);
+    for (0..cli.max_concurrency + 1) |_| clients.put(testing.io, try .init(testing.allocator, .{}));
+    try testing.expectEqual(cli.max_concurrency, clients.len);
 }
 
 test "--wait-for はブラウザ段から始め、現れなければ timeout で失敗する" {
@@ -3105,6 +3275,79 @@ test "読めない --state-file は中身を出さずに断る" {
     const report = try stateFileReport(arena.allocator(), test_url, "broken.json", error.InvalidState);
     try testing.expectEqual(2, report.exitCode());
     try expectNoSecrets(report.error_message.?);
+}
+
+test "手元の HTML、Markdown、JSON から本文を作る" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    for ([_]struct { []const u8, []const u8, []const u8, ?cli.ErrorKind }{
+        .{ "a.html", article, "本文がここにあります。", null },
+        // 拡張子がなくても、中身で見分ける。
+        .{ "saved", "\n<!doctype html>" ++ article, "本文がここにあります。", null },
+        .{ "b.md", "# 見出し\n\n<b>そのまま</b>", "<b>そのまま</b>", null },
+        .{ "c.json", "{\"a\":1}", "```json", null },
+        .{ "short.html", "<p>短い文</p>", "短い文", .thin },
+        .{ "sjis.txt", "\x93\xfa\x96\x7b\x8c\xea", "日本語", null },
+        .{ "euc.txt", "\xc6\xfc\xcb\xdc\xb8\xec", "日本語", null },
+        .{ "latin.txt", "caf\xe9", "café", null },
+        .{ "damaged.txt", "日本語の文章\xff です", "日本語の文章", null },
+        .{ "bytes", "\x00\xff\xfe", "", .unsupported_type },
+        .{ "empty.html", "", "", .empty },
+    }) |case| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = case[0], .data = case[1] });
+        const path = try std.fs.path.join(arena, &.{ dir, case[0] });
+        const report = try readLocal(arena, testing.allocator, testing.io, .{ .url = path });
+        try testing.expectEqual(case[3], report.error_kind);
+        try testing.expect(std.mem.find(u8, report.markdown, case[2]) != null);
+        try testing.expectEqual(null, report.tier);
+    }
+    const page = try std.fs.path.join(arena, &.{ dir, "a.html" });
+    const picked = try readLocal(arena, testing.allocator, testing.io, .{ .url = page, .select = "h1" });
+    try testing.expect(picked.selected);
+    try testing.expectEqualStrings("# 見出し", std.mem.trim(u8, picked.markdown, "\n"));
+    try testing.expectEqual(null, try missingFile(arena, testing.io, .{ .url = page }));
+    // 1 件でも読めなければ、取りに行く前に分かる。
+    const typo = (try missingFile(arena, testing.io, .{ .url = "", .urls = &.{ test_url, page, "example.com" } })).?;
+    try testing.expectEqualStrings("example.com", typo.url);
+    try testing.expectEqual(2, typo.exitCode());
+    try testing.expect((try missingFile(arena, testing.io, .{ .url = dir })) != null);
+}
+
+test "済んだ URL の一覧は、書きかけの行を捨てて続きから書く" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try arena.print(".zig-cache/tmp/{s}/done", .{tmp.sub_path});
+    for ([_][2][]const u8{ .{ "", "https://a.test/1\nhttps://a.te" }, .{ "https://a.test/1", "https://a.test/2\n" }, .{ "https://a.test/2", "" } }) |step| {
+        var ledger: LedgerFile = try .open(arena, testing.io, path);
+        defer ledger.file.close(testing.io);
+        if (step[0].len > 0) try testing.expect(ledger.done.contains(step[0]));
+        try testing.expect(!ledger.done.contains("https://a.te"));
+        try ledger.file.writeStreamingAll(testing.io, step[1]);
+    }
+    try testing.expectEqualStrings("https://a.test/1\nhttps://a.test/2\n", try tmp.dir.readFileAlloc(testing.io, "done", arena, .limited(100)));
+}
+
+test "--data は、JSON とフォームを見分けて送る" {
+    var web: FakeWeb = undefined;
+    try web.start("127.0.0.1", &.{.{ "/search", "application/json", "{\"hits\":[\"見つけたもの\"]}" }});
+    defer web.stop();
+    var f: CommandFixture = .{};
+    defer f.deinit();
+    const url = try web.url(f.arena.allocator(), "/search");
+    for ([_][]const u8{ "{\"q\":1}", "q=1" }) |data| {
+        const report, _ = try f.run(.{ .url = url, .no_cache = true, .tier = .http, .post = data });
+        try testing.expect(std.mem.find(u8, report.markdown, "見つけたもの") != null);
+    }
+    try testing.expectEqual(2, std.mem.count(u8, web.log.items, "POST /search"));
+    try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Content-Type: application/json\r\n"));
+    try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Content-Type: application/x-www-form-urlencoded\r\n"));
 }
 
 /// パスごとに決めた応答を返すサイト。1 回の接続で 1 つだけ答える。
