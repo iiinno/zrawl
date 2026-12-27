@@ -31,7 +31,8 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - `zrawl map` lists the URLs of a site without a browser.
 
 - Well-formed pages are read without lexbor, and whole pages are searched 16
-  bytes at a time. A batch of saved pages takes about 70% less CPU time.
+  bytes at a time. Text is weighed once, and equal texts are found
+  without hashing them. The largest saved batch takes over 75% less CPU time.
 - A list of goods is found when the page calls it related goods or hides it, and
   sections such as "People who viewed this item" are left out of shop pages.
 - A price or a count that is the only one in the JSON-LD of a page is no longer
@@ -44,6 +45,9 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
   number of requests at once stays within `--concurrency`.
 - Figures in tables and the list on the page of a section are no longer lost to a
   short piece of prose beside them.
+- The picture of a card is left out when the title below it leads to the same place.
+- The later sections of a short page are no longer lost to its introduction, and a
+  list of goods that calls itself a product is read as a list.
 - Several URLs, local files and POST requests work, and a batch can be resumed
   with `--checkpoint`.
 - Login pages, consent walls and congestion notices are typed failures, and the
