@@ -104,6 +104,8 @@ fi
 # checkout <URL> <コミット> <置き場所>
 checkout() {
   git init -q "$3"
+  # Windows の git は、改行を書き換えることがある。
+  git -C "$3" config core.autocrlf false
   git -C "$3" fetch -q --depth 1 "$1" "$2"
   git -C "$3" checkout -q FETCH_HEAD
   [ "$(git -C "$3" rev-parse HEAD)" = "$2" ] || die "$1 のコミットが $2 と違う"
