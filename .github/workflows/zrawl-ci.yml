@@ -143,6 +143,10 @@ jobs:
           key: zig-deps-${{ matrix.platform }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('scripts/fetch-zig-deps.sh') }}
       - name: Prepare the C libraries
         run: ./scripts/fetch-zig-deps.sh
+      # macOS の loopback には 127.0.0.1 しかない。別のホストを装う試験に、もう 1 つ要る。
+      - name: Add a second loopback address
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.2
       # Windows は、テストの実行ファイルから PATH をたどって DLL を探す。
       - name: Test
         run: |

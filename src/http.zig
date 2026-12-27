@@ -399,7 +399,8 @@ pub const HttpClient = struct {
             elapsed_us += self.totalTimeUs();
         }
         for (0..max_idn_redirects) |_| {
-            if (code != c.E_COULDNT_RESOLVE_HOST) break;
+            // macOS と Windows の curl は自分で変換を試み、できないホストを URL の間違いとして返す。
+            if (code != c.E_COULDNT_RESOLVE_HOST and code != c.E_URL_MALFORMAT) break;
             const next = try self.idnRedirect() orelse break;
             self.gpa.free(url_z);
             url_z = next;

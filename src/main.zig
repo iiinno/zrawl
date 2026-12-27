@@ -4038,24 +4038,20 @@ const FakeWeb = struct {
         var read_buffer: [4096]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
         var writer = stream.writer(io, &.{});
-        var target: []const u8 = "";
+        const first = self.log.items.len;
+        // 要求を書き留め終えてから答える。先に答えると、試験が途中の記録を読むことがある。
         while (true) {
             const line = try reader.interface.takeDelimiterInclusive('\n');
             try self.log.appendSlice(testing.allocator, line);
-            if (target.len == 0) {
-                var words = std.mem.tokenizeScalar(u8, line, ' ');
-                _ = words.next();
-                const wanted = words.next() orelse return;
-                const page = for (self.pages) |page| {
-                    if (std.mem.eql(u8, page[0], wanted)) break page;
-                } else null;
-                target = if (page) |found| found[0] else "404";
-                if (page) |found| {
-                    try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ found[1], found[2].len, found[2] });
-                } else try writer.interface.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            }
-            if (std.mem.eql(u8, line, "\r\n")) return;
+            if (std.mem.eql(u8, line, "\r\n")) break;
         }
+        var words = std.mem.tokenizeScalar(u8, self.log.items[first..], ' ');
+        _ = words.next();
+        const wanted = words.next() orelse return;
+        for (self.pages) |page| if (std.mem.eql(u8, page[0], wanted)) {
+            return writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ page[1], page[2].len, page[2] });
+        };
+        try writer.interface.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 
     fn url(self: *const FakeWeb, arena: Allocator, path: []const u8) ![]const u8 {
