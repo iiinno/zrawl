@@ -187,12 +187,37 @@ pub const Element = extern struct {
         const id = comptime plain_tree.attrId(name) orelse @compileError("add this name to `attr_ids` in plain_tree.zig: " ++ name);
         // An element of `plain_tree.zig` belongs to no document of lexbor.
         if (self.node.owner_document == null) {
-            var at = self.first_attr;
-            while (at) |a| : (at = a.next) if (a.node.local_name == id) return a.value();
+            var at = self.plainAttrs();
+            while (at) |a| : (at = a.next) if (a.id == id) return a.value;
             return null;
         }
         return self.anyAttr(name);
     }
+
+    /// The attributes of an element that `plain_tree.zig` made.
+    pub fn plainAttrs(self: *Element) ?*PlainAttr {
+        std.debug.assert(self.node.owner_document == null);
+        return @ptrCast(@alignCast(self.first_attr));
+    }
+
+    pub fn attrs(self: *Element) Attrs {
+        return if (self.node.owner_document == null) .{ .plain = self.plainAttrs() } else .{ .full = self.first_attr };
+    }
+
+    pub const Attrs = struct {
+        plain: ?*PlainAttr = null,
+        full: ?*Attr = null,
+
+        pub fn next(self: *Attrs) ?struct { id: usize, value: []const u8 } {
+            if (self.plain) |a| {
+                self.plain = a.next;
+                return .{ .id = a.id, .value = a.value };
+            }
+            const a = self.full orelse return null;
+            self.full = a.next;
+            return .{ .id = a.node.local_name, .value = a.value() };
+        }
+    };
 
     /// Any name, but only on an element of lexbor.
     pub fn anyAttr(self: *Element, name: []const u8) ?[]const u8 {
@@ -217,12 +242,14 @@ pub const Attr = extern struct {
     pub fn value(self: *const Attr) []const u8 {
         return if (self.str) |s| s.slice() else "";
     }
+};
 
-    /// The name of an attribute that `plain_tree.zig` made: it has no table of
-    /// names to point to, so the two fields hold the slice.
-    pub fn plainName(self: *const Attr) []const u8 {
-        return @as([*]const u8, @ptrFromInt(self.upper_name))[0..self.qualified_name];
-    }
+/// A third of the size of lexbor's. `Element.first_attr` points to one in a tree of `plain_tree.zig`.
+pub const PlainAttr = struct {
+    id: usize,
+    name: []const u8,
+    value: []const u8,
+    next: ?*PlainAttr = null,
 };
 
 const Hash = opaque {};
@@ -253,6 +280,7 @@ pub const Document = struct {
     raw: *HtmlDocument,
     /// Holds the nodes when `plain_tree.zig` made them; `raw` is then just the root.
     plain: ?*std.heap.ArenaAllocator = null,
+    notes: plain_tree.Notes = .{},
 
     pub const Error = error{ OutOfMemory, ParseFailed };
 

@@ -708,6 +708,14 @@ const Open = struct { node: *Node, name: []const u8, kind: Kind, in_svg: bool = 
 
 const max_open = 512;
 
+/// What a tree may hold, to save the walks that look for it.
+pub const Notes = struct {
+    /// A text that is long enough for a script or a style sheet and has a brace.
+    may_have_programs: bool = true,
+    /// An id such as `S:0`, which React gives to the parts that it streams.
+    may_have_segments: bool = true,
+};
+
 /// An element of the list that lexbor calls the active formatting elements: it opens again
 /// where something else has closed it. Without an element, a border that hides those before it.
 const Format = struct { element: ?*Element = null, name: []const u8 = "", kind: Kind = .{ .id = 0 }, tag: []const u8 = "" };
@@ -716,9 +724,11 @@ const max_formats = 128;
 
 /// The tree with its nodes in `arena`, or null when the page needs lexbor.
 /// `skipped` says which scripts, styles and SVGs to leave empty (`extract.RawTexts`).
-pub fn parse(arena: Allocator, html: []const u8, comptime skipped: type) error{OutOfMemory}!?*Node {
-    if (scan.findByte(html, 0, 0) != null) return null;
-    var builder: Builder = .{ .arena = arena, .html = html, .document = undefined, .has_returns = scan.findByte(html, 0, '\r') != null };
+/// `notes` says afterwards what is in the tree.
+pub fn parse(arena: Allocator, html: []const u8, marks: scan.Marks, notes: *Notes, comptime skipped: type) error{OutOfMemory}!?*Node {
+    if (marks.has_nul) return null;
+    var builder: Builder = .{ .arena = arena, .html = html, .document = undefined, .has_returns = marks.has_returns, .notes = notes };
+    notes.* = .{ .may_have_programs = false, .may_have_segments = false };
     const document = try arena.create(Node);
     document.* = emptyNode(.document, 0x03);
     builder.document = document;
@@ -751,6 +761,7 @@ const Builder = struct {
     at: usize = 0,
     /// Whether there are line ends of `\r\n` or `\r`.
     has_returns: bool,
+    notes: *Notes,
     /// Room for the next nodes.
     room: []align(8) u8 = &.{},
     document: *Node,
@@ -906,9 +917,11 @@ const Builder = struct {
 
     fn addText(self: *Builder, parent: *Node, value: []const u8) Error!void {
         if (value.len == 0) return;
+        if (value.len >= 40 and !self.notes.may_have_programs and scan.findByte(value, 0, '{') != null) self.notes.may_have_programs = true;
         // An end tag that closes nothing does not divide the text around it.
         if (parent.last_child) |last| if (last.type == .text) {
             const before: *lxb.CharacterData = @ptrCast(last);
+            self.notes.may_have_programs = true;
             before.data = string(try std.mem.concat(self.arena, u8, &.{ before.data.slice(), value }));
             return;
         };
@@ -1063,28 +1076,21 @@ const Builder = struct {
         const linked = if (in_svg) std.mem.cutPrefix(u8, written, "xlink:") else null;
         const name = linked orelse written;
         const id = attr_ids.get(name) orelse return;
+        if (id == lxb.attr_id and std.mem.startsWith(u8, value, "S:")) self.notes.may_have_segments = true;
         // The first one of a name counts.
-        var at = element.first_attr;
-        while (at) |a| : (at = a.next) if (linked == null and a.node.local_name == id) return;
-        const Stored = extern struct { attr: lxb.Attr, value: lxb.Str };
-        const stored = try self.make(Stored);
-        stored.attr = std.mem.zeroes(lxb.Attr);
-        stored.value = string(value);
-        const attr = &stored.attr;
-        attr.node = emptyNode(.attribute, id);
-        attr.upper_name = @intFromPtr(name.ptr);
-        attr.qualified_name = name.len;
-        attr.str = &stored.value;
-        attr.owner = element;
-        attr.prev = element.last_attr;
-        if (element.last_attr) |last| last.next = attr else element.first_attr = attr;
-        element.last_attr = attr;
+        var at = element.plainAttrs();
+        while (at) |a| : (at = a.next) if (linked == null and a.id == id) return;
+        const attr = try self.make(lxb.PlainAttr);
+        attr.* = .{ .id = id, .name = name, .value = value };
+        const last: ?*lxb.PlainAttr = @ptrCast(@alignCast(element.last_attr));
+        if (last) |before| before.next = attr else element.first_attr = @ptrCast(attr);
+        element.last_attr = @ptrCast(attr);
     }
 
     /// The `<html>` or `<body>` that comes late only adds what the one that is open does not have.
     fn addLate(self: *Builder, node: *Node, tag: Tag) Error!void {
-        var at = tag.element.first_attr;
-        while (at) |a| : (at = a.next) try self.addAttr(@ptrCast(node), a.plainName(), a.value(), false);
+        var at = tag.element.plainAttrs();
+        while (at) |a| : (at = a.next) try self.addAttr(@ptrCast(node), a.name, a.value, false);
     }
 
     fn insert(self: *Builder, tag: Tag) Error!void {
@@ -1517,8 +1523,8 @@ const Builder = struct {
         const copy = try self.make(Element);
         copy.* = std.mem.zeroes(Element);
         copy.node = emptyNode(.element, element.node.local_name);
-        var at = element.first_attr;
-        while (at) |a| : (at = a.next) try self.addAttr(copy, a.plainName(), a.value(), false);
+        var at = element.plainAttrs();
+        while (at) |a| : (at = a.next) try self.addAttr(copy, a.name, a.value, false);
         return copy;
     }
 

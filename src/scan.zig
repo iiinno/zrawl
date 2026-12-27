@@ -116,34 +116,68 @@ fn rarest(needle: []const u8) [2]usize {
     return .{ one, other };
 }
 
-/// Whether the text is UTF-8 and has no escape byte. The standard library checks
-/// byte by byte from the first letter outside ASCII to the end of the text.
-pub fn isPlainUtf8(text: []const u8) bool {
-    const high: Block = @splat(0x80);
-    const escape: Block = @splat(0x1b);
+/// What the parser and the decoder want to know about the whole of a page, from one run over it.
+pub const Marks = struct {
+    /// UTF-8 without an escape byte.
+    is_plain_utf8: bool = false,
+    has_nul: bool = true,
+    has_returns: bool = true,
+    /// `$R` may be the start of a call that React streams with a page.
+    has_dollar_r: bool = true,
+};
+
+/// The other marks are only right for plain UTF-8. The standard library checks byte by byte from the
+/// first letter outside ASCII to the end of the text.
+pub fn marksOf(text: []const u8) Marks {
+    var marks: Marks = .{ .has_nul = false, .has_returns = false, .has_dollar_r = false };
     var i: usize = 0;
     while (true) {
         while (i + lanes <= text.len) : (i += lanes) {
             const block: Block = text[i..][0..lanes].*;
-            if (@reduce(.Or, block == escape)) return false;
-            const outside: Mask = @bitCast(block >= high);
+            // Nothing of interest is above `$` except what is outside ASCII.
+            const outside: Mask = @bitCast(block >= @as(Block, @splat(0x80)));
+            const ascii = if (outside == 0) lanes else @ctz(outside);
+            const notable: Mask = @as(Mask, @bitCast(block == @as(Block, @splat('$')))) | @as(Mask, @bitCast(block < @as(Block, @splat(0x20))));
+            if (notable != 0) {
+                if (@reduce(.Or, block == @as(Block, @splat(0x1b)))) return .{};
+                marks.has_nul = marks.has_nul or @reduce(.Min, block) == 0;
+                marks.has_returns = marks.has_returns or @reduce(.Or, block == @as(Block, @splat('\r')));
+                if (!marks.has_dollar_r) {
+                    var dollars: Mask = @bitCast(block == @as(Block, @splat('$')));
+                    while (dollars != 0) : (dollars &= dollars - 1) {
+                        const next = i + @ctz(dollars) + 1;
+                        if (next < text.len and text[next] == 'R') marks.has_dollar_r = true;
+                    }
+                }
+            }
             if (outside == 0) continue;
-            i += @ctz(outside);
+            i += ascii;
             break;
-        } else while (i < text.len and text[i] < 0x80) : (i += 1) if (text[i] == 0x1b) return false;
+        } else while (i < text.len and text[i] < 0x80) : (i += 1) switch (text[i]) {
+            0x1b => return .{},
+            0 => marks.has_nul = true,
+            '\r' => marks.has_returns = true,
+            '$' => if (i + 1 < text.len and text[i + 1] == 'R') {
+                marks.has_dollar_r = true;
+            },
+            else => {},
+        };
         // A run of letters outside ASCII.
         while (i < text.len and text[i] >= 0x80) {
-            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return false;
-            if (i + len > text.len) return false;
+            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return .{};
+            if (i + len > text.len) return .{};
             if (len == 3) {
                 const second = text[i + 1];
                 const low: u8 = if (text[i] == 0xE0) 0xA0 else 0x80;
                 const top: u8 = if (text[i] == 0xED) 0x9F else 0xBF;
-                if (second < low or second > top or text[i + 2] & 0xC0 != 0x80) return false;
-            } else if (!std.unicode.utf8ValidateSlice(text[i..][0..len])) return false;
+                if (second < low or second > top or text[i + 2] & 0xC0 != 0x80) return .{};
+            } else if (!std.unicode.utf8ValidateSlice(text[i..][0..len])) return .{};
             i += len;
         }
-        if (i == text.len) return true;
+        if (i == text.len) {
+            marks.is_plain_utf8 = true;
+            return marks;
+        }
     }
 }
 
@@ -158,36 +192,44 @@ pub fn weight(text: []const u8) usize {
 }
 
 fn weigh(text: []const u8, comptime doubled: bool) usize {
+    const signs: @Vector(lanes, i8) = @splat(0x20);
+    const one: Block = @splat(1);
+    const none: Block = @splat(0);
     var sum: usize = 0;
     var i: usize = 0;
-    while (i < text.len) : (i += lanes) {
-        const left = text.len - i;
-        var block: Block = undefined;
-        if (left >= lanes) block = text[i..][0..lanes].* else {
-            // White space counts nothing.
-            var rest: [lanes]u8 = @splat(' ');
-            for (text[i..], rest[0..left]) |c, *r| r.* = c;
-            block = rest;
-        }
+    var has_kana = false;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const block: Block = text[i..][0..lanes].*;
         const signed: @Vector(lanes, i8) = @bitCast(block);
-        const spaces: @Vector(lanes, i8) = @splat(0x20);
-        const zero: @Vector(lanes, i8) = @splat(0);
-        const leads: @Vector(lanes, i8) = @splat(@bitCast(@as(u8, 0xC0)));
-        const ascii: Mask = @bitCast(signed > spaces);
-        const high: Mask = @bitCast(signed < zero);
-        sum += @popCount(ascii);
-        if (high == 0) continue;
-        sum += @popCount(high & @as(Mask, @bitCast(signed >= leads)));
-        if (!doubled) continue;
-        const wide: Block = @splat(0xE3);
-        sum += @popCount(@as(Mask, @bitCast(block >= wide)));
-        var kana: Mask = @bitCast(block == wide);
-        while (kana != 0) : (kana &= kana - 1) {
-            if (std.mem.startsWith(u8, text[i + @ctz(kana) ..], "\u{3000}")) sum -= 2;
+        var values = @select(u8, signed > signs, one, none);
+        if (@reduce(.Or, block >= @as(Block, @splat(0x80)))) {
+            // The bytes that go on with a letter are below 0xC0.
+            values += @select(u8, block >= @as(Block, @splat(0xC0)), one, none);
+            if (doubled) {
+                values += @select(u8, block >= @as(Block, @splat(0xE3)), one, none);
+                has_kana = has_kana or @reduce(.Or, block == @as(Block, @splat(0xE3)));
+            }
         }
+        sum += @reduce(.Add, values);
+    }
+    for (text[i..]) |c| {
+        sum += if (doubled) weights[c] else @min(weights[c], 1);
+        has_kana = has_kana or c == 0xE3;
+    }
+    if (doubled and has_kana) {
+        var at: usize = 0;
+        while (findPos(text, at, "\u{3000}")) |space| : (at = space + 3) sum -= 2;
     }
     return sum;
 }
+
+const weights: [256]u8 = table: {
+    var table: [256]u8 = @splat(0);
+    for (0x21..0x80) |c| table[c] = 1;
+    for (0xC0..0xE3) |c| table[c] = 1;
+    for (0xE3..0x100) |c| table[c] = 2;
+    break :table table;
+};
 
 test "the same answers as the standard library" {
     var random: std.Random.DefaultPrng = .init(1);
@@ -211,7 +253,7 @@ test "the same answers as the standard library" {
 test "UTF-8 without an escape byte, as the standard library sees it" {
     var random: std.Random.DefaultPrng = .init(2);
     const r = random.random();
-    const pieces = [_][]const u8{ "a", "plain words here ", "é", "日本", "😀", "\xE0\x80\x80", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\x80", "\xE3\x81", "\xC0\x80", "\x1b" };
+    const pieces = [_][]const u8{ "a", "plain words here ", "é", "日本", "😀", "\xE0\x80\x80", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\x80", "\xE3\x81", "\xC0\x80", "\x1b", "\x00", "\r", "$", "R" };
     var buffer: [200]u8 = undefined;
     for (0..20_000) |_| {
         var text: std.ArrayList(u8) = .initBuffer(&buffer);
@@ -219,8 +261,12 @@ test "UTF-8 without an escape byte, as the standard library sees it" {
             const usual = r.uintLessThan(u8, 12) != 0;
             text.appendSliceAssumeCapacity(pieces[if (usual) r.uintLessThan(usize, 5) else r.uintLessThan(usize, pieces.len)]);
         }
-        const plain = std.unicode.utf8ValidateSlice(text.items) and std.mem.findScalar(u8, text.items, 0x1b) == null;
-        try std.testing.expectEqual(plain, isPlainUtf8(text.items));
+        const marks = marksOf(text.items);
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(text.items) and std.mem.findScalar(u8, text.items, 0x1b) == null, marks.is_plain_utf8);
+        if (!marks.is_plain_utf8) continue;
+        try std.testing.expectEqual(std.mem.findScalar(u8, text.items, 0) != null, marks.has_nul);
+        try std.testing.expectEqual(std.mem.findScalar(u8, text.items, '\r') != null, marks.has_returns);
+        try std.testing.expectEqual(std.mem.find(u8, text.items, "$R") != null, marks.has_dollar_r);
     }
 }
 

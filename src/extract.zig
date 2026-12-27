@@ -54,9 +54,11 @@ pub fn extract(gpa: Allocator, html: []const u8, options: Options) Error!types.E
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const source = if (needsDecoding(html)) try lxb.decodeToUtf8(arena, html, options.content_type) else html;
+    var marks = scan.marksOf(html);
+    const source = if (!marks.is_plain_utf8 and needsDecoding(html)) try lxb.decodeToUtf8(arena, html, options.content_type) else html;
+    if (!marks.is_plain_utf8) marks = scan.marksOf(source);
     var data: PageData = .{};
-    const dom = try renderPage(gpa, arena, source, options, &data);
+    const dom = try renderPage(gpa, arena, source, marks, options, &data);
     errdefer if (options.metadata_out) |out| if (out.*) |m| {
         m.deinit();
         out.* = null;
@@ -231,7 +233,7 @@ fn takeLonger(arena: Allocator, scratch: *std.heap.ArenaAllocator, html: []const
     var ignored: PageData = .{};
     var decoded_options = options;
     decoded_options.metadata_out = null;
-    const candidate = try renderPage(scratch.allocator(), scratch.allocator(), html, decoded_options, &ignored);
+    const candidate = try renderPage(scratch.allocator(), scratch.allocator(), html, scan.marksOf(html), decoded_options, &ignored);
     if (candidate.size.weight * 2 <= best.size.weight * 3) return false;
     best.* = candidate;
     best.title = try arena.dupe(u8, candidate.title);
@@ -254,7 +256,7 @@ fn nextDataOf(arena: Allocator, html: []const u8) Error!?[]const u8 {
 }
 
 pub fn needsDecoding(html: []const u8) bool {
-    if (scan.isPlainUtf8(html)) return false;
+    if (scan.marksOf(html).is_plain_utf8) return false;
     // ISO-2022-JP is made of ASCII bytes only; its escape sequences give it away.
     return !std.unicode.utf8ValidateSlice(html) or scan.find(html, "\x1b$") != null;
 }
@@ -279,9 +281,9 @@ const Rendered = struct {
     is_whole: bool = false,
 };
 
-fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Options, data: *PageData) Error!Rendered {
+fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Marks, options: Options, data: *PageData) Error!Rendered {
     const url = options.url;
-    const doc = try parseLean(html);
+    const doc = try parseMarked(html, marks);
     defer doc.deinit();
     const collected_meta: ?metadata.Metadata = if (options.metadata_out) |out| meta: {
         const m = try metadata.extractFromDoc(gpa, doc, url);
@@ -292,8 +294,8 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Optio
         m.deinit();
         out.* = null;
     };
-    try placeStreamedSegments(arena, doc, html);
-    dropPrograms(doc);
+    if (doc.notes.may_have_segments or marks.has_dollar_r and hasStreamCall(html)) try placeStreamedSegments(arena, doc, html);
+    if (doc.notes.may_have_programs) dropPrograms(doc);
 
     var page: Page = .init(arena, doc, data);
     page.kind = if (collected_meta) |m| m.page_type else metadata.classify(metadata.collect(doc, url));
@@ -416,17 +418,21 @@ extern "c" fn lxb_html_document_parse_chunk_end(document: *anyopaque) lxb.Status
 /// Parse the page with non-data scripts, style sheets, and inline SVGs empty.
 /// JSON-LD and MathJax formulas are kept because they are read from the tree.
 pub fn parseLean(html: []const u8) Error!lxb.Document {
-    return try parsePlain(html) orelse parseAny(html);
+    return parseMarked(html, scan.marksOf(html));
+}
+
+fn parseMarked(html: []const u8, marks: scan.Marks) Error!lxb.Document {
+    return try parsePlain(html, marks) orelse parseAny(html);
 }
 
 /// Null when the page needs the full rules of HTML.
-fn parsePlain(html: []const u8) Error!?lxb.Document {
+fn parsePlain(html: []const u8, marks: scan.Marks) Error!?lxb.Document {
     const gpa = std.heap.c_allocator;
     const arena = try gpa.create(std.heap.ArenaAllocator);
     arena.* = .init(gpa);
     var doc: lxb.Document = .{ .raw = undefined, .plain = arena };
     errdefer doc.deinit();
-    const root = try plain_tree.parse(arena.allocator(), html, RawTexts) orelse {
+    const root = try plain_tree.parse(arena.allocator(), html, marks, &doc.notes, RawTexts) orelse {
         doc.deinit();
         return null;
     };
@@ -438,7 +444,7 @@ fn parsePlain(html: []const u8) Error!?lxb.Document {
 const Likeness = enum { no_plain, same, different };
 
 fn sameTrees(html: []const u8) Error!Likeness {
-    const plain = try parsePlain(html) orelse return .no_plain;
+    const plain = try parsePlain(html, scan.marksOf(html)) orelse return .no_plain;
     defer plain.deinit();
     const full = try parseAny(html);
     defer full.deinit();
@@ -453,7 +459,7 @@ fn isSameTree(plain: *Node, full: *Node) bool {
         const name = (lxb_dom_element_local_name(other, &length) orelse return false)[0..length];
         const custom = 1 << 63;
         if (if (plain.local_name >= custom) plain.local_name != std.hash.Wyhash.hash(0, name) | custom else plain.local_name != full.local_name) return false;
-        var a = element.first_attr;
+        var a = element.plainAttrs();
         var b = other.first_attr;
         while (true) : ({
             a = a.?.next;
@@ -464,10 +470,10 @@ fn isSameTree(plain: *Node, full: *Node) bool {
             const twin = b orelse return false;
             const id = twin.node.local_name;
             for ([_]usize{ lxb.attr_class, lxb.attr_id, lxb.attr_href, lxb.attr_alt, lxb.attr_style }) |fixed| {
-                if ((attr.node.local_name == fixed) != (id == fixed)) return false;
+                if ((attr.id == fixed) != (id == fixed)) return false;
             }
-            if (!std.mem.eql(u8, attr.value(), twin.value())) return false;
-            if (!std.mem.eql(u8, attr.plainName(), localName(twin))) return false;
+            if (!std.mem.eql(u8, attr.value, twin.value())) return false;
+            if (!std.mem.eql(u8, attr.name, localName(twin))) return false;
         }
         if (b != null) return false;
     } else if (!std.mem.eql(u8, plain.data(), full.data())) return false;
@@ -650,8 +656,6 @@ fn hasStreamCall(html: []const u8) bool {
 /// end of the document and moves it into place with `$RC("B:0","S:0")` or
 /// `$RS("S:1","P:1")`. Make the same moves on the parsed tree.
 fn placeStreamedSegments(arena: Allocator, doc: lxb.Document, html: []const u8) Error!void {
-    if (!hasStreamCall(html) and scan.find(html, "id=\"S:") == null) return;
-
     var ids: std.StringHashMapUnmanaged(*Node) = .empty;
     var walk: Walk = .init(doc.root());
     while (walk.next()) |node| {
@@ -1215,10 +1219,10 @@ const Page = struct {
         const is_page = tag == .html or tag == .body;
         var stat: Stat = .{ .is_content = tag == .main or tag == .article };
         var callout = false;
-        var attr = element.first_attr;
-        while (attr) |a| : (attr = a.next) {
-            const id = a.node.local_name;
-            const value = a.value();
+        var attrs = element.attrs();
+        while (attrs.next()) |a| {
+            const id = a.id;
+            const value = a.value;
             if (id == self.ids.itemprop) {
                 if (std.mem.eql(u8, value, "articleBody")) self.is_article = true;
             } else if (id == self.ids.itemtype) {
@@ -2333,23 +2337,27 @@ pub fn measure(markdown: []const u8) Size {
 fn addLetters(size: *Size, text: []const u8) void {
     const lanes = 16;
     const Block = @Vector(lanes, u8);
+    const one: Block = @splat(1);
+    const none: Block = @splat(0);
     var i: usize = 0;
-    while (i < text.len) : (i += lanes) {
-        var rest: [lanes]u8 = @splat(' ');
-        const left = text.len - i;
-        if (left >= lanes) rest = text[i..][0..lanes].* else for (text[i..], rest[0..left]) |c, *r| {
-            r.* = c;
-        }
-        const block: Block = rest;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const block: Block = text[i..][0..lanes].*;
         const signed: @Vector(lanes, i8) = @bitCast(block);
-        var counted: u16 = @bitCast(signed > @as(@Vector(lanes, i8), @splat(0x20)));
-        inline for ("#*|`>[]!~\\") |mark| counted &= ~@as(u16, @bitCast(block == @as(Block, @splat(mark))));
-        const leads: u16 = @bitCast(block >= @as(Block, @splat(0xC0)));
-        const wide: u16 = @bitCast(block >= @as(Block, @splat(0xE3)));
-        size.chars += @popCount(counted | leads);
-        size.weight += @as(usize, @popCount(counted | leads)) + @popCount(wide);
+        var chars = @select(u8, signed > @as(@Vector(lanes, i8), @splat(0x20)), one, none);
+        inline for (marks_of_markdown) |mark| chars = @select(u8, block == @as(Block, @splat(mark)), none, chars);
+        chars += @select(u8, block >= @as(Block, @splat(0xC0)), one, none);
+        const count: usize = @reduce(.Add, chars);
+        size.chars += count;
+        size.weight += count + @reduce(.Add, @select(u8, block >= @as(Block, @splat(0xE3)), one, none));
+    }
+    for (text[i..]) |c| {
+        if (c <= 0x20 or c >= 0x80 and c < 0xC0 or std.mem.findScalar(u8, marks_of_markdown, c) != null) continue;
+        size.chars += 1;
+        size.weight += if (c >= 0xE3) 2 else 1;
     }
 }
+
+const marks_of_markdown = "#*|`>[]!~\\";
 
 // ---------------------------------------------------------------------------
 // Markdown

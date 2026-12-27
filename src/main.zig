@@ -364,8 +364,8 @@ const heap = struct {
     /// 値を決めると、しきい値は動かなくなる。ほかのスレッドを作る前に呼ぶ。
     fn setUp() void {
         if (!is_glibc) return;
-        _ = mallopt(mmap_threshold, 1024 * 1024);
-        _ = mallopt(trim_threshold, 1024 * 1024);
+        _ = mallopt(mmap_threshold, 4 * 1024 * 1024);
+        _ = mallopt(trim_threshold, 4 * 1024 * 1024);
     }
 
     var released_ms: std.atomic.Value(i64) = .init(0);
