@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Reject leftover merge conflict markers
@@ -42,7 +42,7 @@ jobs:
     # 依存のキャッシュがないときは BoringSSL と curl のビルドから始まる。
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # setup-zig は版が読めないと黙って最新版を入れるので、ここで確かめる。依存のキャッシュのキーにも使う。
@@ -61,7 +61,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             binutils build-essential bzip2 ca-certificates cmake curl git \
             ninja-build openssl patch perl unzip
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/zrawl-zig-deps
           key: zig-deps-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('scripts/fetch-zig-deps.sh') }}

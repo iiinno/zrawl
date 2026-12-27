@@ -1,9 +1,15 @@
 # Zrawl
 
+![Zrawl: Give it a URL, get the text back](docs/assets/zrawl-readme-en.png)
+
+[日本語](README.ja.md)
+
 Zrawl turns a URL into Markdown, plain text or JSON. It is one Linux command-line program written in Zig. Most pages need no browser and take a few megabytes of memory.
 
+> [ZigXNG](https://github.com/iiinno/zigxng) finds the pages. Zrawl reads them.
+
 - **It reads what you give it.** Web pages, PDF, Word, Excel and PowerPoint files, X and Bluesky posts, Reddit threads, YouTube and Stack Exchange pages work without a login, an API key or another tool.
-- **It starts Chrome only when it has to.** In our 40-page test, Chrome ran for 4 pages. The median page took 0.40 seconds and 5.5 MiB.
+- **It starts Chrome only when it has to.** In our 40-page test, Chrome ran for 3 pages. The median page took 0.47 seconds and 5.2 MiB.
 - **It does not report a failure as a success.** A challenge page or an empty body comes back as a typed failure such as `blocked` or `thin`.
 - **It returns only what you need.** `--query`, `--outline`, `--section` and `--select` cut a page down before it reaches a person or an AI agent.
 
@@ -21,12 +27,12 @@ Zrawl tries five steps in order and stops at the first one that returns the whol
 
 ## Results
 
-Measured on 2026-12-26 on one Linux x86_64 machine. Memory is the peak of the whole process group, Chrome included. [docs/STATUS.md](docs/STATUS.md) has the conditions, the full tables and the goals that were missed.
+Measured on 2026-12-27 on one Linux x86_64 machine. Memory is the peak of the whole process group, Chrome included. [docs/STATUS.md](docs/STATUS.md) has the conditions, the full tables and the goals that were missed.
 
 | Test | Result |
 |---|---|
-| 40 everyday pages, one at a time | 38 of 40 read, 2 typed failures, 0 false successes. Chrome ran for 4 pages. Highest peak 354.8 MiB |
-| 100 URLs in one `--stdin` run | 96 read, 4 typed failures, 0 false successes. 42.0 seconds. Peak 418.6 MiB |
+| 40 everyday pages, one at a time | 38 of 40 read, 2 typed failures, 0 false successes. Chrome ran for 3 pages. Highest peak 453.6 MiB |
+| 100 URLs in one `--stdin` run | 96 read, 4 typed failures, 0 false successes. 50.6 seconds. Peak 436.0 MiB |
 | 35 real PDF files | 34 read, 0 false successes |
 
 Main-content extraction, scored on two third-party data sets:
@@ -34,8 +40,8 @@ Main-content extraction, scored on two third-party data sets:
 | Data set | Pages | Zrawl F1 | Best other result we compared |
 |---|---:|---:|---|
 | article-extraction-benchmark | 181 | 0.9778 | 0.9739 (rs_trafilatura) |
-| WCXB, test split | 511 | 0.8973, 0 false successes | 0.893 (rs-trafilatura) |
-| WCXB, dev split | 1,497 | 0.8793, 20 false successes | 0.859 (rs-trafilatura) |
+| WCXB, test split | 511 | 0.8974, 0 false successes | 0.893 (rs-trafilatura) |
+| WCXB, dev split | 1,497 | 0.8794, 20 false successes | 0.859 (rs-trafilatura) |
 
 The rs-trafilatura values for WCXB come from the data set's README. We did not measure them again. The scripts and the URL lists of these tests are not in this repository.
 
@@ -44,7 +50,7 @@ The rs-trafilatura values for WCXB come from the data set's README. We did not m
 Zrawl builds and runs on Linux x86_64 only. There is no prebuilt binary yet. You need:
 
 - Zig 0.17.1 at `~/.local/bin/zig`, or its path in `ZIG_BIN`
-- `git`, `curl`, `cmake`, `make`, `cc`, `ninja`, `perl`, `patch`, `unzip`, `bzip2`, `openssl`, `flock` and `nm`
+- `git`, `curl`, `cmake`, `make`, `cc`, `ninja`, `perl`, `patch`, `unzip`, `bzip2`, `openssl`, `flock`, `nm` and `objcopy`
 - Chrome, Chromium or Brave, for the pages that need a browser
 
 ```sh
@@ -92,7 +98,14 @@ zrawl daemon stop
 | 5 | The page needs a login |
 | 6 | Little or no text, or nothing matched `--section`, `--tables` or `--select` |
 
-A failure in `--json` also has `retryable`, and `body_excerpt` with the first 300 characters of what the site answered. For web search, the intended companion is RustXNG. Pass its result URLs to `zrawl auto --stdin`.
+A failure in `--json` also has `retryable`, and `body_excerpt` with the first 300 characters of what the site answered.
+
+To search the web first, use [ZigXNG](https://github.com/iiinno/zigxng) and pass its results on:
+
+```sh
+zigxng search "sqlite wal checkpoint" --max-results 4 --urls-only \
+  | zrawl auto --stdin --public-only --query "checkpoint"
+```
 
 ## Options
 
@@ -171,7 +184,7 @@ These readers do not receive your `--header`, `--cookie` and `--state-file` valu
 
 | Goal | Measured |
 |---|---|
-| 95% of the pages that need no Chrome finish within 2.5 seconds | 3.53 seconds. An X post and a Reddit thread with 22,710 comments took longer |
+| 95% of the pages that need no Chrome finish within 2.5 seconds | 2.63 seconds. An X post and a Reddit thread with 22,710 comments took longer |
 | At most 6 of 20 hard sites need Chrome on the first visit | 7. On the second visit it was 3 |
 | No false success in WCXB | 20 of 1,497 pages in the dev split, 0 of 511 in the test split |
 
