@@ -2,8 +2,12 @@
 //! byte by byte; it took a third of the CPU time of a batch.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-const lanes = 16; // The portable build has SSE2 only.
+/// The portable build has SSE2 only, one for x86-64-v3 has AVX2.
+pub const lanes = if (builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .avx2)) 32 else 16;
+/// Most texts of a page are short: what is left after the wide blocks goes in one of 16 bytes where it can.
+const widths = if (lanes == 16) [_]usize{16} else [_]usize{ lanes, 16 };
 const Block = @Vector(lanes, u8);
 const Mask = @Int(.unsigned, lanes);
 
@@ -21,18 +25,18 @@ pub fn findPos(haystack: []const u8, from: usize, needle: []const u8) ?usize {
     const last = needle.len - 1;
     const starts = haystack.len - last;
     const one, const other = if (starts - from >= 8 * lanes) rarest(needle) else .{ 0, last };
-    const one_byte: Block = @splat(needle[one]);
-    const other_byte: Block = @splat(needle[other]);
     var i = from;
-    while (i + lanes <= starts) : (i += lanes) {
-        const ones: Block = haystack[i + one ..][0..lanes].*;
-        const others: Block = haystack[i + other ..][0..lanes].*;
-        var hits: Mask = @as(Mask, @bitCast(ones == one_byte)) & @as(Mask, @bitCast(others == other_byte));
+    inline for (widths) |width| while (i + width <= starts) : (i += width) {
+        const ones: @Vector(width, u8) = haystack[i + one ..][0..width].*;
+        const others: @Vector(width, u8) = haystack[i + other ..][0..width].*;
+        const is_one = ones == @as(@Vector(width, u8), @splat(needle[one]));
+        const is_other = others == @as(@Vector(width, u8), @splat(needle[other]));
+        var hits: @Int(.unsigned, width) = @bitCast(is_one & is_other);
         while (hits != 0) : (hits &= hits - 1) {
             const at = i + @ctz(hits);
             if (std.mem.eql(u8, haystack[at..][0..needle.len], needle)) return at;
         }
-    }
+    };
     while (i < starts) : (i += 1) {
         if (haystack[i] == needle[0] and std.mem.eql(u8, haystack[i + 1 ..][0..last], needle[1..])) return i;
     }
@@ -75,13 +79,14 @@ pub const Found = struct { at: usize, is_noted: bool };
 pub fn findByteNoting(text: []const u8, from: usize, byte: u8, noted: u8) ?Found {
     var i = from;
     var seen = false;
-    while (i + lanes <= text.len) : (i += lanes) {
-        const block: Block = text[i..][0..lanes].*;
-        const hits: Mask = @bitCast(block == @as(Block, @splat(byte)));
-        const notes: Mask = if (byte == noted) 0 else @bitCast(block == @as(Block, @splat(noted)));
+    inline for (widths) |width| while (i + width <= text.len) : (i += width) {
+        const Wide = @Vector(width, u8);
+        const block: Wide = text[i..][0..width].*;
+        const hits: @Int(.unsigned, width) = @bitCast(block == @as(Wide, @splat(byte)));
+        const notes: @Int(.unsigned, width) = if (byte == noted) 0 else @bitCast(block == @as(Wide, @splat(noted)));
         if (hits != 0) return .{ .at = i + @ctz(hits), .is_noted = seen or notes & (hits ^ (hits - 1)) != 0 };
         seen = seen or notes != 0;
-    }
+    };
     while (i < text.len) : (i += 1) {
         if (text[i] == byte) return .{ .at = i, .is_noted = seen };
         seen = seen or text[i] == noted;
@@ -134,11 +139,12 @@ pub fn marksOf(text: []const u8) Marks {
     while (true) {
         while (i + lanes <= text.len) : (i += lanes) {
             const block: Block = text[i..][0..lanes].*;
-            // Nothing of interest is above `$` except what is outside ASCII.
             const outside: Mask = @bitCast(block >= @as(Block, @splat(0x80)));
             const ascii = if (outside == 0) lanes else @ctz(outside);
-            const notable: Mask = @as(Mask, @bitCast(block == @as(Block, @splat('$')))) | @as(Mask, @bitCast(block < @as(Block, @splat(0x20))));
-            if (notable != 0) {
+            // Nearly every block has a line end, so that one does not count.
+            const notable = (block == @as(Block, @splat('$'))) | (block == @as(Block, @splat(0))) |
+                (block == @as(Block, @splat('\r'))) | (block == @as(Block, @splat(0x1b)));
+            if (@reduce(.Or, notable)) {
                 if (@reduce(.Or, block == @as(Block, @splat(0x1b)))) return .{};
                 marks.has_nul = marks.has_nul or @reduce(.Min, block) == 0;
                 marks.has_returns = marks.has_returns or @reduce(.Or, block == @as(Block, @splat('\r')));
@@ -192,26 +198,26 @@ pub fn weight(text: []const u8) usize {
 }
 
 fn weigh(text: []const u8, comptime doubled: bool) usize {
-    const signs: @Vector(lanes, i8) = @splat(0x20);
-    const one: Block = @splat(1);
-    const none: Block = @splat(0);
     var sum: usize = 0;
     var i: usize = 0;
     var has_kana = false;
-    while (i + lanes <= text.len) : (i += lanes) {
-        const block: Block = text[i..][0..lanes].*;
-        const signed: @Vector(lanes, i8) = @bitCast(block);
-        var values = @select(u8, signed > signs, one, none);
-        if (@reduce(.Or, block >= @as(Block, @splat(0x80)))) {
+    inline for (widths) |width| while (i + width <= text.len) : (i += width) {
+        const Wide = @Vector(width, u8);
+        const one: Wide = @splat(1);
+        const none: Wide = @splat(0);
+        const block: Wide = text[i..][0..width].*;
+        const signed: @Vector(width, i8) = @bitCast(block);
+        var values = @select(u8, signed > @as(@Vector(width, i8), @splat(0x20)), one, none);
+        if (@reduce(.Or, block >= @as(Wide, @splat(0x80)))) {
             // The bytes that go on with a letter are below 0xC0.
-            values += @select(u8, block >= @as(Block, @splat(0xC0)), one, none);
+            values += @select(u8, block >= @as(Wide, @splat(0xC0)), one, none);
             if (doubled) {
-                values += @select(u8, block >= @as(Block, @splat(0xE3)), one, none);
-                has_kana = has_kana or @reduce(.Or, block == @as(Block, @splat(0xE3)));
+                values += @select(u8, block >= @as(Wide, @splat(0xE3)), one, none);
+                has_kana = has_kana or @reduce(.Or, block == @as(Wide, @splat(0xE3)));
             }
         }
         sum += @reduce(.Add, values);
-    }
+    };
     for (text[i..]) |c| {
         sum += if (doubled) weights[c] else @min(weights[c], 1);
         has_kana = has_kana or c == 0xE3;

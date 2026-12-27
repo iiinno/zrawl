@@ -470,7 +470,7 @@ const script_marks = [_][]const u8{
 /// Whether two or three bytes that some mark of a script or `{{` has are in the text. One run over the
 /// text for all of them; false only where none is.
 fn mayHoldScript(text: []const u8) bool {
-    const lanes = 16;
+    const lanes = scan.lanes;
     const Block = @Vector(lanes, u8);
     const Mask = @Int(.unsigned, lanes);
     const eq = struct {

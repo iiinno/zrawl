@@ -846,8 +846,8 @@ const Stat = struct {
     is_section: bool = false,
     /// Counted by `Page.dropComments`, with all that it holds.
     is_counted: bool = false,
-    /// Of all letters inside, to find a block that the page shows twice.
-    print: Print = .{},
+    /// All letters inside, to find a block that the page shows twice.
+    said: Said = .{},
 
     const Has = packed struct(u16) {
         block: bool = false,
@@ -865,60 +865,72 @@ const Stat = struct {
     };
 };
 
-/// A rolling hash modulo 2^61 - 1. The print of two texts in a row follows from
-/// theirs, so it does not depend on the elements around the words.
-const Print = struct {
-    hash: u64 = 0,
-    /// The base to the power of the length.
-    shift: u64 = 1,
+/// What an element says: a range of the pieces of text that the walk has met, and where its links lead.
+/// So nothing is read a second time unless two elements weigh the same.
+const Said = struct {
+    from: u32 = 0,
+    to: u32 = 0,
+    /// Does not change when a part is dropped.
+    weight: usize = 0,
 
-    const modulus = (1 << 61) - 1;
-    const base = 0x1f3a_5c77_9b1d_2e63;
-
-    fn times(a: u64, b: u64) u64 {
-        // 2^61 is 1 here, so the high part is added to the low part.
-        const product = @as(u128, a) * b;
-        const sum = @as(u64, @intCast(product & modulus)) + @as(u64, @intCast(product >> 61));
-        return if (sum >= modulus) sum - modulus else sum;
-    }
-
-    fn add(self: *Print, next: Print) void {
-        self.hash = (times(self.hash, next.shift) + next.hash) % modulus;
-        self.shift = times(self.shift, next.shift);
-    }
-
-    /// The powers of the base that a step of `of` needs.
-    const powers: [step + 1]u64 = table: {
-        var p: [step + 1]u64 = @splat(1);
-        for (1..step + 1) |i| p[i] = times(p[i - 1], base);
-        break :table p;
+    const Piece = struct {
+        text: []const u8,
+        /// Where to go on when what begins here is no part of the element around it.
+        skip: u32 = 0,
     };
-    const step = 8;
 
-    /// White space does not count.
-    fn of(text: []const u8) Print {
-        var print: Print = .{};
-        var kept: [step + 1]u8 = undefined;
-        var n: usize = 0;
-        for (text) |c| {
-            kept[n] = c;
-            n += @intFromBool(c > 0x20);
-            if (n == step) {
-                print.addBytes(kept[0..step]);
-                n = 0;
+    /// White space does not count, and neither do the elements around the words.
+    fn isSame(a: Said, b: Said, pieces: []const Piece) bool {
+        if (a.weight != b.weight) return false;
+        var one: Reader = .{ .pieces = pieces, .at = a.from, .to = a.to };
+        var other: Reader = .{ .pieces = pieces, .at = b.from, .to = b.to };
+        while (true) {
+            if (one.rest.len == 0 and other.rest.len == 0) {
+                const has_one = one.nextPiece();
+                const has_other = other.nextPiece();
+                if (has_one and has_other and std.mem.eql(u8, one.rest, other.rest)) {
+                    one.rest = "";
+                    other.rest = "";
+                    continue;
+                }
+            }
+            const c = one.next();
+            if (c != other.next()) return false;
+            if (c == null) return true;
+        }
+    }
+
+    const Reader = struct {
+        pieces: []const Piece,
+        at: usize,
+        to: usize,
+        rest: []const u8 = "",
+
+        fn nextPiece(self: *Reader) bool {
+            while (self.at < self.to) {
+                const piece = self.pieces[self.at];
+                if (piece.skip > 0 and piece.skip <= self.to) {
+                    self.at = piece.skip;
+                    continue;
+                }
+                self.at += 1;
+                self.rest = piece.text;
+                return true;
+            }
+            return false;
+        }
+
+        fn next(self: *Reader) ?u8 {
+            while (true) {
+                for (self.rest, 1..) |c, after| if (c > 0x20) {
+                    self.rest = self.rest[after..];
+                    return c;
+                };
+                self.rest = "";
+                if (!self.nextPiece()) return null;
             }
         }
-        if (n > 0) print.addBytes(kept[0..n]);
-        return print;
-    }
-
-    inline fn addBytes(self: *Print, bytes: []const u8) void {
-        var sum = @as(u128, self.hash) * powers[bytes.len];
-        for (bytes, 1..) |c, i| sum += @as(u128, powers[bytes.len - i]) * c;
-        const folded = @as(u64, @intCast(sum & modulus)) + @as(u64, @intCast(sum >> 61));
-        self.hash = folded % modulus;
-        self.shift = times(self.shift, powers[bytes.len]);
-    }
+    };
 };
 
 fn statOf(node: *const Node) ?*Stat {
@@ -993,6 +1005,8 @@ const Page = struct {
     /// Every analysis fills them again from the start.
     stats: std.ArrayList(*[stats_in_block]Stat) = .empty,
     stats_used: usize = 0,
+    /// See `Said`.
+    pieces: std.ArrayList(Said.Piece) = .empty,
 
     arena: Allocator,
     doc: lxb.Document,
@@ -1076,6 +1090,7 @@ const Page = struct {
         self.foreign.clearRetainingCapacity();
         self.revealed.clearRetainingCapacity();
         self.stats_used = 0;
+        self.pieces.clearRetainingCapacity();
         const root = self.doc.root();
         root.user = try self.newStat();
         defer self.scripts_read = true;
@@ -1162,14 +1177,14 @@ const Page = struct {
         if (block == self.stats.items.len) try self.stats.append(self.arena, try self.arena.create([stats_in_block]Stat));
         const stat = &self.stats.items[block][self.stats_used % stats_in_block];
         self.stats_used += 1;
-        stat.* = .{};
+        stat.* = .{ .said = .{ .from = @intCast(self.pieces.items.len) } };
         return stat;
     }
 
     /// Returns whether the node is an element to look into.
     fn enter(self: *Page, node: *Node) Error!bool {
         if (node.type == .text or node.type == .cdata) {
-            self.countText(node);
+            try self.countText(node);
             return false;
         }
         const element = node.element() orelse return false;
@@ -1289,6 +1304,7 @@ const Page = struct {
         if (tag == .aside and !callout and !self.relaxed) return false;
 
         const stored = try self.newStat();
+        stat.said = stored.said;
         stored.* = stat;
         node.user = stored;
         switch (tag) {
@@ -1329,12 +1345,13 @@ const Page = struct {
         }
     }
 
-    fn countText(self: *Page, node: *Node) void {
+    fn countText(self: *Page, node: *Node) Error!void {
         const weight = scan.weight(node.data());
         if (weight == 0) return;
         const stat = statOf(node.parent orelse return) orelse return;
         stat.text += weight;
-        stat.print.add(.of(node.data()));
+        stat.said.weight += weight;
+        try self.pieces.append(self.arena, .{ .text = node.data() });
         if (self.link_depth > 0) {
             stat.link += weight;
             // Cards are links around a heading and a sentence about what they lead to.
@@ -1345,8 +1362,17 @@ const Page = struct {
         }
     }
 
+    /// What is inside does not count for the elements around it.
+    fn leaveOut(self: *Page, node: *Node, stat: *const Stat) Error!void {
+        node.user = null;
+        if (stat.said.from == self.pieces.items.len) return;
+        try self.pieces.append(self.arena, .{ .text = "" });
+        self.pieces.items[stat.said.from].skip = @intCast(self.pieces.items.len);
+    }
+
     fn leave(self: *Page, node: *Node) Error!void {
         const stat = statOf(node).?;
+        stat.said.to = @intCast(self.pieces.items.len);
         const tag = node.tag();
         switch (tag) {
             .pre => self.pre_depth -= 1,
@@ -1368,19 +1394,16 @@ const Page = struct {
                 try self.revealed.append(self.arena, node);
             } else if (!is_text or !stat.is_panel and !self.reveal) {
                 if (self.concealed_depth == 0 and !stat.is_modal) self.concealed_text += stat.prose;
-                node.user = null;
-                return;
+                return self.leaveOut(node, stat);
             }
         }
-        if (!self.keep_all and self.isNoise(node, stat)) {
-            node.user = null;
-            return;
-        }
+        if (!self.keep_all and self.isNoise(node, stat)) return self.leaveOut(node, stat);
 
         if (tag == .a) {
             stat.links += 1;
             // Cards may have the same text and lead to different pages.
-            stat.print.add(.of(node.element().?.attr("href") orelse ""));
+            if (node.element().?.attr("href")) |href| try self.pieces.append(self.arena, .{ .text = href });
+            stat.said.to = @intCast(self.pieces.items.len);
         }
         if (isBlock(tag) and isParagraph(stat)) stat.paragraphs += stat.own;
 
@@ -1416,7 +1439,7 @@ const Page = struct {
         if (is_foreign) try self.foreign.append(self.arena, node);
         if (stat.noise == .comments or stat.noise == .footer or stat.is_window) try self.comments.append(self.arena, node);
         const parent = statOf(node.parent.?).?;
-        parent.print.add(stat.print);
+        parent.said.weight += stat.said.weight;
         parent.text += stat.text;
         parent.link += stat.link;
         parent.prose += stat.prose;
@@ -1506,7 +1529,7 @@ const Page = struct {
         stat.prose = stat.text;
         stat.own = stat.text;
         const parent = statOf(node.parent.?).?;
-        parent.print.add(stat.print);
+        parent.said.weight += stat.said.weight;
         parent.text += stat.text;
         parent.prose += stat.prose;
         parent.own += stat.own;
@@ -2340,16 +2363,17 @@ fn wordCount(text: []const u8) usize {
     var words: usize = 0;
     var ideographs: usize = 0;
     var in_word = false;
-    const lanes = 16;
+    const lanes = scan.lanes;
     const Block = @Vector(lanes, u8);
     var i: usize = 0;
     while (i + lanes <= text.len) : (i += lanes) {
         const block: Block = text[i..][0..lanes].*;
-        const wide: u16 = @bitCast(block >= @as(Block, @splat(0xE3)));
+        const Mask = @Int(.unsigned, lanes);
+        const wide: Mask = @bitCast(block >= @as(Block, @splat(0xE3)));
         const small = block | @as(Block, @splat(0x20));
-        const are_letters: u16 = @as(u16, @bitCast(block >= @as(Block, @splat(0x80)))) |
-            @as(u16, @bitCast(small -% @as(Block, @splat('a')) < @as(Block, @splat(26)))) |
-            @as(u16, @bitCast(block -% @as(Block, @splat('0')) < @as(Block, @splat(10))));
+        const are_letters: Mask = @as(Mask, @bitCast(block >= @as(Block, @splat(0x80)))) |
+            @as(Mask, @bitCast(small -% @as(Block, @splat('a')) < @as(Block, @splat(26)))) |
+            @as(Mask, @bitCast(block -% @as(Block, @splat('0')) < @as(Block, @splat(10))));
         const starts = are_letters & ~((are_letters << 1) | @intFromBool(in_word));
         ideographs += @popCount(wide);
         words += @popCount(starts & ~wide);
@@ -2396,7 +2420,7 @@ pub fn measure(markdown: []const u8) Size {
 
 /// Marks of Markdown do not count.
 fn addLetters(size: *Size, text: []const u8) void {
-    const lanes = 16;
+    const lanes = scan.lanes;
     const Block = @Vector(lanes, u8);
     const one: Block = @splat(1);
     const none: Block = @splat(0);
@@ -2476,14 +2500,16 @@ const Writer = struct {
     first_h1: ?[]const u8 = null,
     /// The heading that is only given as `ExtractResult.title`.
     title_heading: ?*Node = null,
-    /// Prints of the blocks that are written.
-    written: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The blocks that are written, by their weight.
+    written: std.AutoHashMapUnmanaged(usize, *const Written) = .empty,
     /// Set while the last block is a paragraph without a bullet.
     last_paragraph: ?struct { key: []const u8, start: usize } = null,
 
     /// A link around blocks. Markdown links cannot hold blocks, so the first
     /// heading (or, without one, the first paragraph) becomes the link.
     const Card = struct { href: []const u8, wants_heading: bool };
+
+    const Written = struct { said: Said, before: ?*const Written };
 
     fn init(arena: Allocator, page: *Page, url: []const u8) Error!Writer {
         const own: Base = .parse(url);
@@ -2596,9 +2622,13 @@ const Writer = struct {
         if (depth > max_depth) return self.allText(node);
         if (self.isTwin(node, stat)) return self.flush();
         if (!self.canRepeat(node, stat)) return self.writeElement(node, element, stat, depth);
-        if (self.written.contains(stat.print.hash)) return self.flush();
+        var before = self.written.get(stat.said.weight);
+        while (before) |one| : (before = one.before) if (one.said.isSame(stat.said, self.page.pieces.items)) return self.flush();
         try self.writeElement(node, element, stat, depth);
-        try self.written.put(self.arena, stat.print.hash, {});
+        const written = try self.arena.create(Written);
+        const last = try self.written.getOrPut(self.arena, stat.said.weight);
+        written.* = .{ .said = stat.said, .before = if (last.found_existing) last.value_ptr.* else null };
+        last.value_ptr.* = written;
     }
 
     fn writeElement(self: *Writer, node: *Node, element: *lxb.Element, stat: *const Stat, depth: usize) Error!void {
@@ -2668,7 +2698,7 @@ const Writer = struct {
         while (before) |other| : (before = other.prev) {
             if (other.type != .element) continue;
             const twin = statOf(other) orelse return false;
-            return twin.print.hash == stat.print.hash;
+            return twin.said.isSame(stat.said, self.page.pieces.items);
         }
         return false;
     }
