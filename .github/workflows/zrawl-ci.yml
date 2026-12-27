@@ -73,7 +73,7 @@ jobs:
       - name: Reject LGPL code in the static library
         run: zig build check-no-lgpl --summary all
       - name: Test
-        run: zig build test --summary all
+        run: zig build test --summary all --test-timeout 120s
       - name: Build the release binary
         run: |
           zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.17 --summary all
@@ -147,7 +147,7 @@ jobs:
       - name: Test
         run: |
           export PATH="$HOME/.cache/zrawl-zig-deps/libcurl-impersonate/lib:$PATH"
-          zig build test --summary failures
+          zig build test --summary failures --test-timeout 120s
       - name: Build the release binary
         run: zig build -Doptimize=ReleaseFast --summary all
       - name: Run the release binary
