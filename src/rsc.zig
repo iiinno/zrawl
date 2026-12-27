@@ -796,7 +796,7 @@ const Schema = struct {
                 try self.body(person, "description");
                 try self.counts(person, "interactionStatistic");
                 try self.counts(person, "agentInteractionStatistic");
-                for (many(map.get("hasPart") orelse person.get("hasPart") orelse .null)) |part| if (part == .object) {
+                for (try many(arena, map.get("hasPart") orelse person.get("hasPart") orelse .null)) |part| if (part == .object) {
                     const post = part.object;
                     const words = if (text(post, "text").len > 0) "text" else if (text(post, "articleBody").len > 0) "articleBody" else "description";
                     if (text(post, words).len == 0 and text(post, "headline").len == 0) continue;
@@ -817,12 +817,12 @@ const Schema = struct {
             },
             .FAQPage, .QAPage => {
                 try element(arena, out, "h1", text(map, "name"));
-                for (many(map.get("mainEntity") orelse return)) |entry| if (entry == .object) {
+                for (try many(arena, map.get("mainEntity") orelse return)) |entry| if (entry == .object) {
                     const question = entry.object;
                     try element(arena, out, "h2", text(question, "name"));
                     if (kind == .QAPage) try self.body(question, "text");
                     for ([_][]const u8{ "acceptedAnswer", "suggestedAnswer" }) |key| {
-                        for (many(question.get(key) orelse continue)) |answer| if (answer == .object) try self.body(answer.object, "text");
+                        for (try many(arena, question.get(key) orelse continue)) |answer| if (answer == .object) try self.body(answer.object, "text");
                     }
                 };
             },
@@ -833,16 +833,16 @@ const Schema = struct {
                 for ([_]struct { []const u8, []const u8 }{ .{ "SKU", "sku" }, .{ "Color", "color" }, .{ "Material", "material" } }) |pair| {
                     try self.fact(pair[0], text(map, pair[1]));
                 }
-                for (many(map.get("offers") orelse .null)) |offer| if (offer == .object) try self.price(offer.object);
+                for (try many(arena, map.get("offers") orelse .null)) |offer| if (offer == .object) try self.price(offer.object);
                 if (first(map.get("aggregateRating") orelse .null)) |rating| {
                     const score = try self.scalar(rating, "ratingValue");
                     const votes = try self.scalar(rating, if (rating.contains("reviewCount")) "reviewCount" else "ratingCount");
                     if (score.len > 0) try self.fact("Rating", try std.fmt.allocPrint(arena, "{s} ({s})", .{ score, votes }));
                 }
-                for (many(map.get("additionalProperty") orelse .null)) |property| if (property == .object) {
+                for (try many(arena, map.get("additionalProperty") orelse .null)) |property| if (property == .object) {
                     try self.fact(text(property.object, "name"), try self.scalar(property.object, "value"));
                 };
-                for (many(map.get("review") orelse .null)) |review| if (review == .object) {
+                for (try many(arena, map.get("review") orelse .null)) |review| if (review == .object) {
                     try element(arena, out, "h2", text(review.object, "name"));
                     try self.body(review.object, "reviewBody");
                 };
@@ -851,7 +851,7 @@ const Schema = struct {
                 try element(arena, out, "h1", text(map, "name"));
                 try self.body(map, "description");
                 try out.appendSlice(arena, "<ul>");
-                for (many(map.get("recipeIngredient") orelse .null)) |line| if (line == .string) try element(arena, out, "li", line.string);
+                for (try many(arena, map.get("recipeIngredient") orelse .null)) |line| if (line == .string) try element(arena, out, "li", line.string);
                 try out.appendSlice(arena, "</ul>");
                 try self.steps(map.get("recipeInstructions") orelse .null, 0);
             },
@@ -862,7 +862,7 @@ const Schema = struct {
                 try self.body(map, "description");
             },
             .ItemList => {
-                const entries = many(map.get("itemListElement") orelse return);
+                const entries = try many(arena, map.get("itemListElement") orelse return);
                 if (entries.len < Lists.min_items) return;
                 try element(arena, out, "h1", text(map, "name"));
                 try out.appendSlice(arena, "<ul>");
@@ -914,7 +914,7 @@ const Schema = struct {
 
     /// `https://schema.org/LikeAction` with its count becomes `Like: 12`.
     fn counts(self: *Schema, map: std.json.ObjectMap, key: []const u8) Error!void {
-        for (many(map.get(key) orelse return)) |counter| if (counter == .object) {
+        for (try many(self.arena, map.get(key) orelse return)) |counter| if (counter == .object) {
             const action = switch (counter.object.get("interactionType") orelse continue) {
                 .string => |name| name,
                 .object => |inner| text(inner, "@type"),
@@ -963,10 +963,10 @@ const Schema = struct {
     }
 
     /// JSON-LD writes one value without its array.
-    fn many(value: Value) []const Value {
+    fn many(arena: Allocator, value: Value) Allocator.Error![]const Value {
         return switch (value) {
             .array => |items| items.items,
-            .object => &.{value},
+            .object => try arena.dupe(Value, &.{value}),
             else => &.{},
         };
     }
