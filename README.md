@@ -66,7 +66,7 @@ zrawl auto https://example.com/report.pdf             # a PDF or Office file as 
 zrawl auto --stdin --public-only < urls.txt           # many URLs, one JSON object per line
 
 zrawl auto https://example.com/ --outline             # numbered headings with sizes
-zrawl auto https://example.com/ --query "pricing"     # only the related sections
+zrawl auto https://example.com/ --query "pricing"     # only the related paragraphs
 zrawl auto https://example.com/ --select "main table" # only the matching elements
 zrawl auto https://example.com/ --links               # the links of the page
 zrawl auto https://example.com/ --section 2,4-6       # by number, or by the text of a heading

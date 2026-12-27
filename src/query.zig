@@ -419,13 +419,20 @@ pub const Excerpt = struct {
 
 /// 一致する節がないときに返す、先頭の文字数の上限。
 const fallback_chars = 1000;
-/// 最も高い点のこの割合に届かない節は返さない。
-const min_score_ratio = 0.3;
-/// 2 番目以降の節は、これより少ない文字数しか入らないなら載せない。
-const min_piece_chars = 80;
+/// 最も高い点のこの割合に届かない段落は返さない。
+const min_score_ratio = 0.5;
+/// これより短い節は、段落に分けずに返す。最も点の高い段落のある節なら、もう少し長くても全部を返す。
+const small_section = 400;
+const best_section = 1200;
+/// これより長い段落は、行のまとまりか、語の周りだけにする。
+const long_unit = 600;
+/// これより短い段落は、関数の宣言や「次のとおり」のような前置きが多いので、続きも返す。
+const lead_in = 150;
+/// 上限に入らない段落がこれだけ続けて出たら、もう探さない。
+const max_misses = 8;
 
-/// `query_str` に関係する節を、元の順で `max_chars` 文字以内にまとめる。
-/// 各節の前には `--section` で使える番号を付ける。
+/// `query_str` に関係する段落、箇条書きの項目、表の行を、元の順で `max_chars` 文字以内にまとめる。
+/// 節ごとに、`--section` で使える番号と見出しを付ける。間を省いたところには `…` を置く。
 pub fn extractByQuery(gpa: Allocator, markdown: []const u8, query_str: []const u8, max_chars: usize) Allocator.Error!Excerpt {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
@@ -435,48 +442,227 @@ pub fn extractByQuery(gpa: Allocator, markdown: []const u8, query_str: []const u
     const terms = try queryTerms(arena, query_str);
     // 小文字にしてもバイトの位置は変わらない。
     const lower = try std.ascii.allocLowerString(arena, markdown);
-    const scores = try scoreSections(arena, lower, sections, terms);
-    const order = try arena.alloc(usize, sections.len);
+    const units = try splitUnits(arena, markdown, sections);
+    try scoreUnits(arena, lower, sections, units, terms);
+    const order = try arena.alloc(usize, units.len);
     for (order, 0..) |*o, i| o.* = i;
-    std.mem.sort(usize, order, scores, higherScore);
+    std.mem.sort(usize, order, @as([]const Unit, units), higherScore);
 
-    if (order.len == 0 or scores[order[0]] == 0) {
+    if (order.len == 0 or units[order[0]].score == 0) {
         const head = std.mem.trim(u8, markdown, blank);
         const text = truncate(head, @min(max_chars, fallback_chars));
         return .{ .text = try gpa.dupe(u8, text), .matched = false, .truncated = text.len < head.len };
     }
 
-    const pieces = try arena.alloc([]const u8, sections.len);
-    @memset(pieces, "");
-    const separator = "\n\n";
-    var room = max_chars;
+    const least = units[order[0]].score * min_score_ratio;
     var truncated = false;
+    var misses: usize = 0;
+    var text: []const u8 = "";
     for (order, 0..) |index, rank| {
-        if (scores[index] == 0 or scores[index] < scores[order[0]] * min_score_ratio) break;
-        const section = sections[index];
-        const available = if (rank == 0) room else room -| separator.len;
-        const marker = try std.fmt.allocPrint(arena, "<!-- section {d} -->\n", .{section.id});
-        const needed = marker.len + section.char_len;
-        if (needed <= available) {
-            pieces[index] = try std.mem.concat(arena, u8, &.{ marker, section.source });
-            room = available - needed;
+        if (units[index].score < least) break;
+        if (units[index].chosen) continue;
+        const first, const last = around(sections, units, index, if (rank == 0) best_section else small_section);
+        // 長い段落は、語の周りだけを残す。
+        const whole = units[index];
+        if (first == last) units[index].clip(markdown, lower, terms, long_unit);
+        for (units[first .. last + 1]) |*unit| unit.chosen = true;
+        var with = try render(arena, markdown, sections, units);
+        if (charCount(with) > max_chars) {
+            truncated = true;
+            for (units[first .. last + 1]) |*unit| unit.chosen = false;
+            units[index] = whole;
+            if (rank > 0) {
+                misses += 1;
+                if (misses == max_misses) break;
+                continue;
+            }
+            // 1 つも入らないなら、いちばん良い段落の、語の周りを返す。
+            units[index].chosen = true;
+            const frame = charCount(try render(arena, markdown, sections, units)) - charCount(markdown[whole.start..whole.end]);
+            if (frame < max_chars / 2) {
+                units[index].clip(markdown, lower, terms, max_chars - frame);
+                with = try render(arena, markdown, sections, units);
+            } else {
+                units[index].clip(markdown, lower, terms, max_chars);
+                with = markdown[units[index].start..units[index].end];
+            }
+            if (charCount(with) > max_chars) with = truncate(with, max_chars);
+            text = with;
+            if (frame >= max_chars / 2) break;
             continue;
         }
-        truncated = true;
-        const has_marker = available >= marker.len + min_piece_chars;
-        if (!has_marker and rank > 0) continue;
-        const part = try bestPart(arena, section, lower[section.offset..][0..section.source.len], terms, available - if (has_marker) marker.len else 0);
-        pieces[index] = try std.mem.concat(arena, u8, &.{ if (has_marker) marker else "", part });
-        room = available - charCount(pieces[index]);
+        text = with;
     }
-
-    var used: std.ArrayList([]const u8) = .empty;
-    for (pieces) |piece| if (piece.len > 0) try used.append(arena, piece);
-    return .{ .text = try std.mem.join(gpa, separator, used.items), .matched = true, .truncated = truncated };
+    return .{ .text = try gpa.dupe(u8, text), .matched = true, .truncated = truncated };
 }
 
-fn higherScore(scores: []const f64, a: usize, b: usize) bool {
-    return if (scores[a] == scores[b]) a < b else scores[a] > scores[b];
+/// 探すときの最小の単位。段落、箇条書きの項目、表の行、コードの囲みのどれか。位置は文書の中のもの。
+const Unit = struct {
+    section: usize,
+    start: usize,
+    end: usize,
+    /// 表の行なら、その表の見出しの 2 行。
+    header: ?struct { start: usize, end: usize } = null,
+    score: f64 = 0,
+    chosen: bool = false,
+
+    /// `limit` 文字を超えるなら、違う語が最も多く入る `limit` 文字にする。表の行は切ると読めなくなるので、そのまま残す。
+    fn clip(unit: *Unit, markdown: []const u8, lower: []const u8, terms: []const Term, limit: usize) void {
+        const source = markdown[unit.start..unit.end];
+        if (unit.header != null or charCount(source) <= limit) return;
+        var start = unit.start;
+        var most: f64 = 0;
+        for (terms) |candidate| {
+            const at = unit.start + (candidate.next(lower[unit.start..unit.end], 0) orelse continue);
+            // 語の手前に 4 分の 1 を残すので、後ろに見えるのは残りの分。
+            const window = truncate(lower[at..unit.end], limit - limit / 4);
+            var weight: f64 = 0;
+            for (terms) |term| if (term.next(window, 0) != null) {
+                weight += term.weight;
+            };
+            if (weight > most or (weight == most and at < start)) {
+                most = weight;
+                start = at;
+            }
+        }
+        var back = limit / 4;
+        while (back > 0 and start > unit.start) : (back -= 1) {
+            start -= 1;
+            while (start > unit.start and isContinuation(markdown[start])) start -= 1;
+        }
+        unit.start = start;
+        unit.end = start + truncate(markdown[start..unit.end], limit).len;
+    }
+};
+
+fn higherScore(units: []const Unit, a: usize, b: usize) bool {
+    return if (units[a].score == units[b].score) a < b else units[a].score > units[b].score;
+}
+
+/// `index` と一緒に返す範囲。短い節は全部、短い前置きには続きを 1 つ付ける。
+fn around(sections: []const Section, units: []const Unit, index: usize, small: usize) struct { usize, usize } {
+    const section = units[index].section;
+    var first = index;
+    var last = index;
+    if (sections[section].char_len <= small) {
+        while (first > 0 and units[first - 1].section == section) first -= 1;
+        while (last + 1 < units.len and units[last + 1].section == section) last += 1;
+    } else if (units[index].header == null and units[index].end - units[index].start < lead_in and
+        last + 1 < units.len and units[last + 1].section == section) last += 1;
+    return .{ first, last };
+}
+
+fn splitUnits(arena: Allocator, markdown: []const u8, sections: []const Section) Allocator.Error![]Unit {
+    var units: std.ArrayList(Unit) = .empty;
+    for (sections, 0..) |section, index| {
+        const end = section.offset + section.source.len;
+        var pos = section.offset;
+        // 見出しは、どの単位にも付けて書く。中身のない節では、見出しが唯一の単位になる。
+        if (section.level > 0) pos = @min((std.mem.findScalarPos(u8, markdown, pos, '\n') orelse end) + 1, end);
+        const before = units.items.len;
+        var fence: Fence = .{};
+        var start = pos;
+        while (pos < end) {
+            const line_end = @min(std.mem.findScalarPos(u8, markdown, pos, '\n') orelse end, end);
+            const next = @min(line_end + 1, end);
+            const line = markdown[pos..line_end];
+            const breaks = !fence.contains(line) and std.mem.trim(u8, line, blank).len == 0;
+            if (breaks or next == end) {
+                const block_end = if (breaks) pos else end;
+                try splitBlock(arena, &units, markdown, index, start, block_end);
+                start = next;
+            }
+            pos = next;
+        }
+        if (units.items.len == before) try units.append(arena, .{ .section = index, .start = end, .end = end });
+    }
+    return units.items;
+}
+
+/// 空行で区切ったまとまりを、表は行に、長い箇条書きと文章は何行かずつに分ける。
+fn splitBlock(arena: Allocator, units: *std.ArrayList(Unit), markdown: []const u8, section: usize, start: usize, end_raw: usize) Allocator.Error!void {
+    const end = start + std.mem.trimEnd(u8, markdown[start..end_raw], blank).len;
+    if (end == start) return;
+    const block = markdown[start..end];
+    const first = std.mem.trimStart(u8, block, " ");
+    var unit: Unit = .{ .section = section, .start = start, .end = end };
+    if (std.mem.startsWith(u8, first, "```") or std.mem.startsWith(u8, first, "~~~")) return units.append(arena, unit);
+
+    var pos = start;
+    const is_table = first[0] == '|';
+    if (is_table) {
+        const one = std.mem.findScalarPos(u8, markdown[0..end], start, '\n') orelse return units.append(arena, unit);
+        const two = std.mem.findScalarPos(u8, markdown[0..end], one + 1, '\n') orelse return units.append(arena, unit);
+        if (std.mem.findNone(u8, markdown[one + 1 .. two], "|-: ") != null) return units.append(arena, unit);
+        unit.header = .{ .start = start, .end = two };
+        pos = two + 1;
+    } else if (block.len <= long_unit) return units.append(arena, unit);
+
+    unit.start = pos;
+    while (pos < end) {
+        const line_end = std.mem.findScalarPos(u8, markdown[0..end], pos, '\n') orelse end;
+        const next = @min(line_end + 1, end);
+        const following = markdown[next..end];
+        const is_item = following.len > 0 and startsItem(following);
+        if (is_table or next == end or is_item or line_end - unit.start >= long_unit / 2) {
+            unit.end = line_end;
+            if (line_end > unit.start) try units.append(arena, unit);
+            unit.start = next;
+        }
+        pos = next;
+    }
+}
+
+/// 行の頭が、箇条書きの印か番号か。
+fn startsItem(line: []const u8) bool {
+    const text = std.mem.trimStart(u8, line, " ");
+    if (text.len < 2) return false;
+    if (std.mem.findScalar(u8, "-*+", text[0]) != null) return text[1] == ' ';
+    const digits = std.mem.findNone(u8, text, "0123456789") orelse return false;
+    return digits > 0 and digits < 4 and std.mem.startsWith(u8, text[digits..], ". ");
+}
+
+/// 選ばれた単位を、節ごとに番号と見出しを付けて書く。
+fn render(arena: Allocator, markdown: []const u8, sections: []const Section, units: []const Unit) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < units.len) {
+        const index = units[i].section;
+        const first = i;
+        while (i < units.len and units[i].section == index) i += 1;
+        const mine = units[first..i];
+        const any = for (mine) |unit| {
+            if (unit.chosen) break true;
+        } else false;
+        if (!any) continue;
+        const section = sections[index];
+        try out.print(arena, "{s}<!-- section {d} -->\n", .{ if (out.items.len > 0) "\n\n" else "", section.id });
+        const heading_end = if (section.level == 0) 0 else std.mem.findScalar(u8, section.source, '\n') orelse section.source.len;
+        try out.appendSlice(arena, std.mem.trimEnd(u8, section.source[0..heading_end], blank));
+        var written = heading_end > 0;
+        // 前に書いた単位の終わり。続いていれば、間も元のまま写す。
+        var previous: ?usize = null;
+        var end = section.offset + heading_end;
+        for (mine, 0..) |unit, k| {
+            if (!unit.chosen) continue;
+            const is_next = if (previous) |p| p + 1 == k else k == 0;
+            const same_table = previous != null and unit.header != null and mine[previous.?].header != null and unit.header.?.start == mine[previous.?].header.?.start;
+            if (same_table) {
+                try out.append(arena, '\n');
+            } else if (is_next and unit.header == null and (written or previous != null) and std.mem.trim(u8, markdown[end..unit.start], blank).len == 0) {
+                try out.appendSlice(arena, markdown[end..unit.start]);
+            } else {
+                if (written) try out.appendSlice(arena, "\n\n");
+                if (!is_next) try out.appendSlice(arena, "…\n\n");
+                if (unit.header) |header| try out.print(arena, "{s}\n", .{markdown[header.start..header.end]});
+            }
+            try out.appendSlice(arena, markdown[unit.start..unit.end]);
+            written = true;
+            previous = k;
+            end = unit.end;
+        }
+    }
+    return std.mem.trimEnd(u8, out.items, blank);
 }
 
 const Term = struct {
@@ -584,91 +770,31 @@ fn addTerm(arena: Allocator, terms: *std.ArrayList(Term), text: []const u8, weig
     try terms.append(arena, .{ .text = text, .weight = weight });
 }
 
-/// 節を 1 文書とみなした BM25。見出しに出る語は本文の 3 倍に数える。
-fn scoreSections(arena: Allocator, lower: []const u8, sections: []const Section, terms: []const Term) Allocator.Error![]f64 {
-    const scores = try arena.alloc(f64, sections.len);
-    @memset(scores, 0);
-    if (sections.len == 0) return scores;
-    var total_chars: f64 = 0;
-    for (sections) |s| total_chars += @floatFromInt(s.char_len);
-    const total: f64 = @floatFromInt(sections.len);
-    const average = total_chars / total;
-
-    const counts = try arena.alloc(f64, sections.len);
+/// 単位を 1 文書とみなした BM25。節の見出しに出る語は、本文の 2 回に数える。
+fn scoreUnits(arena: Allocator, lower: []const u8, sections: []const Section, units: []Unit, terms: []const Term) Allocator.Error!void {
+    if (units.len == 0) return;
+    const counts = try arena.alloc(f64, units.len);
+    const headings = try arena.alloc(f64, sections.len);
+    const total: f64 = @floatFromInt(units.len);
     for (terms) |term| {
-        var containing: f64 = 0;
-        for (sections, counts) |s, *count| {
+        for (sections, headings) |s, *count| {
             const source = lower[s.offset..][0..s.source.len];
             const heading_len = if (s.level == 0) 0 else std.mem.findScalar(u8, source, '\n') orelse source.len;
-            count.* = @floatFromInt(term.count(source) + 2 * term.count(source[0..heading_len]));
+            count.* = @floatFromInt(term.count(source[0..heading_len]));
+        }
+        var containing: f64 = 0;
+        for (units, counts) |*unit, *count| {
+            const source = lower[unit.start..unit.end];
+            count.* = @floatFromInt(term.count(source));
+            // 表の列の名前は、どの行にも掛かる。
+            if (unit.header) |header| count.* += @floatFromInt(term.count(lower[header.start..header.end]));
+            count.* += 2 * headings[unit.section];
             if (count.* > 0) containing += 1;
         }
         const idf = @log(1 + (total - containing + 0.5) / (containing + 0.5));
         const k1 = 1.2;
-        const b = 0.75;
-        for (sections, counts, scores) |s, count, *score| {
-            const length = @as(f64, @floatFromInt(s.char_len)) / average;
-            score.* += term.weight * idf * count * (k1 + 1) / (count + k1 * (1 - b + b * length));
-        }
+        for (units, counts) |*unit, count| unit.score += term.weight * idf * count * (k1 + 1) / (count + k1);
     }
-    return scores;
-}
-
-/// 上限に収まらない節から、語が最も多く出る段落の周りを取り出す。
-fn bestPart(arena: Allocator, section: Section, lower: []const u8, terms: []const Term, max_chars: usize) Allocator.Error![]const u8 {
-    const block = bestBlock(lower, terms);
-    const source = section.source;
-    if (charCount(source[0..block.end]) <= max_chars) return truncate(source, max_chars);
-
-    var start = block.start;
-    // 段落が長く、語が後ろの方にあるなら、語の少し手前から始める。
-    if (charCount(source[start..block.first_hit]) >= max_chars / 2) {
-        start = block.first_hit;
-        var back = max_chars / 4;
-        while (back > 0 and start > block.start) : (back -= 1) {
-            start -= 1;
-            while (start > block.start and isContinuation(source[start])) start -= 1;
-        }
-    }
-    if (start == 0) return truncate(source, max_chars);
-    const heading = if (section.level == 0) "" else source[0 .. std.mem.findScalar(u8, source, '\n') orelse 0];
-    const lead = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, heading, blank), if (heading.len > 0) "\n\n…\n\n" else "…\n\n" });
-    const lead_chars = charCount(lead);
-    if (start < heading.len or lead_chars >= max_chars / 2) return truncate(source[start..], max_chars);
-    return std.mem.concat(arena, u8, &.{ lead, truncate(source[start..], max_chars - lead_chars) });
-}
-
-const Block = struct { start: usize, end: usize, first_hit: usize };
-
-/// 空行で区切った段落のうち、出てくる語の重みの合計が最も大きいもの。
-fn bestBlock(lower: []const u8, terms: []const Term) Block {
-    var best: Block = .{ .start = 0, .end = 0, .first_hit = 0 };
-    var best_weight: f64 = 0;
-    var fence: Fence = .{};
-    var start: usize = 0;
-    var pos: usize = 0;
-    while (pos < lower.len) {
-        const line_end = std.mem.findScalarPos(u8, lower, pos, '\n') orelse lower.len;
-        const next = @min(line_end + 1, lower.len);
-        const line = lower[pos..line_end];
-        const breaks = !fence.contains(line) and std.mem.trim(u8, line, blank).len == 0;
-        if (breaks or next == lower.len) {
-            const end = if (breaks) pos else lower.len;
-            var weight: f64 = 0;
-            var first_hit = end;
-            for (terms) |term| if (term.next(lower[start..end], 0)) |at| {
-                weight += term.weight;
-                first_hit = @min(first_hit, start + at);
-            };
-            if (weight > best_weight) {
-                best_weight = weight;
-                best = .{ .start = start, .end = end, .first_hit = first_hit };
-            }
-            start = next;
-        }
-        pos = next;
-    }
-    return best;
 }
 
 fn isContinuation(byte: u8) bool {
@@ -904,12 +1030,28 @@ test "上限より長い節は、語のある段落から取り出す" {
     defer gpa.free(excerpt.text);
     try testing.expect(excerpt.truncated);
     try testing.expect(std.mem.startsWith(u8, excerpt.text, "<!-- section 1 -->\n# 長い節\n\n…\n\n目当ての単語 needle はここ。"));
-    try testing.expectEqual(200, charCount(excerpt.text));
+    try testing.expect(charCount(excerpt.text) <= 200);
 
     // 改行のない 1 段落でも、語の周りを返す。
     const flat = try extractByQuery(gpa, repeat("前の文。", 300) ++ "needle" ++ repeat("後の文。", 300), "needle", 100);
     defer gpa.free(flat.text);
     try testing.expect(std.mem.find(u8, flat.text, "needle") != null);
+}
+
+test "長い節からは、関係する段落と表の行だけを取り出す" {
+    const filler = "\n\n" ++ repeat("ここは質問と関わりのない説明です。", 80) ++ "\n\n";
+    const page = "# 国の一覧\n\n前置き。" ++ filler ++ "| 国 | 面積 |\n| --- | --- |\n" ++ repeat("| ある国 | 1 |\n", 60) ++ "| ツバル | 26 |\n" ++ repeat("| 別の国 | 2 |\n", 60) ++
+        filler ++ "ツバルの首都は次のとおり:\n\n- フナフティ" ++ filler ++ "終わり。";
+    try expectExcerpt("<!-- section 1 -->\n# 国の一覧\n\n…\n\n| 国 | 面積 |\n| --- | --- |\n| ツバル | 26 |\n\n…\n\nツバルの首都は次のとおり:\n\n- フナフティ", page, "ツバル");
+}
+
+test "長い段落は、違う語が最も多く入る所を残す" {
+    const gpa = testing.allocator;
+    const page = "# A\n\napple" ++ repeat(" filler", 200) ++ " apple banana cherry" ++ repeat(" filler", 200) ++ " banana";
+    const excerpt = try extractByQuery(gpa, page, "apple banana cherry", 3000);
+    defer gpa.free(excerpt.text);
+    try testing.expect(std.mem.find(u8, excerpt.text, "apple banana cherry") != null);
+    try testing.expect(charCount(excerpt.text) < 700);
 }
 
 test "どの上限でも超えず、文字の途中で切らない" {

@@ -12,7 +12,7 @@ const Writer = Io.Writer;
 
 pub const default_timeout_ms: u32 = 30_000;
 /// `--query` で `--max-chars` を省いたときの上限。
-pub const default_query_chars: usize = 4_000;
+pub const default_query_chars: usize = 3_000;
 /// `zrawl map` で `--limit` を省いたときの上限。
 pub const default_map_limit: usize = 100;
 /// 一括取得で同時に取得するページの数。`--concurrency` で変えられる。
@@ -39,7 +39,7 @@ pub const usage =
     \\  --outline              節の番号・見出し・文字数の一覧だけを出す
     \\  --section <節>         番号(3、3,5、2-4)の節か、見出しにこの文字を含む節を出す
     \\                         見出しで選んだときは、下位の見出しの節も付ける
-    \\  --query <語>           語に関係する節だけを出す(既定で 4000 文字まで)
+    \\  --query <語>           語に関係する段落と表の行だけを出す(既定で 3000 文字まで)
     \\  --tables               表だけを出す。text ではタブ区切り、JSON では tables に入る
     \\  --links                ページ内のリンクの一覧を出す。JSON では本文と一緒に links に入る
     \\  --select <セレクタ>    CSS セレクタに合う要素だけを本文にする。--links と同じく --no-cache になる

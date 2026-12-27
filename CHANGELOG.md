@@ -37,6 +37,8 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - `--token-file` sends an API token to one host without showing it.
 
 ### Output
+- `--query` picks paragraphs, list items and table rows instead of whole
+  sections, and returns at most 3,000 characters unless told otherwise.
 - `--section` takes several numbers or the text of a heading. `--tables`,
   `--token-budget`, `--fields`, `--out`, `--wrap-untrusted` and `--format html`
   choose what comes back.
