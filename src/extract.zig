@@ -84,7 +84,9 @@ pub fn extract(gpa: Allocator, html: []const u8, options: Options) Error!types.E
         else if (best.is_remnant)
             .thin
         else
-            defectOf(best.size, !used_data and !best.is_whole and data.scripts > 0 and html.len > 8 * best.size.weight),
+            defectOf(best.size, !best.is_whole and data.scripts > 0 and html.len > 8 * best.size.weight and
+                // Page data may hold the frame of a list whose entries a script fetches.
+                (!used_data or !hasSentence(best.markdown))),
     };
 }
 
@@ -201,6 +203,13 @@ fn startsWithAny(text: []const u8, phrases: []const []const u8) bool {
 fn defectOf(size: Size, is_shell: bool) types.FailKind {
     if (size.weight == 0) return .empty;
     return if (size.weight < 40 or (size.weight < 200 and is_shell)) .thin else .none;
+}
+
+/// Whether the Markdown has more than headings and the names of links.
+fn hasSentence(markdown: []const u8) bool {
+    var lines = std.mem.tokenizeScalar(u8, markdown, '\n');
+    while (lines.next()) |line| if (line[0] != '#' and measure(line).weight >= 40) return true;
+    return false;
 }
 
 /// Text weight under which a page may be a shell whose content is in its data.
@@ -4028,6 +4037,20 @@ test "a short entry is whole when the page names it as the text of an article" {
         defer deinit(testing.allocator, result);
         try testing.expectEqual(case[1], result.defect);
         if (case[1] == .none) try testing.expectEqualStrings(text, result.markdown);
+    }
+}
+
+test "the frame of a list in the page data is thin, a short text in it is not" {
+    const bundle: [16 * 1024]u8 = @splat('x');
+    const frame = "<title>デザイン - note</title><main id=main></main><script>self.__next_f.push([1,\"0:[[\\\"$\\\",\\\"a\\\",null,{\\\"href\\\":\\\"#main\\\",\\\"children\\\":\\\"メインコンテンツへスキップ\\\"}]," ++
+        "[\\\"$\\\",\\\"h1\\\",null,{\\\"children\\\":\\\"デザインの言語化\\\"}]";
+    const end = "]\\n\"])</script><script>" ++ bundle ++ "</script>";
+    const text = ",[\\\"$\\\",\\\"p\\\",null,{\\\"children\\\":\\\"毎日ひとつずつ、見たものを言葉にして残しています。今日は喫茶店の看板について。\\\"}]";
+    for ([_]struct { []const u8, types.FailKind }{ .{ frame ++ end, .thin }, .{ frame ++ text ++ end, .none } }) |case| {
+        const result = try extract(testing.allocator, case[0], .{ .url = "https://note.example/tag/design" });
+        defer deinit(testing.allocator, result);
+        try testing.expect(result.used_rsc);
+        try testing.expectEqual(case[1], result.defect);
     }
 }
 

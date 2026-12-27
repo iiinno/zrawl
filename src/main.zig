@@ -2149,6 +2149,17 @@ fn bodyKind(content_type: []const u8) BodyKind {
     return .binary;
 }
 
+/// `application/x-sh` や `application/octet-stream` で届くスクリプトと設定は、種類の名前では見分けられない。
+/// 圧縮ファイルや実行ファイルは、UTF-8 として読めないか、文章には現れない制御文字を含む。
+/// 画像や Office の文書だと名乗るものが文字なら、頼んだものとは別のページが届いている。
+fn isPlainText(content_type: []const u8, body: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(content_type, "application/") or std.ascii.startsWithIgnoreCase(content_type, "application/vnd.")) return false;
+    if (body.len == 0 or !std.unicode.utf8ValidateSlice(body)) return false;
+    return for (body) |c| {
+        if (std.ascii.isControl(c) and !std.ascii.isWhitespace(c) and c != 0x1b) break false;
+    } else true;
+}
+
 const Extracted = struct {
     result: types.ExtractResult,
     /// `result.defect` の詳しい理由。
@@ -2170,7 +2181,8 @@ fn extractResponse(gpa: Allocator, response: types.HttpResponse) extract.Error!E
     if (try extractPdf(gpa, response)) |found| return found;
     if (try extractOffice(gpa, response)) |found| return found;
     if (std.mem.startsWith(u8, response.body, "PK\x03\x04")) return .{ .result = try plainResult(gpa, "", "", .unsupported_type), .detail = "ZIP" };
-    const kind = bodyKind(response.content_type);
+    const declared = bodyKind(response.content_type);
+    const kind: BodyKind = if (declared == .binary and isPlainText(response.content_type, response.body)) .text else declared;
     if (kind == .page) return .{
         .result = try extract.extract(gpa, response.body, .{ .url = response.final_url, .content_type = response.content_type }),
         .is_html = !extract.isJson(response.content_type),
@@ -2964,6 +2976,27 @@ test "PDF は、届いた種類の名前にかかわらず本文にする" {
     f.engine.http = .{ .page = .{ .body = testPdf(3, ""), .content_type = "application/pdf" } };
     const partial = try f.call(null, .{ .url = test_url });
     try testing.expect(std.mem.find(u8, partial.markdown, "全 3 ページのうち 2 ページは画像だけ") != null);
+}
+
+test "文字のファイルは、届いた種類の名前にかかわらず本文にする" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const script = "#!/bin/sh\n# 取り込み\nprintf '\\033[1mok\\033[0m\\n'\n";
+    for ([_]struct { []const u8, []const u8, ?cli.ErrorKind }{
+        .{ "application/x-sh", script, null },
+        .{ "application/octet-stream", script, null },
+        .{ "application/toml", "[package]\nname = \"a\"", null },
+        .{ "application/octet-stream", "\x7fELF\x02\x01\x01\x00\x00", .unsupported_type },
+        .{ "image/png", "\x89PNG\r\n\x1a\n", .unsupported_type },
+        .{ "image/png", "Not found", .unsupported_type },
+        .{ "application/octet-stream", "", .unsupported_type },
+    }) |case| {
+        const content_type, const body, const failure = case;
+        f.engine.http = .{ .page = .{ .body = body, .content_type = content_type } };
+        const report = try f.call(null, .{ .url = test_url });
+        try testing.expectEqual(failure, report.error_kind);
+        if (failure == null) try testing.expectEqualStrings(std.mem.trim(u8, body, "\n"), std.mem.trim(u8, report.markdown, "\n"));
+    }
 }
 
 test "読めない PDF は型付きの失敗にし、ブラウザ段へ上げない" {

@@ -38,6 +38,9 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - A site that says programs need its permission is not asked again with a
   browser. A refused PDF is reported as `blocked`.
 
+- A page that ships only the frame of a list, such as a tag page on note, goes
+  on to the browser instead of returning the heading alone.
+
 ### Output
 - The files and cited works listed at the end of an article stay in the body.
 - `--query` picks paragraphs, list items and table rows instead of whole
@@ -50,6 +53,8 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - `--json` adds metadata, such as the author, the dates and the page type.
 - Text that is not Markdown, such as source code, a log or an API reply, comes
   back unchanged with `--text` too. Its `page_type` is `text`.
+- Scripts and settings that a server labels `application/x-sh` or
+  `application/octet-stream` are read as text when their bytes are text.
 
 ### Sessions and network
 - `--proxy` with failover, `--header`, `--cookie` and `--state-file`, which
