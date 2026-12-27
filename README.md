@@ -69,6 +69,11 @@ zrawl auto https://example.com/ --outline             # numbered headings with s
 zrawl auto https://example.com/ --query "pricing"     # only the related sections
 zrawl auto https://example.com/ --select "main table" # only the matching elements
 zrawl auto https://example.com/ --links               # the links of the page
+zrawl auto https://example.com/ --section 2,4-6       # by number, or by the text of a heading
+zrawl auto https://example.com/ --tables              # only the tables
+zrawl auto saved.html notes.pdf                       # local files, or several URLs
+zrawl auto --stdin --checkpoint done.txt < urls.txt   # stop and resume a long list
+zrawl auto https://example.com/gone --archive-fallback
 
 zrawl map https://example.com/ --limit 500            # URLs of the site, without a browser
 zrawl auto https://example.com/ --proxy socks5h://127.0.0.1:1080
@@ -77,20 +82,36 @@ zrawl daemon status                                   # the shared background Ch
 zrawl daemon stop
 ```
 
-The exit code is 0 for success, 1 for a failed fetch and 2 for wrong arguments. For web search, the intended companion is RustXNG. Pass its result URLs to `zrawl auto --stdin`.
+| Exit code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | The page does not exist or cannot be read. In a batch: at least one page failed |
+| 2 | Wrong arguments or a bad URL |
+| 3 | Timeout, congestion or a network error. Try again later |
+| 4 | Refused by a bot check, a consent wall or the site |
+| 5 | The page needs a login |
+| 6 | Little or no text, or nothing matched `--section`, `--tables` or `--select` |
+
+A failure in `--json` also has `retryable`, and `body_excerpt` with the first 300 characters of what the site answered. For web search, the intended companion is RustXNG. Pass its result URLs to `zrawl auto --stdin`.
 
 ## Options
 
 | Option | Effect |
 |---|---|
-| `--format md\|json\|text` | Output format. `--md`, `--json` and `--text` also work |
+| `--format md\|json\|text\|html` | Output format. `--md`, `--json` and `--text` also work |
+| `--fields NAME,NAME` | JSON with only these fields |
+| `--out PATH` | Write the result to a file and print one line of JSON about it |
+| `--wrap-untrusted` | Put the body between two marker lines with a random ID, so that an AI agent can tell it from its instructions |
 | `--tier auto\|http\|browser\|headed` | Which way to fetch. The default is `auto` |
-| `--stdin` | Read one URL per line and fetch up to 4 at once. Results arrive in the order they finish |
-| `--outline`, `--section N`, `--query TEXT` | Return part of the page |
+| `--stdin` | Read one URL per line. Lines that start with `#` are skipped. Results arrive in the order they finish |
+| `--concurrency N` | How many pages of a batch to fetch at once, 1 to 16. The default is 4 |
+| `--checkpoint PATH` | Record the finished URLs of a batch in this file and skip them in the next run |
+| `--outline`, `--section LIST`, `--query TEXT` | Return part of the page. `LIST` holds numbers and ranges such as `2,4-6`, or the text of a heading |
+| `--tables` | Return only the tables. With `--text` they are tab-separated |
 | `--select CSS` | Return only the elements that match a CSS selector. It fails with `select_no_match` if nothing matches. It turns the cache off |
 | `--links` | List the links of the page. With `--json` they come with the body in `links`. It turns the cache off |
 | `--keep-title` | Put the page title at the top of the body as a heading |
-| `--max-chars N` | Limit the length of the body |
+| `--max-chars N`, `--token-budget N` | Limit the length of the body, in characters or in estimated tokens |
 | `--prefer-markdown` | Ask the site for Markdown when it offers it |
 | `--max-age-hours N` | Omitted: use the cache. Positive: only if that fresh. `0`: fetch again. `-1`: cache only |
 | `--timeout-ms N` | Limit per page. The default is 30000 |
@@ -99,6 +120,9 @@ The exit code is 0 for success, 1 for a failed fetch and 2 for wrong arguments. 
 | `--allow-private` | Cancel `--public-only`, for example to use a proxy |
 | `--proxy URL` | Go through an `http`, `https`, `socks5` or `socks5h` proxy. Repeat it to rotate. A proxy that refuses, fails or does not answer is skipped for 60 seconds. The default is the comma-separated `ZRAWL_PROXIES` |
 | `--header "Name: value"`, `--cookie "a=1; b=2"` | Send extra headers or cookies. Both turn the cache off |
+| `--token-file HOST=PATH` | Send the token in this file to this host only, as `Authorization: Bearer`. A file with `Name: value` sends that header instead |
+| `--method POST`, `--data BODY\|@PATH` | Send a POST request. JSON is recognised, anything else goes as a form |
+| `--archive-fallback` | If the page is gone (404, 410, no such host, no connection), read the last copy in the Wayback Machine. The output names its date, and `source` is `archive`. This sends the URL to archive.org |
 | `--state-file PATH` | Read cookies from this file and write them back after each page. The format is Playwright's `storageState`. It turns the cache off and cannot be combined with `--cookie` |
 | `--no-js` | Skip the step that runs page scripts without a browser |
 | `--no-daemon` | Do not use the shared background Chrome |
@@ -111,7 +135,7 @@ The exit code is 0 for success, 1 for a failed fetch and 2 for wrong arguments. 
 ## Safety
 
 - **Untrusted URLs.** Use `--public-only` whenever the URLs come from search results, web pages or an AI agent. It stops them from reaching your local network. It also never returns a cached page that an earlier run fetched without the option. It fetches that page again, or fails if the address is internal.
-- **Secrets on the command line.** Other users of the machine can see command-line arguments. Put a proxy password in `ZRAWL_PROXIES` instead of `--proxy`.
+- **Secrets on the command line.** Other users of the machine can see command-line arguments. Put a proxy password in `ZRAWL_PROXIES` instead of `--proxy`, and an API token in a file for `--token-file`.
 - **Batches.** With `--stdin`, `--header` and `--cookie` go to every site in the list.
 - **State files.** A state file holds login cookies. Zrawl writes it with mode 0600, replaces it atomically and refuses a symbolic link. Do not let two commands write the same file at once, because the last one wins.
 
@@ -136,6 +160,8 @@ Set `ZRAWL_CHROME_PATH` to choose the browser.
 | X | `api.fxtwitter.com`, then `api.vxtwitter.com` for posts. Both are third-party mirrors that are not run by X, and they see which post or profile you ask for | The mirror stops, changes its format or limits requests |
 | Reddit | The JSON of `old.reddit.com`, with the user agents of link-preview bots (`Twitterbot`, `facebookexternalhit`, `Discordbot`) | Reddit stops answering those user agents, or limits requests |
 | Stack Exchange | The official API without a key | 300 requests a day for each IP address. A question takes two |
+| npm | The JSON of `registry.npmjs.org` and the README from `unpkg.com` | A package whose README has another name shows the copy in the registry, or none |
+| e-Gov law search | The official API of `laws.e-gov.go.jp` | The API changes its format. Figures and forms are left out |
 
 These readers do not receive your `--header`, `--cookie` and `--state-file` values. Add `--tier browser` to open the page itself with them.
 

@@ -27,7 +27,19 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
   it declares under its own address.
 - `zrawl map` lists the URLs of a site without a browser.
 
+- Laws in the e-Gov search and npm packages are read from their public APIs.
+- `--archive-fallback` reads a page that is gone from the Wayback Machine and
+  says so, with the date of the copy.
+- Several URLs, local files and POST requests work, and a batch can be resumed
+  with `--checkpoint`.
+- Login pages, consent walls and congestion notices are typed failures, and the
+  exit code tells them apart.
+- `--token-file` sends an API token to one host without showing it.
+
 ### Output
+- `--section` takes several numbers or the text of a heading. `--tables`,
+  `--token-budget`, `--fields`, `--out`, `--wrap-untrusted` and `--format html`
+  choose what comes back.
 - `--outline`, `--section`, `--query`, `--select`, `--links` and `--max-chars`
   return part of a page.
 - `--json` adds metadata, such as the author, the dates and the page type.
