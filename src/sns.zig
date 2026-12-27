@@ -494,7 +494,7 @@ fn xConversationPage(arena: Allocator, id: []const u8, cursor: []const u8) Alloc
     }) };
 }
 
-fn percentEncode(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn percentEncode(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (text) |c| {
         if (std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "-._~", c) != null) try out.append(arena, c) else try out.print(arena, "%{X:0>2}", .{c});

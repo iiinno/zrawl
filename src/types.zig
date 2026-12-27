@@ -24,7 +24,13 @@ pub const OutputFormat = enum {
     html,
 };
 
-pub const CacheSource = enum { live, cached, stale_cache };
+pub const CacheSource = enum {
+    live,
+    cached,
+    stale_cache,
+    /// The page is gone; this is a copy that a web archive kept.
+    archive,
+};
 
 pub const WafVendor = enum {
     none,

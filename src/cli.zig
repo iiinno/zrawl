@@ -69,6 +69,8 @@ pub const usage =
     \\                         ファイルのトークンを、このホストへの https の要求にだけ付ける。何度でも書ける
     \\                         中身はトークンだけか「名前: 値」。本人だけが読めるファイル(chmod 600)に限る
     \\                         そのホストは HTTP の段だけで取り、キャッシュしない
+    \\  --archive-fallback     消えたページ(404、410、名前を引けない、つながらない)を、Wayback Machine の
+    \\                         最後の写しから読む。URL を archive.org に送る。写しの日付を必ず付ける
     \\  --no-js                ページのスクリプトを、ブラウザを使わずに実行する段を飛ばす
     \\  --no-daemon            常駐している Chrome を使わず、取得のたびに起動する
     \\
@@ -152,6 +154,8 @@ pub const AutoOptions = struct {
     /// `state.zig` で読み書きする。パスは報告に出してよいが、中身は出さない。`cookie` とは併用しない。
     state_file: ?[]const u8 = null,
     token_files: []const TokenFile = &.{},
+    /// 消えたページを Wayback Machine から読む。頼まれた URL を外へ送るので、既定では使わない。
+    archive_fallback: bool = false,
     wait_for: ?[]const u8 = null,
     no_daemon: bool = false,
     /// 取得した HTML から、この CSS セレクタに合う要素だけを本文にする。空白だけではない。
@@ -268,6 +272,7 @@ const Flag = enum {
     @"--method",
     @"--data",
     @"--token-file",
+    @"--archive-fallback",
 
     /// 値を誤りの報告に載せてはいけないか。
     fn isSecret(flag: Flag) bool {
@@ -353,7 +358,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
             after_secret = true;
         }
         switch (flag) {
-            .@"--tables", .@"--wrap-untrusted", .@"--md", .@"--json", .@"--text", .@"--no-cache", .@"--public-only", .@"--allow-private", .@"--no-daemon", .@"--stdin", .@"--outline", .@"--prefer-markdown", .@"--links", .@"--keep-title", .@"--no-js" => {
+            .@"--archive-fallback", .@"--tables", .@"--wrap-untrusted", .@"--md", .@"--json", .@"--text", .@"--no-cache", .@"--public-only", .@"--allow-private", .@"--no-daemon", .@"--stdin", .@"--outline", .@"--prefer-markdown", .@"--links", .@"--keep-title", .@"--no-js" => {
                 if (inline_value != null) return error.InvalidValue;
                 switch (flag) {
                     .@"--md" => format = .md,
@@ -366,6 +371,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                     .@"--stdin" => opts.stdin = true,
                     .@"--outline" => try setView(&opts, .outline),
                     .@"--tables" => try setView(&opts, .tables),
+                    .@"--archive-fallback" => opts.archive_fallback = true,
                     .@"--wrap-untrusted" => opts.wrap_untrusted = true,
                     .@"--prefer-markdown" => opts.prefer_markdown = true,
                     .@"--links" => {
@@ -736,6 +742,9 @@ pub const Report = struct {
     tables: ?[]const query.Table = null,
     /// `--format html` を指定したときだけ入る、届いたままの HTML。
     html: ?[]const u8 = null,
+    /// `source` が `archive` のときだけ入る、写しの日時(ISO 8601)と、それを人が見る URL。
+    archived_at: ?[]const u8 = null,
+    archive_url: ?[]const u8 = null,
 
     pub fn ok(report: Report) bool {
         return report.source != null;
@@ -907,7 +916,7 @@ pub const Ledger = struct {
 
     /// 取り直しても同じ結果になるものだけを、済んだことにする。
     fn settles(report: Report) bool {
-        if (report.ok()) return report.error_kind == null;
+        if (report.ok()) return report.error_kind == null or report.source == .archive;
         return !report.retryable() and switch (report.error_kind orelse .internal) {
             .http_error, .invalid_url, .unsupported_type, .section_not_found, .no_tables, .select_no_match => true,
             else => false,
@@ -1053,6 +1062,10 @@ pub fn writeReport(stdout: *Writer, stderr: *Writer, style: Style, report: Repor
         }
         return;
     }
+    // stdout だけを読む相手にも、いまのページではないと分かるようにする。
+    if (report.source == .archive and style.format != .html) try stdout.print("{s}注意: 元のページは取得できません。{s} に保存された写しです: {s}\n\n", .{
+        if (style.format == .md) "> " else "", report.archived_at orelse "", report.archive_url orelse "",
+    });
     if (report.source == .stale_cache) try stderr.writeAll("注意: 取得に失敗したため、期限切れのキャッシュを返します\n") else if (report.error_message) |message| try stderr.print("注意: {s}\n", .{message});
     if (report.query_matched == false) try stderr.writeAll("注意: 語に一致する節がないため、ページの先頭を返します\n");
     if (report.truncated) try stderr.writeAll("注意: 文字数の上限のため、本文を途中までにしました\n");
@@ -1201,6 +1214,7 @@ pub const json_fields = [_][]const u8{
     "waf_vendor",     "description",   "author",       "published_at", "modified_at",
     "canonical_url",  "language",      "site_name",    "page_type",   "links_count",
     "links",          "retryable",     "body_excerpt", "tables",
+    "archived_at",    "archive_url",
 };
 
 /// `--fields` で選んだ項目だけを書く。
@@ -1317,6 +1331,8 @@ pub fn writeJsonLine(out: *Writer, style: Style, report: Report) Writer.Error!vo
         }
         try js.endArray();
     } else try js.write(null);
+    try f.string("archived_at", report.archived_at);
+    try f.string("archive_url", report.archive_url);
     try js.endObject();
     try out.writeByte('\n');
 }
@@ -1744,7 +1760,7 @@ test "トークンの上限、表、目印は、どの出し方にも同じよ�
     try testing.expectEqualStrings("a\tb\n1\tx y\n2\tz\n", text.out.written());
     var json = try Output.init(.json, tables);
     defer json.deinit();
-    try testing.expect(std.mem.find(u8, json.out.written(), "\"tables\":[{\"heading\":\"料金\",\"rows\":[[\"a\",\"b\"],[\"1\",\"x y\"],[\"2\",\"z\"]]}]") != null);
+    try testing.expect(std.mem.find(u8, json.out.written(), "\"tables\":[{\"heading\":\"料金\",\"rows\":[[\"a\",\"b\"],[\"1\",\"x y\"],[\"2\",\"z\"]]}],") != null);
     const clipped = try applyView(arena, page, .{ .url = "u", .view = .tables, .max_chars = 42 });
     try testing.expect(clipped.truncated);
     try testing.expectEqual(2, clipped.tables.?[0].rows.len);
@@ -1947,7 +1963,7 @@ test "成功の JSON" {
     defer output.deinit();
     try testing.expectEqualStrings("", output.err.written());
     try testing.expectEqualStrings(
-        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null}
+        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null}
         \\
     , output.out.written());
 }
@@ -1961,7 +1977,7 @@ test "メタデータとリンクの JSON" {
     });
     defer output.deinit();
     try testing.expect(std.mem.endsWith(u8, output.out.written(),
-        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null,"tables":null}
+        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null}
         \\
     ));
 }
