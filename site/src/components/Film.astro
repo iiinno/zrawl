@@ -1,0 +1,35 @@
+---
+import type { Copy } from '../i18n/copy';
+import type { film } from '../lib/film';
+interface Props { t: Copy['film']; film: NonNullable<ReturnType<typeof film>> }
+const { t, film: f } = Astro.props;
+---
+<!-- 縮んだ帯として置き、押すと縦に開いて再生する。音も動きも、押すまで出さない -->
+<section id="film" data-ground="ink">
+  <h2 class="vh">{t.title}</h2>
+  <details>
+    <summary>
+      <img src={f.poster} alt="" width="1920" height="1080" loading="lazy" decoding="async" />
+      {f.loop && <video class="loop" src={f.loop} muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>}
+      <span class="open">{t.open}</span>
+    </summary>
+    <video class="film" src={f.video} poster={f.poster} controls playsinline preload="none" width="1920" height="1080" aria-label={t.title}></video>
+  </details>
+</section>
+
+<style>
+  section { position: relative; }
+  summary { position: relative; display: block; height: var(--bar-1); overflow: clip; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  img, .loop { position: absolute; left: 0; top: 50%; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; transform: translateY(-50%); }
+  .loop { opacity: 0; }
+  summary[data-live] .loop { opacity: 1; }
+  .open { position: absolute; left: var(--edge); bottom: 0; background: var(--sora); color: var(--ink); font-weight: 750; font-size: var(--t-3); line-height: 1; padding: var(--s-4) var(--s-5); min-height: 64px; display: flex; align-items: center; transition: transform var(--d-1) var(--ease-press); }
+  summary:hover .open { transform: translateY(-4px); box-shadow: 0 4px 0 var(--sora); }
+  summary:focus-visible { outline-offset: -6px; }
+  details[open] summary { display: none; }
+  .film { width: 100%; height: auto; max-height: 100svh; background: var(--ink); }
+  .film[data-open] { animation: open var(--d-6) var(--ease-press); }
+  @keyframes open { from { clip-path: inset(41% 0); } to { clip-path: inset(0); } }
+  @media (max-width: 640px) { .open { font-size: var(--t-1); min-height: 52px; } }
+</style>

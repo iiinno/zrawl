@@ -1,0 +1,70 @@
+---
+import type { Copy, Lang } from '../i18n/copy';
+import { siblingSite } from '../../site.config.mjs';
+import Phrase from './Phrase.astro';
+import Cmd from './Cmd.astro';
+import CopyButton from './CopyButton.astro';
+interface Props { t: Copy['pipe']; copy: Copy['start']; lang: Lang; pages: { url: string; title: string }[]; excerpt: string }
+const { t, copy, lang, pages, excerpt } = Astro.props;
+const find = 'zigxng search "sqlite write-ahead logging checkpoint" --urls-only';
+const read = 'zrawl auto --stdin --public-only';
+const partner = lang === 'ja' ? siblingSite : `${siblingSite}en/`;
+const short = (url: string) => { const u = new URL(url); return { host: u.host.replace(/^www\./, ''), path: u.pathname }; };
+---
+<section class="sec" id="pipe">
+  <div class="say">
+    <h2 class="t-heading h2"><Phrase text={t.title} /></h2>
+    <div>
+      <p class="text">{t.text}</p>
+      <a class="btn" data-kind="line" href={partner}>{t.button}</a>
+    </div>
+  </div>
+  <div class="join">
+    <p class="part mono"><span><Cmd text={find} /></span></p>
+    <p class="part mono"><span class="vh"> | </span><span><Cmd text={read} /></span><CopyButton t={copy} text={`${find} | ${read}`} /></p>
+    <ol class="urls" aria-label={t.urls} lang="en">{pages.map((p) => <li><b>{short(p.url).host}</b><span>{short(p.url).path}</span></li>)}</ol>
+    <ol class="texts" aria-label={t.texts} lang="en">{pages.map((p, i) => <li><b>{p.title}</b>{i === 0 && <p>{excerpt}</p>}</li>)}</ol>
+  </div>
+</section>
+
+<style>
+  .sec { background: var(--kaki); --bg: var(--kaki); --rule: var(--ink); }
+  .say { grid-column: 2 / 4; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: var(--mid); }
+  .btn { margin-top: var(--s-5); }
+  .sec { --mid: 40px; }
+  /* 中央の縦線は、コマンドの `|` そのもの */
+  .join { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: var(--mid); row-gap: var(--s-3); margin-top: var(--s-8); position: relative; }
+  .join::before { content: ""; position: absolute; left: 50%; top: calc(var(--s-4) * -1); bottom: calc(var(--s-4) * -1); width: var(--s-4); margin-left: calc(var(--s-4) / -2); background: var(--ink); }
+  .part { background: var(--ink); color: var(--paper); font-size: .9375rem; line-height: 1.7; padding: var(--s-4) var(--s-5); display: flex; align-items: center; min-height: 92px; }
+  .part:nth-child(1) { padding-left: var(--edge); }
+  .part:nth-child(2) { padding-right: var(--edge); justify-content: space-between; gap: var(--s-4); }
+  .part > span:not(.vh) { flex: 1; }
+  .urls { display: grid; gap: var(--s-3); }
+  /* 左は同じ厚み、右は上から √2 ずつ薄くなる */
+  .urls li { background: var(--ink); color: var(--paper); padding: var(--s-2) var(--s-5) var(--s-2) var(--edge); display: flex; flex-direction: column; justify-content: center; line-height: 1.4; min-height: 0; }
+  .urls b { font-size: var(--t-1); font-weight: 750; }
+  .urls span { overflow-wrap: anywhere; color: var(--muted-ink); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
+  .texts { display: flex; flex-direction: column; gap: var(--s-3); }
+  .texts li { background: var(--paper); padding: 0 var(--edge) 0 var(--s-5); min-height: var(--b); display: flex; flex-direction: column; justify-content: center; line-height: 1.35; }
+  .texts li:nth-child(1) { --b: 200px; font-size: var(--t-3); }
+  .texts li:nth-child(2) { --b: 141px; font-size: var(--t-3); }
+  .texts li:nth-child(3) { --b: 100px; font-size: var(--t-2); }
+  .texts li:nth-child(4) { --b: 71px; font-size: var(--t-0); }
+  .texts li:nth-child(5) { --b: 50px; font-size: var(--t-0); }
+  .texts p { font-size: var(--t-0); line-height: 1.6; margin-top: var(--s-2); max-width: 34em; }
+  @media (max-width: 960px) {
+    .say { grid-column: 2; display: block; } .say .text { margin-top: var(--s-5); }
+  }
+  @media (max-width: 760px) {
+    .join { grid-template-columns: minmax(0, 1fr); row-gap: var(--s-2); margin-top: var(--s-7); }
+    .join::before { display: none; }
+    .join > * { grid-row: auto; }
+    .part, .part:nth-child(1), .part:nth-child(2) { padding: var(--s-4) var(--edge); min-height: 0; font-size: .875rem; }
+    .urls { order: 1; gap: var(--s-1); } .part:nth-child(2) { order: 2; margin-top: var(--s-2); position: relative; } .texts { order: 3; gap: var(--s-1); }
+    /* 縦に積むときは、つなぐ線も縦のまま中央に置く */
+    .part:nth-child(2)::before { content: ""; position: absolute; left: 50%; bottom: 100%; width: var(--s-4); height: var(--s-3); margin-left: calc(var(--s-4) / -2); background: var(--ink); }
+    .urls li { padding-inline: var(--edge); min-height: 60px; } .urls b { font-size: var(--t-0); } .urls span { font-size: .875rem; }
+    .texts li, .texts li:nth-child(n) { padding: var(--s-3) var(--edge); }
+    .texts li:nth-child(1) { --b: 150px; font-size: var(--t-1); } .texts li:nth-child(2) { --b: 106px; font-size: var(--t-1); } .texts li:nth-child(3) { --b: 75px; font-size: var(--t-0); } .texts li:nth-child(4) { --b: 53px; } .texts li:nth-child(5) { --b: 44px; }
+  }
+</style>

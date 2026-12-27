@@ -1,0 +1,6 @@
+/* 書体は scripts/fonts.sh で使う文字だけに絞り、自分で配信する。ライセンスは public/licenses/OFL-*.txt */
+@font-face { font-family: "Archivo"; src: url("../fonts/Archivo.woff2") format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; }
+/* 日本語の文では、… や “ ” を Murecho で出すため、英数字だけを Archivo にする */
+@font-face { font-family: "Archivo Mix"; src: url("../fonts/Archivo.woff2") format("woff2"); font-weight: 100 900; font-stretch: 62% 125%; font-display: swap; unicode-range: U+0020-007E, U+00A0, U+00A9, U+00B1, U+00D7; }
+@font-face { font-family: "Murecho"; src: url("../fonts/Murecho.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Martian Mono"; src: url("../fonts/MartianMono.woff2") format("woff2"); font-weight: 100 800; font-stretch: 75% 112.5%; font-display: swap; }

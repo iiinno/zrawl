@@ -1,0 +1,12 @@
+---
+/** Zrawl が返した Markdown の行。記号も消さずに出す */
+import type { Line } from '../lib/markdown';
+interface Props { lines: Line[] }
+const { lines } = Astro.props;
+---
+{lines.map((line) => {
+  const inner = line.spans.map((s) =>
+    s.kind === 'mark' ? <span class="md">{s.text.split(/(?<=[^/:]\/)/).map((part, i) => <>{i > 0 && <wbr />}{part}</>)}</span> : s.kind === 'strong' ? <strong>{s.text}</strong> : s.kind === 'code' ? <code>{s.text}</code> : s.text);
+  if (line.kind === 'code') return <pre class="l l-code mono"><span class="md">```</span>{'\n'}{line.spans[0].text}{'\n'}<span class="md">```</span></pre>;
+  return <p class={`l l-${line.kind}`}>{line.mark && <span class="md md-lead">{line.mark} </span>}{inner}</p>;
+})}

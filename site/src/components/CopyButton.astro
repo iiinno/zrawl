@@ -1,0 +1,11 @@
+---
+interface Props { t: { copy: string; copied: string }; text: string; label?: string }
+const { t, text, label } = Astro.props;
+---
+<button class="copy js-only" type="button" data-copy={text} data-done={t.copied} aria-label={label}><span>{t.copy}</span></button>
+<style>
+  .copy { appearance: none; border: 0; background: none; color: inherit; font: 700 1rem/1 var(--font-sans); font-stretch: 100%; min-height: 44px; min-width: 44px; padding: 0 var(--s-4); box-shadow: inset 0 0 0 2px currentColor; cursor: pointer; white-space: nowrap; transition: transform var(--d-1) var(--ease-press); }
+  .copy:hover { transform: translateY(4px); }
+  .copy[data-ok] { background: var(--sora); color: var(--ink); box-shadow: none; }
+  .copy:focus-visible { outline-color: currentColor; }
+</style>

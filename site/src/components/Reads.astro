@@ -1,0 +1,33 @@
+---
+import type { Copy } from '../i18n/copy';
+import Phrase from './Phrase.astro';
+interface Props { t: Copy['reads'] }
+const { t } = Astro.props;
+---
+<section class="sec" id="reads">
+  <h2 class="t-heading h2"><Phrase text={t.title} /></h2>
+  <ul class="t-display">{t.rows.map((row) => <li><Phrase text={row} /></li>)}</ul>
+</section>
+
+<style>
+  .sec { row-gap: var(--s-7); }
+  #reads { padding-top: var(--s-7); }
+  .sec > * { grid-column: 2 / 4; }
+  /* 上がいちばん重い。大きさは √2 ずつ下がる */
+  ul { display: grid; gap: var(--s-3); line-height: 1.08; }
+  li { word-break: keep-all; font-size: min(var(--v), var(--px)); }
+  li:nth-child(1) { --v: 12.5cqw; --px: 11.3125rem; margin-left: -.03em; }
+  li:nth-child(2) { --v: 8.9cqw; --px: 8rem; }
+  li:nth-child(3) { --v: 6.1cqw; --px: 5.6875rem; font-stretch: 92%; }
+  li:nth-child(4) { --v: 4.45cqw; --px: 4rem; }
+  li:nth-child(5) { --v: 3.15cqw; --px: 2.8125rem; }
+  @media (max-width: 960px) { .sec > * { grid-column: 2; } #reads { padding-top: var(--s-6); } }
+  @media (max-width: 640px) {
+    li:nth-child(1) { --v: 17.4cqw; }
+    li:nth-child(2) { --v: 14cqw; }
+    li:nth-child(3) { --v: 9.6cqw; font-stretch: 112%; }
+    li:nth-child(4) { --v: 6.7cqw; }
+    li:nth-child(5) { --v: 6.6cqw; }
+    ul { gap: var(--s-4); }
+  }
+</style>

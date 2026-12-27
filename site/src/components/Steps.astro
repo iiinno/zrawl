@@ -1,0 +1,76 @@
+---
+import type { Copy } from '../i18n/copy';
+import Phrase from './Phrase.astro';
+interface Props { t: Copy['steps'] }
+const { t } = Astro.props;
+const start = 1;
+---
+<section class="sec" id="steps" data-split="left">
+  <div class="say">
+    <h2 class="t-heading h2"><Phrase text={t.title} /></h2>
+    <p class="text">{t.text}</p>
+    <fieldset class="pick">
+      <legend>{t.ask}</legend>
+      {t.cases.map((c, i) => <label><input type="radio" name="case" value={c.stop} checked={i === start} />{c.label}</label>)}
+    </fieldset>
+    <div class="told" aria-live="polite">{t.cases.map((c) => <p data-at={c.stop}>{c.note}</p>)}</div>
+  </div>
+  <ol class="bars">
+    {t.names.map((s, i) => (
+      <li data-step={i + 1}>
+        <p><span class="n">{i + 1}</span><span class="name">{s.name}</span>{s.detail && <small>{s.detail}</small>}</p>
+        <p class="on" aria-hidden="true"><span class="n">{i + 1}</span><span class="name">{s.name}</span>{s.detail && <small>{s.detail}</small>}</p>
+      </li>
+    ))}
+  </ol>
+  {t.count && <p class="count">{t.count}</p>}
+</section>
+
+<style>
+  .sec { row-gap: var(--s-6); }
+  .say { grid-column: 3; grid-row: 1; padding-left: var(--s-8); }
+  .pick { margin-top: var(--s-6); }
+  .told { margin-top: var(--s-4); min-height: 3.7em; font-weight: 600; }
+  .told p { display: none; }
+
+  /* 1 段目を薄く、5 段目を厚く。使わなかった段は枠だけ。左は画面の端まで出す */
+  .bars { grid-column: 1 / 3; grid-row: 1; display: flex; flex-direction: column; gap: var(--s-3); }
+  .bars li { position: relative; flex: none; height: var(--b); font-size: var(--f); font-weight: 750; }
+  .bars li:nth-child(1) { --b: var(--bar-5); --f: var(--t-1); }
+  .bars li:nth-child(2) { --b: var(--bar-4); --f: var(--t-3); }
+  .bars li:nth-child(3) { --b: var(--bar-3); --f: min(2.9cqw, var(--t-5)); }
+  .bars li:nth-child(4) { --b: var(--bar-2); --f: min(3.75cqw, var(--t-7)); }
+  .bars li:nth-child(5) { --b: var(--bar-1); --f: min(4.45cqw, var(--t-8)); }
+  .bars p { position: absolute; inset: 0; display: flex; align-items: center; gap: .55em; padding-left: var(--edge); line-height: 1; white-space: nowrap; font-stretch: 112%; font-feature-settings: "palt"; box-shadow: inset 0 0 0 2px var(--ink); }
+  .bars .n { font-variant-numeric: tabular-nums; font-weight: 430; min-width: .62em; }
+  .bars small { font-size: max(.42em, .875rem); font-weight: 600; font-stretch: 100%; }
+  .bars .on { background: var(--ink); color: var(--sora); clip-path: inset(0 0 100% 0); transition: clip-path var(--d-5) var(--ease-press) calc((var(--i) - 1) * var(--d-1)); }
+  .bars li:nth-child(1) { --i: 1; } .bars li:nth-child(2) { --i: 2; } .bars li:nth-child(3) { --i: 3; } .bars li:nth-child(4) { --i: 4; }
+
+  .sec:has([value="1"]:checked) li:nth-child(-n + 1) .on,
+  .sec:has([value="2"]:checked) li:nth-child(-n + 2) .on,
+  .sec:has([value="3"]:checked) li:nth-child(-n + 3) .on,
+  .sec:has([value="4"]:checked) li:nth-child(-n + 4) .on { clip-path: inset(0); }
+  .sec:has([value="1"]:checked) [data-at="1"],
+  .sec:has([value="2"]:checked) [data-at="2"],
+  .sec:has([value="3"]:checked) [data-at="3"],
+  .sec:has([value="4"]:checked) [data-at="4"] { display: block; }
+
+  .count { grid-column: 2 / 4; font-size: var(--t-3); font-weight: 600; line-height: 1.5; max-width: 30em; }
+
+  @media (max-width: 960px) {
+    .bars li:nth-child(3) { --f: var(--t-4); } .bars li:nth-child(4) { --f: var(--t-6); } .bars li:nth-child(5) { --f: var(--t-7); }
+    .say { grid-column: 2; grid-row: auto; padding-left: 0; }
+    .bars { grid-column: 1 / -1; grid-row: auto; gap: var(--s-2); }
+    .count { grid-column: 2; font-size: var(--t-2); }
+    .pick { margin-top: var(--s-5); }
+  }
+  @media (max-width: 640px) {
+    .bars li:nth-child(1) { --f: .9375rem; }
+    .bars li:nth-child(2) { --f: var(--t-0); }
+    .bars li:nth-child(3) { --f: min(5cqw, var(--t-1)); }
+    .bars li:nth-child(4) { --f: var(--t-3); }
+    .bars li:nth-child(5) { --f: 1.75rem; }
+    .count { font-size: var(--t-1); }
+  }
+</style>

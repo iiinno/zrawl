@@ -1,0 +1,37 @@
+{
+  "updated": "2026-12-27",
+  "zigxng": {
+    "engines": 23,
+    "hit5_pct": 92,
+    "hit5_questions": 60,
+    "median_ms": 902,
+    "peak_mib": 39.1,
+    "binary_mib": 10.7,
+    "hit1": 47,
+    "hit5": 55,
+    "rust_hit1": 29,
+    "rust_hit5": 43,
+    "rust_median_ms": 1196,
+    "slowest_ms": 2152,
+    "rust_slowest_ms": 1644,
+    "rust_peak_mib": 67.2,
+    "measured": "2026-12-27",
+    "excerpt_chars": 133,
+    "rust_excerpt_chars": 265
+  },
+  "zrawl": {
+    "pages_read": 38,
+    "pages_total": 40,
+    "false_success": 0,
+    "chrome_pages": 3,
+    "median_s": 0.47,
+    "median_mib": 5.2,
+    "batch_urls": 100,
+    "batch_s": 50.6,
+    "article_f1": 0.9778,
+    "article_f1_next": 0.9739,
+    "article_f1_next_name": "rs_trafilatura",
+    "binary_mib": 12.2,
+    "measured": "2026-12-27"
+  }
+}

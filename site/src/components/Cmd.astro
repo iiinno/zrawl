@@ -1,0 +1,7 @@
+---
+/** コマンド。`--public-only` のような指定の途中では行を分けない */
+interface Props { text: string }
+const parts = Astro.props.text.split(/(\s-\S+)/);
+---
+{parts.map((part) => /^\s-/.test(part) ? <>{part[0]}<span class="flag">{part.slice(1)}</span></> : part)}
+<style>.flag { white-space: nowrap; }</style>

@@ -1,0 +1,6 @@
+---
+/** `/` の所に <wbr> を入れ、バッククォートの中はコードの書体にする */
+interface Props { text: string }
+const parts = Astro.props.text.split(/(`[^`]+`|\/)/).filter(Boolean);
+---
+{parts.map((part) => part === '/' ? <wbr /> : part.startsWith('`') ? <code>{part.slice(1, -1)}</code> : part)}

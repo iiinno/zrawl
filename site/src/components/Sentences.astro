@@ -1,0 +1,7 @@
+---
+/** 文ごとのまとまり。次の文が行の残りに入らないときは、文の頭から改行する */
+interface Props { text: string }
+const parts = Astro.props.text.split(/(?<=。)|(?<=\.) (?=[A-Z])/);
+---
+{parts.map((part, i) => <>{i > 0 && ' '}<span>{part}</span></>)}
+<style>span { display: inline-block; }</style>

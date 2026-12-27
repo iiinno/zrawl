@@ -1,0 +1,32 @@
+---
+import Base from '../components/Base.astro';
+import Lockup from '../components/Lockup.astro';
+import { pagePath } from '../lib/links';
+---
+<Base lang="ja" title="ページが見つかりません | Zrawl" description="このアドレスにはページがありません。" ogAlt="" index={false}>
+  <main data-ground="brand">
+    <a class="logo" href={pagePath('ja')} aria-label="Zrawl"><Lockup /></a>
+    <!-- 404 のページを Zrawl に渡したときに返る種類 -->
+    <p class="kind mono">http_error</p>
+    <div class="two">
+      <div>
+        <h1 class="t-heading">このアドレスには<wbr />ページがありません</h1>
+        <a class="btn" href={pagePath('ja')}>最初のページへ</a>
+      </div>
+      <div lang="en">
+        <h2 class="t-heading">There is no page<br />at this address</h2>
+        <a class="btn" data-kind="line" href={pagePath('en')}>Go to the first page</a>
+      </div>
+    </div>
+  </main>
+</Base>
+<style>
+  main { min-height: 100svh; display: flex; flex-direction: column; padding: 0 var(--edge) var(--s-8); }
+  .logo { display: flex; align-items: center; min-height: 72px; align-self: flex-start; }
+  .logo :global(svg) { height: 28px; width: auto; }
+  .kind { flex: 1; min-height: var(--bar-1); display: flex; align-items: flex-end; margin: var(--s-6) calc(var(--edge) * -1) 0 0; padding: var(--s-5); box-shadow: inset 0 0 0 2px var(--ink); margin-right: 0; font-size: clamp(2.375rem, 9cqw, 8rem); font-weight: 700; line-height: 1; }
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--s-7); margin-top: var(--s-7); }
+  h1, h2 { font-size: clamp(1.6875rem, 2.8cqw, 2.375rem); }
+  .btn { margin-top: var(--s-5); }
+  @media (max-width: 640px) { .two { grid-template-columns: minmax(0, 1fr); } }
+</style>

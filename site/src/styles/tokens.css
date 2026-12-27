@@ -1,0 +1,94 @@
+/* brand/tokens.css の写し。@font-face だけを fonts.css に分けた。色と寸法はここの名前で書く */
+:root {
+  --ink: #24110A; /* 墨: 文字、帯、暗い地 */
+  --paper: #F3F4F6; /* 紙: 明るい地。黄みを入れない */
+  --white: #FFFFFF; /* 白: 明るい地の上の面、技術の帯 */
+  --kaki: #FF6416; /* 柿: ZigXNG の色。面で使う */
+  --sora: #A9D3F5; /* 空: Zrawl の色。面で使う */
+  --kaki-deep: #A83A00; /* 柿渋: 明るい地の上の ZigXNG の文字、リンク */
+  --sora-deep: #1C5C8C; /* 藍: 明るい地の上の Zrawl の文字、リンク */
+  --ink-2: #3A2219; /* 墨の面: 暗い地の上の面 */
+  --muted: #6A554C; /* 薄墨: 明るい地の補助の文字 */
+  --muted-ink: #C6B4AA; /* 灰汁: 暗い地の補助の文字 */
+  --line: #D5D3D4; /* 罫: 明るい地の線 */
+  --line-ink: #5A3F33; /* 暗い罫: 暗い地の線 */
+
+  --strip-web: #A9D3F5; /* Web 全般 */
+  --strip-news: #FFCB45; /* ニュース */
+  --strip-tech: #FFFFFF; /* 技術 */
+  --strip-paper: #FFB9CB; /* 論文 */
+  --strip-ref: #C9DF7A; /* 百科・法令 */
+  --strip-manual: #CFC6C1; /* 指定したときだけ */
+
+  --font-sans: "Archivo", "Murecho", system-ui, sans-serif;
+  --font-mono: "Martian Mono", "Murecho", ui-monospace, monospace;
+
+  --t-0: 1rem;
+  --t-1: 1.1875rem;
+  --t-2: 1.4375rem;
+  --t-3: 1.6875rem;
+  --t-4: 2rem;
+  --t-5: 2.375rem;
+  --t-6: 2.8125rem;
+  --t-7: 3.375rem;
+  --t-8: 4rem;
+  --t-9: 4.75rem;
+  --t-10: 5.6875rem;
+  --t-11: 6.75rem;
+  --t-12: 8rem;
+  --t-13: 11.3125rem;
+  --t-s: 0.8125rem;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 44px;
+  --s-8: 64px;
+  --s-9: 92px;
+  --s-10: 128px;
+  --s-11: 184px;
+
+  --max: 1240px;
+  --gutter: clamp(16px, 6.9vw, 100px);
+  --split: minmax(0, 1.4142fr) minmax(0, 1fr);
+  --split-r: minmax(0, 1fr) minmax(0, 1.4142fr);
+  --strip-gap: 0.222; /* 帯の高さに掛けて、間にする */
+
+  --d-1: 120ms;
+  --d-2: 170ms;
+  --d-3: 240ms;
+  --d-4: 340ms;
+  --d-5: 480ms;
+  --d-6: 680ms;
+  --strip-stagger: 23ms;
+  --ease-align: cubic-bezier(0.12, 0.9, 0.2, 1); /* 横にずれて止まる。ZigXNG */
+  --ease-press: cubic-bezier(0.7, 0, 0.15, 1); /* 縦に縮んで止まる。Zrawl */
+  --ease-leave: cubic-bezier(0.6, 0, 1, 0.6); /* 画面の外へ出る */
+
+  /* 役割。部品は下の名前だけを使う */
+  --bg: var(--paper); --surface: var(--white); --text: var(--ink); --text-2: var(--muted); --rule: var(--line);
+  --brand: var(--kaki); --on-brand: var(--ink); --link: var(--kaki-deep);
+  --other: var(--sora); /* 相方の色 */
+}
+:root:lang(ja) { --font-sans: "Archivo Mix", "Murecho", system-ui, sans-serif; }
+
+[data-product="zigxng"] { --brand: var(--kaki); --link: var(--kaki-deep); --other: var(--sora); }
+[data-product="zrawl"]  { --brand: var(--sora); --link: var(--sora-deep); --other: var(--kaki); }
+
+/* 暗い地。画面全体にも、1 つの節にも付けられる */
+[data-ground="ink"] { --bg: var(--ink); --surface: var(--ink-2); --text: var(--paper); --text-2: var(--muted-ink); --rule: var(--line-ink); --link: var(--brand); background: var(--bg); color: var(--text); }
+/* 製品の色の地。文字は墨だけ */
+[data-ground="brand"] { --bg: var(--brand); --surface: var(--white); --text: var(--ink); --text-2: var(--ink); --rule: var(--ink); --link: var(--ink); background: var(--bg); color: var(--text); }
+
+/* 文字の形 */
+.t-display { font-family: var(--font-sans); font-weight: 850; font-stretch: 125%; letter-spacing: -0.02em; line-height: 1.02; }
+.t-heading { font-family: var(--font-sans); font-weight: 750; font-stretch: 112%; letter-spacing: -0.01em; line-height: 1.25; }
+.t-body    { font-family: var(--font-sans); font-weight: 430; line-height: 1.6; }
+.t-code    { font-family: var(--font-mono); font-weight: 430; font-stretch: 87.5%; line-height: 1.7; font-size: 0.875em; font-variant-ligatures: none; }
+:lang(ja) .t-display, .t-display:lang(ja) { font-weight: 900; line-height: 1.18; font-feature-settings: "palt"; }
+:lang(ja) .t-heading, .t-heading:lang(ja) { font-weight: 800; line-height: 1.4; font-feature-settings: "palt"; }
+:lang(ja) .t-body, .t-body:lang(ja) { line-height: 1.85; }
+@media (max-width: 640px) { .t-code { font-stretch: 75%; } }

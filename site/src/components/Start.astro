@@ -1,0 +1,49 @@
+---
+import type { Copy } from '../i18n/copy';
+import { blob } from '../../site.config.mjs';
+import Phrase from './Phrase.astro';
+import Cmd from './Cmd.astro';
+import CopyButton from './CopyButton.astro';
+interface Props { t: Copy['start'] }
+const { t } = Astro.props;
+---
+<section class="sec" id="start" data-ground="ink">
+  <div class="say">
+    <h2 class="t-heading h2"><Phrase text={t.title} /></h2>
+    <p class="text">{t.text}</p>
+    <h3>{t.needs.title}</h3>
+    <ul class="needs">{t.needs.items.map((item) => <li><Phrase text={item} /></li>)}</ul>
+  </div>
+  <div class="go">
+    <ol>
+      {t.steps.map((s) => (
+        <li>
+          <h3>{s.title}</h3>
+          <CopyButton t={t} text={s.code} label={`${t.copy}: ${s.title}`} />
+          <pre class="mono"><Cmd text={s.code} /></pre>
+        </li>
+      ))}
+    </ol>
+    <h3 class="more">{t.docs.title}</h3>
+    <ul class="docs">{t.docs.links.map((l) => <li><a href={blob(l.path)}>{l.label}</a></li>)}</ul>
+  </div>
+</section>
+
+<style>
+  .say { grid-column: 2; padding-right: var(--s-7); }
+  .say h3 { margin-top: var(--s-7); font-size: var(--t-1); font-weight: 750; }
+  .needs { margin-top: var(--s-3); }
+  .needs li { padding: var(--s-3) 0; box-shadow: inset 0 2px 0 var(--rule); color: var(--muted-ink); }
+  .needs :global(code) { color: var(--paper); overflow-wrap: anywhere; }
+  .go { grid-column: 3; }
+  ol { counter-reset: n; display: grid; gap: var(--s-5); }
+  ol li { counter-increment: n; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); }
+  h3 { font-size: var(--t-1); font-weight: 750; line-height: 1.4; }
+  ol h3::before { content: counter(n) "."; margin-right: .5em; font-weight: 430; }
+  pre { grid-column: 1 / -1; background: var(--ink-2); color: var(--paper); padding: var(--s-4) var(--s-5); font-size: .9375rem; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .more { margin-top: var(--s-7); }
+  .docs { margin-top: var(--s-2); display: flex; flex-wrap: wrap; column-gap: var(--s-6); }
+  .docs a { display: inline-flex; align-items: center; min-height: 44px; }
+  @media (max-width: 960px) { .say { padding-right: 0; } .go { grid-column: 2; margin-top: var(--s-7); } }
+  @media (max-width: 640px) { pre { font-size: .875rem; padding: var(--s-4); } }
+</style>

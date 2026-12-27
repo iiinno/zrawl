@@ -1,0 +1,62 @@
+---
+import { copy, type Lang } from '../i18n/copy';
+import { repoName, repoUrl } from '../../site.config.mjs';
+import { film as findFilm } from '../lib/film';
+import { pagePath } from '../lib/links';
+import { parse, sections as split } from '../lib/markdown';
+import Base from './Base.astro';
+import Hero from './Hero.astro';
+import Steps from './Steps.astro';
+import Film from './Film.astro';
+import Reads from './Reads.astro';
+import Failure from './Failure.astro';
+import Part from './Part.astro';
+import Guard from './Guard.astro';
+import Results from './Results.astro';
+import Pipe from './Pipe.astro';
+import Start from './Start.astro';
+import Foot from './Foot.astro';
+import mdJa from '../samples/react-ja.md?raw';
+import mdEn from '../samples/react-en.md?raw';
+import outlineJa from '../samples/react-ja.outline.txt?raw';
+import outlineEn from '../samples/react-en.outline.txt?raw';
+import htmlJa from '../samples/react-ja.html.json';
+import htmlEn from '../samples/react-en.html.json';
+import pages from '../samples/pipe.json';
+
+interface Props { lang: Lang }
+const { lang } = Astro.props;
+const t = copy(lang, repoUrl, repoName);
+const film = findFilm(lang);
+
+// 実際に読んだページと、そのときの出力。取り方は src/samples/README.md
+const sample = lang === 'ja'
+  ? { url: 'https://ja.react.dev/learn/keeping-components-pure', md: mdJa, outline: outlineJa, html: htmlJa, matched: [1, 3, 7, 10, 11] }
+  : { url: 'https://react.dev/learn/keeping-components-pure', md: mdEn, outline: outlineEn, html: htmlEn, matched: [1, 3, 6, 10] };
+const lines = parse(sample.md);
+const next = lines.findIndex((l) => l.mark === '##');
+const wal = 'WAL provides more concurrency as readers do not block writers and a writer does not block readers. Reading and writing can proceed concurrently.';
+const home = pagePath(lang);
+const otherHref = pagePath(lang === 'ja' ? 'en' : 'ja');
+---
+<Base lang={lang} title={t.meta.title} description={t.meta.description} ogAlt={t.meta.ogAlt}>
+  <a class="skip btn" href="#main">{t.nav.skip}</a>
+  <Hero {t} {lang} url={sample.url} command={['zrawl auto', '--keep-title', sample.url]} html={sample.html} lines={lines.slice(0, next)} more={lines.slice(next, next + 4)} {home} {otherHref} />
+  <main id="main" tabindex="-1">
+    <Steps t={t.steps} />
+    {film && <Film t={t.film} {film} />}
+    <Reads t={t.reads} />
+    <Failure t={t.failure} />
+    <Part t={t.part} url={sample.url} sections={split(sample.md, sample.outline)} matched={sample.matched} />
+    <Guard t={t.guard} />
+    {t.results.rows.length > 0 && <Results t={t.results} />}
+    <Pipe t={t.pipe} copy={t.start} {lang} {pages} excerpt={wal} />
+    <Start t={t.start} />
+  </main>
+  <Foot {t} {lang} {home} {otherHref} />
+  <p class="vh" role="status" id="said"></p>
+</Base>
+
+<script>
+  import '../scripts/page';
+</script>

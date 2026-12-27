@@ -1,0 +1,91 @@
+---
+import type { Copy } from '../i18n/copy';
+import type { Line, Section } from '../lib/markdown';
+import Phrase from './Phrase.astro';
+import Md from './Md.astro';
+interface Props { t: Copy['part']; url: string; sections: Section[]; matched: number[] }
+const { t, url, sections, matched } = Astro.props;
+const start = 1;
+const code = (body: Line[]) => body.find((l) => l.kind === 'code');
+---
+<section class="sec" id="part">
+  <div class="say">
+    <h2 class="t-heading h2"><Phrase text={t.title} /></h2>
+    <fieldset class="pick">
+      <legend>{t.ask}</legend>
+      {t.options.map((o, i) => <label><input type="radio" name="part" value={o.id} checked={i === start} /><code>{o.flag}</code><span>{o.use}</span></label>)}
+    </fieldset>
+    <p class="note">{t.credit}</p>
+  </div>
+  <div class="page">
+    <p class="cmd mono" data-ground="ink">zrawl auto {url} {t.options.map((o) => <b data-for={o.id} class="flag">{o.flag}</b>)}</p>
+    <ol id="parts">
+      {sections.map((s) => {
+        const sample = code(s.body);
+        return (
+          <li class:list={[{ hit: matched.includes(s.id), three: s.id === 3, code: Boolean(sample) }]}>
+            <p class="row mono">{s.row}</p>
+            {s.id === 3 && <div class="full"><Md lines={s.body.slice(0, 5)} /></div>}
+            {matched.includes(s.id) && <div class="cut"><Md lines={s.body.slice(0, 2)} /></div>}
+            {sample && <div class="pre"><Md lines={[sample]} /></div>}
+          </li>
+        );
+      })}
+    </ol>
+  </div>
+</section>
+
+<style>
+  .say { grid-column: 2; padding-right: var(--s-7); }
+  .pick { margin-top: var(--s-6); }
+  .pick code, .pick span { display: block; }
+  .pick code { font-size: 1rem; font-weight: 600; line-height: 1.6; overflow-wrap: anywhere; }
+  .say .note { margin-top: var(--s-5); max-width: 34em; }
+  .page { grid-column: 3; min-height: 690px; }
+  .cmd { padding: var(--s-4) var(--s-5); font-size: .9375rem; line-height: 1.7; overflow-wrap: anywhere; }
+  .flag { white-space: nowrap; }
+  .cmd b { font-weight: 700; color: var(--sora); display: none; }
+  ol { margin-top: var(--s-2); display: grid; gap: var(--s-1); }
+
+  /* 返さない節は墨の線に、返す節は白い紙になる */
+  li { position: relative; min-width: 0; height: 8px; transform-origin: top; background: var(--ink); overflow: clip; }
+  li > * { display: none; }
+  .row { font-size: .875rem; line-height: 1.5; padding: var(--s-2) var(--s-5); overflow-wrap: anywhere; }
+  .full, .cut, .pre { padding: var(--s-4) var(--s-5) var(--s-4) var(--s-7); }
+  li :global(.l) { position: relative; }
+  li :global(.l + .l) { margin-top: var(--s-3); }
+  li :global(.l-li + .l-li) { margin-top: var(--s-1); }
+  li :global(.l-h2) { font-weight: 750; font-size: var(--t-1); line-height: 1.4; }
+  li .full :global(.l-h2) { font-size: var(--t-3); }
+  li :global(.md) { color: var(--muted); font-family: var(--font-mono); font-size: max(.8em, 13px); font-weight: 500; font-stretch: 75%; overflow-wrap: anywhere; }
+  li :global(.md-lead) { position: absolute; right: 100%; margin-right: .5em; white-space: nowrap; }
+  li .cut :global(.l-p) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  li .cut :global(.l + .l) { margin-top: var(--s-1); }
+  .cut { padding-block: var(--s-3); }
+  li :global(.l-code) { font-size: .875rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
+
+  .sec:has([value="outline"]:checked) li,
+  .sec:has([value="section"]:checked) .three,
+  .sec:has([value="query"]:checked) .hit,
+  .sec:has([value="select"]:checked) .code { height: auto; background: var(--white); }
+  .sec:has([value="outline"]:checked) .row,
+  .sec:has([value="section"]:checked) .full,
+  .sec:has([value="query"]:checked) .cut,
+  .sec:has([value="select"]:checked) .pre { display: block; }
+  .sec:has([value="outline"]:checked) [data-for="outline"],
+  .sec:has([value="section"]:checked) [data-for="section"],
+  .sec:has([value="query"]:checked) [data-for="query"],
+  .sec:has([value="select"]:checked) [data-for="select"] { display: inline; }
+
+  @media (max-width: 960px) {
+    .say { padding-right: 0; }
+    .page { grid-column: 2; margin-top: var(--s-6); }
+  }
+  @media (max-width: 640px) {
+    .page { grid-column: 1 / -1; min-height: 0; }
+    .cmd { padding-inline: var(--edge); font-size: .875rem; }
+    .row { padding-inline: var(--edge); }
+    .full, .cut, .pre { padding-inline: calc(var(--edge) + var(--s-5)) var(--edge); }
+    li .full :global(.l-h2) { font-size: var(--t-2); }
+  }
+</style>

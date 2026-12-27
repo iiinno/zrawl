@@ -1,0 +1,49 @@
+---
+import '../styles/base.css';
+import archivo from '../fonts/Archivo.woff2?url';
+import murecho from '../fonts/Murecho.woff2?url';
+import type { Lang } from '../i18n/copy';
+import { absolute, asset, pageUrl } from '../lib/links';
+interface Props { lang: Lang; title: string; description: string; ogAlt: string; index?: boolean }
+const { lang, title, description, ogAlt, index = true } = Astro.props;
+// 外部への通信を、ブラウザの側でも止める
+const csp = "default-src 'none'; img-src 'self' data:; media-src 'self'; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+---
+<!doctype html>
+<html lang={lang} data-product="zrawl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content={csp} />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    {index ? (
+      <>
+        <link rel="canonical" href={pageUrl(lang)} />
+        <link rel="alternate" hreflang="ja" href={pageUrl('ja')} />
+        <link rel="alternate" hreflang="en" href={pageUrl('en')} />
+        <link rel="alternate" hreflang="x-default" href={pageUrl('en')} />
+        <meta property="og:type" content="website" />
+        <meta property="og:site_name" content="Zrawl" />
+        <meta property="og:title" content={title} />
+        <meta property="og:description" content={description} />
+        <meta property="og:url" content={pageUrl(lang)} />
+        <meta property="og:locale" content={lang === 'ja' ? 'ja_JP' : 'en_US'} />
+        <meta property="og:image" content={absolute(`og/${lang}.png`)} />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta property="og:image:alt" content={ogAlt} />
+        <meta name="twitter:card" content="summary_large_image" />
+        <link rel="sitemap" type="application/xml" href={asset('sitemap.xml')} />
+      </>
+    ) : <meta name="robots" content="noindex" />}
+    <meta name="theme-color" content="#A9D3F5" />
+    <link rel="icon" href={asset('favicon.ico')} sizes="32x32" />
+    <link rel="icon" href={asset('favicon.svg')} type="image/svg+xml" />
+    <link rel="apple-touch-icon" href={asset('apple-touch-icon.png')} />
+    <link rel="preload" as="font" type="font/woff2" href={archivo} crossorigin />
+    {lang === 'ja' && <link rel="preload" as="font" type="font/woff2" href={murecho} crossorigin />}
+    <script is:inline>document.documentElement.classList.add('js')</script>
+  </head>
+  <body><slot /></body>
+</html>

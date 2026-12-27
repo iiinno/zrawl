@@ -1,0 +1,42 @@
+---
+import type { Copy, Lang } from '../i18n/copy';
+import { asset, blobLicense } from '../lib/links';
+import { repoUrl, siblingSite } from '../../site.config.mjs';
+import Lockup from './Lockup.astro';
+interface Props { t: Copy; lang: Lang; home: string; otherHref: string }
+const { t, lang, home, otherHref } = Astro.props;
+const other = lang === 'ja' ? 'en' : 'ja';
+const fonts = [['Archivo', 'Archivo'], ['Murecho', 'Murecho'], ['Martian Mono', 'MartianMono']];
+const plain = (s: string) => s.replaceAll('/', '');
+const links = [['steps', t.steps.title], ['reads', t.reads.title], ['failures', t.failure.title], ['part', t.part.title], ['guard', t.guard.title], ['results', t.results.title]];
+---
+<footer data-ground="ink">
+  <a class="logo" href={home} aria-label={t.nav.home}><Lockup /></a>
+  <nav aria-label={t.footer.sections}><ul>{links.map(([id, label]) => <li><a href={`#${id}`}>{plain(label)}</a></li>)}</ul></nav>
+  <ul class="out">
+    <li><a href={repoUrl}>GitHub</a></li>
+    <li><a href={lang === 'ja' ? siblingSite : `${siblingSite}en/`}>ZigXNG</a></li>
+    <li><a href={otherHref} lang={other} hreflang={other}>{t.nav.other}</a></li>
+  </ul>
+  <div class="note">
+    <p><a href={blobLicense}>{t.footer.license}</a> {t.footer.credit}</p>
+    <p>{t.footer.fonts} {fonts.map(([name, file]) => <><a href={asset(`licenses/OFL-${file}.txt`)}>{name}</a>{' '}</>)}</p>
+  </div>
+</footer>
+
+<style>
+  footer { display: grid; grid-template-columns: var(--edge) minmax(0, 1fr) minmax(0, 1.4142fr) var(--edge); padding-block: var(--s-7) var(--s-8); row-gap: var(--s-6); position: relative; }
+  footer::before { content: ""; position: absolute; top: 0; left: var(--edge); right: var(--edge); height: 2px; background: var(--rule); }
+  .logo { grid-column: 2; align-self: start; display: flex; align-items: center; min-height: 44px; }
+  .logo :global(svg) { height: 28px; width: auto; }
+  nav { grid-column: 3; } nav ul { columns: 2; column-gap: var(--s-6); }
+  li { break-inside: avoid; }
+  li a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; line-height: 1.4; }
+  li a:hover { text-decoration: underline; text-decoration-thickness: 3px; }
+  .out { grid-column: 2; display: flex; gap: var(--s-6); align-self: end; } .out a { font-weight: 600; min-width: 44px; }
+  .note { grid-column: 3; align-self: center; max-width: 60em; }
+  @media (max-width: 960px) {
+    footer > * { grid-column: 2; } footer { grid-template-columns: var(--edge) minmax(0, 1fr) var(--edge); row-gap: var(--s-5); }
+  }
+  @media (max-width: 640px) { nav ul { columns: 1; } }
+</style>

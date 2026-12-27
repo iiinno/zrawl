@@ -1,0 +1,60 @@
+---
+import type { Copy } from '../i18n/copy';
+import Phrase from './Phrase.astro';
+interface Props { t: Copy['results'] }
+const { t } = Astro.props;
+---
+<section class="sec" id="results" data-ground="brand">
+  <h2 class="t-heading h2"><Phrase text={t.title} /></h2>
+  <p class="text">{t.note}</p>
+  <dl class="numbers">
+    {t.rows.map((row) => (
+      <div>
+        <dt>{row.label}</dt>
+        <dd><span class="value">{row.value}</span>{row.unit && <span class="unit">{row.unit}</span>}</dd>
+      </div>
+    ))}
+  </dl>
+  {t.f1 && (
+    <div class="f1">
+      <h3 class="t-heading"><Phrase text={t.f1.title} /></h3>
+      <p>{t.f1.note}</p>
+      <ul>{t.f1.bars.map((b) => <li style={`--share:${b.share}`}><span>{b.name}</span><span>{b.value}</span></li>)}</ul>
+      <p class="axis" aria-hidden="true"><span>0</span><span>1</span></p>
+    </div>
+  )}
+</section>
+
+<style>
+  .h2 { grid-column: 2; }
+  .text { grid-column: 3; margin-top: 0 !important; align-self: end; }
+  /* 数字は √2 の線の手前で右にそろえ、単位と説明はその右に置く */
+  .numbers { grid-column: 2 / 4; margin-top: var(--s-7); }
+  .numbers > div { display: grid; grid-template-columns: calc(100% / 2.4142) 5.5rem minmax(0, 1fr); align-items: baseline; box-shadow: inset 0 2px 0 var(--ink); padding-block: var(--s-4) var(--s-3); }
+  dt { grid-column: 3; grid-row: 1; font-size: var(--t-2); font-weight: 600; line-height: 1.5; }
+  dd { display: contents; }
+  .value { grid-column: 1; grid-row: 1; text-align: right; padding-right: var(--s-4); line-height: 1; font-size: clamp(3.375rem, 7.5cqw, 6.75rem); font-weight: 800; font-stretch: 112%; letter-spacing: -.03em; font-variant-numeric: tabular-nums lining-nums; }
+  .unit { grid-column: 2; grid-row: 1; font-size: var(--t-3); font-weight: 700; white-space: nowrap; }
+  .f1 { grid-column: 2 / 4; margin-top: var(--s-8); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4142fr); column-gap: 0; }
+  .f1 h3 { font-size: var(--t-4); }
+  .f1 > p:not(.axis) { max-width: 34em; }
+  .f1 ul { grid-column: 1 / -1; margin-top: var(--s-5); display: grid; gap: var(--s-3); }
+  .f1 li { width: calc(var(--share) * 100%); height: var(--bar-4); display: flex; align-items: center; justify-content: space-between; padding: 0 var(--s-5); font-size: var(--t-3); font-weight: 750; font-variant-numeric: tabular-nums; background: var(--paper); }
+  .f1 li:first-child { background: var(--ink); color: var(--sora); }
+  .axis { grid-column: 1 / -1; display: flex; justify-content: space-between; margin-top: var(--s-2); font-weight: 600; }
+  @media (max-width: 960px) {
+    .h2, .text, .numbers, .f1 { grid-column: 2; }
+    .text { margin-top: var(--s-4) !important; }
+    dt { font-size: var(--t-1); word-break: auto-phrase; }
+    .f1 { display: block; } .f1 h3 + p { margin-top: var(--s-3); }
+  }
+  @media (max-width: 640px) {
+    .numbers > div { display: flex; flex-direction: column-reverse; gap: var(--s-1); padding-block: var(--s-4); }
+    dt { font-size: var(--t-0); line-height: 1.6; }
+    dd { display: flex; align-items: baseline; gap: var(--s-2); }
+    .value { font-size: 4rem; padding: 0; text-align: left; }
+    .unit { font-size: var(--t-2); }
+    .f1 h3 { font-size: var(--t-3); }
+    .f1 li { padding: 0 var(--s-3); font-size: var(--t-0); height: 52px; }
+  }
+</style>

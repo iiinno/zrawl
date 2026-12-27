@@ -1,0 +1,19 @@
+{
+  "name": "zrawl-site",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "astro": "^7.5.3"
+  },
+  "description": "Zrawl の公式サイト",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "serve": "node scripts/serve.mjs",
+    "check": "node scripts/check.mjs",
+    "fonts": "sh scripts/fonts.sh"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}
