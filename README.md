@@ -190,7 +190,7 @@ Set `ZRAWL_CHROME_PATH` to choose the browser.
 
 ## Known limits
 
-**Platform.** The measurements above come from Linux. macOS and Windows run the same tests, but we have not measured their speed or how many sites they read. Two things differ there:
+**Platform.** The measurements above come from Linux. macOS and Windows run the same tests, except the ones for parts that only Linux has. We have not measured their speed or how many sites they read. Two things differ there:
 
 - There is no shared background Chrome, so every command that needs a browser starts its own.
 - `--tier headed` runs Chrome in its headless mode with the GPU on, so that no window opens on your screen.
