@@ -539,11 +539,43 @@ pub fn isInternalHost(host: []const u8) bool {
 
 /// ホストが IP アドレスそのものなら返す。名前解決はしない。
 fn literalAddress(host: []const u8) ?Address {
+    if (parseIp4(host)) |ip| return .{ .ip4 = .{ .port = 0, .addr = @bitCast(ip) } };
     var host_z: [256]u8 = undefined;
     const text = std.mem.printSentinel(&host_z, "{s}", .{host}, 0) catch return null;
     const found = sys.lookup(text, null, true) orelse return null;
     defer sys.freeAddresses(found);
     return Address.from(found.addr orelse return null);
+}
+
+/// ブラウザと同じ読み方で IPv4 を読む。`0x` は 16 進、頭の 0 は 8 進、最後の数は残りのバイトを埋める。
+/// OS に任せると、macOS だけが `0177.0.0.1` を `177.0.0.1` と読み、内部のアドレスを見逃す。
+fn parseIp4(host: []const u8) ?[4]u8 {
+    var parts = std.mem.splitScalar(u8, if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host, '.');
+    var address: u32 = 0;
+    var index: u5 = 0;
+    while (parts.next()) |part| : (index += 1) {
+        if (index == 4 or part.len == 0 or !std.ascii.isDigit(part[0])) return null;
+        const hex = std.ascii.startsWithIgnoreCase(part, "0x");
+        const digits = if (hex) part[2..] else part;
+        for (digits) |ch| if (!std.ascii.isHex(ch)) return null;
+        const value = if (digits.len == 0) 0 else std.fmt.parseInt(u32, digits, if (hex) 16 else if (part[0] == '0') 8 else 10) catch return null;
+        const last = parts.peek() == null;
+        const width = if (last) 32 - @as(u6, index) * 8 else 8;
+        if (value >= @as(u64, 1) << width) return null;
+        address |= if (last) value else value << (24 - index * 8);
+    }
+    return @bitCast(std.mem.nativeToBig(u32, address));
+}
+
+test "IPv4 の数の書き方を、どの OS でもブラウザと同じに読む" {
+    inline for (.{
+        .{ "127.0.0.1", .{ 127, 0, 0, 1 } },             .{ "0177.0.0.1", .{ 127, 0, 0, 1 } }, .{ "0x7f.1", .{ 127, 0, 0, 1 } },
+        .{ "2130706433", .{ 127, 0, 0, 1 } },            .{ "10.258.", .{ 10, 0, 1, 2 } },     .{ "192.168.257", .{ 192, 168, 1, 1 } },
+        .{ "255.255.255.255", .{ 255, 255, 255, 255 } },
+    }) |case| try testing.expectEqual(@as([4]u8, case[1]), parseIp4(case[0]).?);
+    for ([_][]const u8{ "", "1.2.3.4.5", "256.1.1.1", "1.2.3.256", "4294967296", "1..2", "1.2..", ".", "08.1.1.1", "example.com", "1a.com", "::1", "1_0.1" }) |bad| {
+        try testing.expectEqual(null, parseIp4(bad));
+    }
 }
 
 pub fn isPublicIp4(ip: [4]u8) bool {

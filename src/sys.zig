@@ -353,6 +353,23 @@ const win = struct {
     extern "kernel32" fn SetConsoleOutputCP(code_page: u32) callconv(.winapi) c_int;
 };
 
+/// libcurl-impersonate の macOS 版は `pipe2` を呼ぶが、macOS 15 までの libSystem にはない。同じ働きのものを渡す。
+const mac = struct {
+    fn pipe2(fds: *[2]c.fd_t, flags: c_int) callconv(.c) c_int {
+        if (c.pipe(fds) != 0) return -1;
+        const wanted: c.O = @bitCast(@as(u32, @bitCast(flags)));
+        for (fds) |fd| {
+            if (wanted.CLOEXEC) _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+            if (wanted.NONBLOCK) _ = c.fcntl(fd, c.F.SETFL, @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+        }
+        return 0;
+    }
+};
+
+comptime {
+    if (os == .macos) @export(&mac.pipe2, .{ .name = "pipe2", .visibility = .hidden });
+}
+
 const testing = std.testing;
 
 test "合図は、上げるまで待たせ、上げた後は読めるままになる" {
