@@ -879,12 +879,13 @@ const Transfer = struct {
 fn onBody(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const transfer: *Transfer = @ptrCast(@alignCast(userdata.?));
     if (transfer.body.capacity == 0) {
-        // 圧縮された本文では、知らされた長さより長くなる。足りない分は、ふだんどおりに伸ばす。
-        transfer.body.ensureTotalCapacityPrecise(transfer.gpa, @min(transfer.told_length, transfer.max_body_bytes, large_body)) catch {};
+        // 圧縮された本文では、知らされた長さより長くなる。足りない分は、下で伸ばす。長さが分かれば、その分だけ取る。
+        // 上限まで取ると malloc が毎回新しいページを OS からもらい、写すたびにページフォールトが起きる。
+        transfer.body.ensureTotalCapacityPrecise(transfer.gpa, @min(transfer.told_length, transfer.max_body_bytes)) catch {};
     }
     // 少しずつ伸ばすと、大きな本文を何度も写し直す。書かないページは実メモリを使わない。
     // 取れなければ、ふだんどおりに伸ばす。
-    if (transfer.body.items.len >= large_body)
+    if (transfer.body.items.len >= large_body and transfer.body.unusedCapacitySlice().len < size * nmemb)
         transfer.body.ensureTotalCapacityPrecise(transfer.gpa, transfer.max_body_bytes) catch {};
     return transfer.append(&transfer.body, ptr[0 .. size * nmemb], transfer.max_body_bytes, error.BodyTooLarge);
 }
@@ -1392,16 +1393,27 @@ test "本文の上限は展開後の大きさで数える" {
     try testing.expect(std.mem.allEqual(u8, ok.body, 'a'));
 }
 
-test "大きな本文は、伸ばす途中で写し直さない" {
-    var transfer: Transfer = .{ .gpa = testing.allocator, .max_body_bytes = 4 * large_body, .max_header_bytes = 0 };
-    defer transfer.deinit();
+test "大きな本文は、長さが分かれば写し直さず、分からなくても 1 回で済む" {
     const chunk: [16 * 1024]u8 = @splat('a');
-    while (transfer.body.items.len <= large_body) try testing.expectEqual(chunk.len, onBody(&chunk, 1, chunk.len, &transfer));
-    const place = transfer.body.items.ptr;
-    while (transfer.body.items.len < transfer.max_body_bytes) try testing.expectEqual(chunk.len, onBody(&chunk, 1, chunk.len, &transfer));
-    try testing.expectEqual(place, transfer.body.items.ptr);
-    try testing.expectEqual(0, onBody(&chunk, 1, 1, &transfer));
-    try testing.expectEqual(error.BodyTooLarge, transfer.failure.?);
+    for ([_]struct { usize, usize }{ .{ 3 * large_body, 0 }, .{ 0, 1 } }) |case| {
+        const told, const max_moves = case;
+        var transfer: Transfer = .{ .gpa = testing.allocator, .max_body_bytes = 4 * large_body, .max_header_bytes = 0, .told_length = told };
+        defer transfer.deinit();
+        while (transfer.body.items.len < large_body) try testing.expectEqual(chunk.len, onBody(&chunk, 1, chunk.len, &transfer));
+        var place = transfer.body.items.ptr;
+        var moves: usize = 0;
+        while (transfer.body.items.len < 3 * large_body) {
+            try testing.expectEqual(chunk.len, onBody(&chunk, 1, chunk.len, &transfer));
+            if (transfer.body.items.ptr != place) moves += 1;
+            place = transfer.body.items.ptr;
+        }
+        try testing.expect(moves <= max_moves);
+        if (told > 0) try testing.expectEqual(told, transfer.body.capacity);
+        // 知らされた長さより長い本文も、上限までは受け取る。
+        while (transfer.body.items.len < transfer.max_body_bytes) try testing.expectEqual(chunk.len, onBody(&chunk, 1, chunk.len, &transfer));
+        try testing.expectEqual(0, onBody(&chunk, 1, 1, &transfer));
+        try testing.expectEqual(error.BodyTooLarge, transfer.failure.?);
+    }
 }
 
 test "ヘッダの上限を超えたら止める" {
