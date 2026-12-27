@@ -184,10 +184,9 @@ const letter_bits: u64 = bits: {
     break :bits bits;
 };
 
-const Byte = enum { other, space, small, capital, digit };
+const Byte = enum { other, small, capital, digit };
 const byte_kinds: [256]Byte = kinds: {
     var kinds: [256]Byte = @splat(.other);
-    for (" \t\n\r\x0b\x0c") |c| kinds[c] = .space;
     for ('a'..'z' + 1) |c| kinds[c] = .small;
     for ('A'..'Z' + 1) |c| kinds[c] = .capital;
     for ('0'..'9' + 1) |c| kinds[c] = .digit;
@@ -212,7 +211,107 @@ fn lettersIn(word: []const u8) u64 {
 fn read(value: []const u8) Facts {
     var bits: u64 = 0;
     var after_kind = false;
-    var starts_class = true;
+    var at: usize = 0;
+    while (at < value.len) {
+        // Only a white space divides the value, so that no word is cut.
+        const end = if (value.len - at <= 64) value.len else at + 1 + (std.mem.findLastAny(u8, value[at..][0..64], " \t\n\r") orelse {
+            const long = at + (std.mem.findAny(u8, value[at..], " \t\n\r") orelse value.len - at);
+            bits |= readLong(value[at..long], &after_kind);
+            at = long;
+            continue;
+        });
+        bits |= readShort(value[at..end], &after_kind);
+        at = end;
+    }
+    return .{ .bits = bits };
+}
+
+/// One bit for each byte of up to 64.
+const Masks = struct {
+    small: u64 = 0,
+    capital: u64 = 0,
+    digit: u64 = 0,
+    space: u64 = 0,
+    /// Of the letters that every one of `cart_marks` has.
+    d: u64 = 0,
+    u: u64 = 0,
+    y: u64 = 0,
+
+    fn of(value: []const u8) Masks {
+        const Block = @Vector(16, u8);
+        var masks: Masks = .{};
+        var i: usize = 0;
+        while (i < value.len) : (i += 16) {
+            var bytes: [16]u8 = @splat(0);
+            if (value.len - i >= 16) bytes = value[i..][0..16].* else for (value[i..], bytes[0 .. value.len - i]) |c, *b| {
+                b.* = c;
+            }
+            const block: Block = bytes;
+            const shift: u6 = @intCast(i);
+            masks.small |= within(block, 'a', 26) << shift;
+            masks.capital |= within(block, 'A', 26) << shift;
+            masks.digit |= within(block, '0', 10) << shift;
+            masks.space |= (within(block, '\t', 5) | within(block, ' ', 1)) << shift;
+            masks.d |= within(block, 'd', 1) << shift;
+            masks.u |= within(block, 'u', 1) << shift;
+            masks.y |= within(block, 'y', 1) << shift;
+        }
+        return masks;
+    }
+
+    fn within(block: @Vector(16, u8), first: u8, count: u8) u64 {
+        const hits: u16 = @bitCast(block -% @as(@Vector(16, u8), @splat(first)) < @as(@Vector(16, u8), @splat(count)));
+        return hits;
+    }
+};
+
+/// The first bit from `from` on, or `len`.
+fn nextBit(mask: u64, from: usize, len: usize) usize {
+    if (from >= 64) return len;
+    return @min(from + @ctz(mask >> @intCast(from)), len);
+}
+
+fn readShort(value: []const u8, after_kind: *bool) u64 {
+    const masks: Masks = .of(value);
+    const word_bytes = masks.small | masks.capital | masks.digit;
+    const cuts = masks.capital & masks.small << 1;
+    var starts = word_bytes & (~(word_bytes << 1) | cuts);
+    const ends = ~word_bytes | cuts;
+    const class_starts = ~masks.space & (masks.space << 1 | 1);
+    var qualified_until: usize = 0;
+    var bits: u64 = 0;
+    while (starts != 0) : (starts &= starts - 1) {
+        const start: usize = @ctz(starts);
+        const end = nextBit(ends, start + 1, value.len);
+        const word = value[start..end];
+        if (class_starts >> @intCast(start) & 1 != 0 and end < value.len and value[end] == '-' and isQualifier(word))
+            qualified_until = nextBit(masks.space, end, value.len);
+        const has_digits = nextBit(masks.digit, start, value.len) < end;
+        if (has_digits) bits |= lettersIn(word);
+        if (word.len > longest_word) continue;
+        const said = table.get(word);
+        if (!has_digits) bits |= said & letter_bits;
+        if (start < qualified_until) continue;
+        bits |= said & ~(letter_bits | kind_bit | part_bit);
+        if (said & part_bit != 0 and after_kind.*) bits |= bit(.text_body);
+        after_kind.* = said & kind_bit != 0;
+    }
+    var classes = class_starts;
+    while (classes != 0) : (classes &= classes - 1) {
+        const start: usize = @ctz(classes);
+        if (start >= value.len) break;
+        switch (value[start]) {
+            's', 'v', 'p', 'd' => bits |= unseenBit(value[start..nextBit(masks.space, start, value.len)]),
+            else => {},
+        }
+    }
+    if ((masks.d & masks.d << 1) | (masks.y & masks.u << 1) != 0) bits |= cartBit(value);
+    return bits;
+}
+
+/// The same for a class of more than 64 bytes.
+fn readLong(value: []const u8, after_kind: *bool) u64 {
+    var bits: u64 = 0;
     var in_qualified = false;
     var at: usize = 0;
     while (at < value.len) {
@@ -222,7 +321,7 @@ fn read(value: []const u8) Facts {
         while (at < value.len) : (at += 1) {
             const kind = byte_kinds[value[at]];
             switch (kind) {
-                .other, .space => break,
+                .other => break,
                 .capital => if (before == .small) break,
                 .digit => has_digits = true,
                 .small => {},
@@ -230,47 +329,79 @@ fn read(value: []const u8) Facts {
             before = kind;
         }
         if (at == start) {
-            starts_class = byte_kinds[value[at]] == .space;
-            if (starts_class) in_qualified = false;
             at += 1;
             continue;
         }
         const word = value[start..at];
-        if (starts_class and at < value.len and value[at] == '-' and isQualifier(word)) in_qualified = true;
-        starts_class = false;
+        if (start == 0 and at < value.len and value[at] == '-' and isQualifier(word)) in_qualified = true;
         if (has_digits) bits |= lettersIn(word);
         if (word.len > longest_word) continue;
         const said = table.get(word);
         if (!has_digits) bits |= said & letter_bits;
         if (in_qualified) continue;
         bits |= said & ~(letter_bits | kind_bit | part_bit);
-        if (said & part_bit != 0 and after_kind) bits |= bit(.text_body);
-        after_kind = said & kind_bit != 0;
+        if (said & part_bit != 0 and after_kind.*) bits |= bit(.text_body);
+        after_kind.* = said & kind_bit != 0;
     }
-    var classes = std.mem.tokenizeAny(u8, value, " \t\r\n");
-    while (classes.next()) |class| switch (class[0]) {
-        's', 'v', 'p', 'd' => for (unseen_classes) |unseen| if (std.mem.eql(u8, class, unseen)) {
-            bits |= bit(.unseen);
-        },
-        else => {},
-    };
-    if (scan.find(value, "dd") != null or scan.find(value, "uy") != null) for (cart_marks) |mark| if (scan.find(value, mark) != null) {
-        bits |= bit(.cart);
-    };
-    return .{ .bits = bits };
+    return bits | cartBit(value);
+}
+
+fn unseenBit(class: []const u8) u64 {
+    for (unseen_classes) |unseen| if (std.mem.eql(u8, class, unseen)) return bit(.unseen);
+    return 0;
+}
+
+fn cartBit(value: []const u8) u64 {
+    for (cart_marks) |mark| if (scan.find(value, mark) != null) return bit(.cart);
+    return 0;
 }
 
 /// The answers for the values seen last, by their hash. Pages of one site share them.
 const Kept = struct { hash: u64 = 0, facts: Facts = .{} };
-const kept_bits = 12;
+const kept_bits = 11;
 threadlocal var kept: [1 << kept_bits]Kept = @splat(.{});
 
 pub fn of(value: []const u8) Facts {
     if (value.len == 0) return .{};
-    const hash = std.hash.Wyhash.hash(0, value) | 1;
+    const hash = hashOf(value) | 1;
     const slot = &kept[@intCast(hash >> (64 - kept_bits))];
     if (slot.hash != hash) slot.* = .{ .hash = hash, .facts = read(value) };
     return slot.facts;
+}
+
+fn hashOf(value: []const u8) u64 {
+    var sum: u64 = value.len;
+    var rest = value;
+    while (rest.len > 16) : (rest = rest[16..]) sum = mixed(sum ^ word64(rest[0..8]), word64(rest[8..16]));
+    if (rest.len >= 8) return mixed(sum ^ word64(rest[0..8]), word64(rest[rest.len - 8 ..][0..8]));
+    var last: u64 = 0;
+    for (rest) |c| last = last << 8 | c;
+    return mixed(sum ^ last, last);
+}
+
+fn word64(bytes: *const [8]u8) u64 {
+    return @bitCast(bytes.*);
+}
+
+fn mixed(a: u64, b: u64) u64 {
+    const product = @as(u128, a ^ 0x9E37_79B9_7F4A_7C15) * (b ^ 0xD6E8_FEB8_6659_FD93);
+    return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+}
+
+test "a long value is read like its classes" {
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    const pieces = [_][]const u8{ "nav", "Menu", "has-", "no-", "x", "post", "-", "_", " ", "  ", "\t", "7", "article", "Body", "body", "add-to-cart", "buynow", "sr-only", "print-only", "averyveryveryverylongword", "Teaser", "comments", "é" };
+    for (0..20_000) |_| {
+        var buffer: [512]u8 = undefined;
+        var value: std.ArrayList(u8) = .initBuffer(&buffer);
+        for (0..r.uintAtMost(usize, 20)) |_| value.appendSliceAssumeCapacity(pieces[r.uintLessThan(usize, pieces.len)]);
+        var bits: u64 = 0;
+        var after_kind = false;
+        var classes = std.mem.tokenizeAny(u8, value.items, " \t");
+        while (classes.next()) |class| bits |= readLong(class, &after_kind) | unseenBit(class);
+        try std.testing.expectEqual(bits, read(value.items).bits);
+    }
 }
 
 test "the words of a value" {
