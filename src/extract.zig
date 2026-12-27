@@ -1726,10 +1726,11 @@ const Page = struct {
                 try self.drop(node);
             } else if (isLinkFarm(node, stat)) {
                 walk.skip = true;
-                if (self.isOffer(node, stat, whole)) continue;
+                if (self.isOffer(node, stat, whole) or namesSource(node)) continue;
                 try farms.append(self.arena, node);
             } else if (isLinkLine(node, stat) and !(self.kind == .service and node.tag() == .li)) {
                 walk.skip = true;
+                if (namesSource(node)) continue;
                 linked += stat.text;
                 try lines.append(self.arena, node);
             }
@@ -1738,6 +1739,23 @@ const Page = struct {
         if (linked * 4 <= statOf(root).?.text) for (lines.items) |node| try self.drop(node);
         // An article that has many of them is about what they link to.
         if (farms.items.len <= max_farms) for (farms.items) |node| try self.drop(node);
+    }
+
+    /// Whether the element links to a file to read or cites a work.
+    fn namesSource(node: *Node) bool {
+        var walk: Walk = .init(node);
+        while (walk.next()) |inner| {
+            if (inner.type != .element) continue;
+            const element = inner.element().?;
+            if (inner.tag() == .cite) return true;
+            if (inner.tag() != .a) continue;
+            const href = element.attr("href") orelse continue;
+            const path = href[0 .. std.mem.findAny(u8, href, "?#") orelse href.len];
+            const dot = std.mem.findScalarLast(u8, path, '.') orelse continue;
+            for ([_][]const u8{ "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv" }) |extension|
+                if (std.ascii.eqlIgnoreCase(path[dot + 1 ..], extension)) return true;
+        }
+        return false;
     }
 
     /// Whether the element is a line that is mostly a link to another page.
@@ -1825,6 +1843,15 @@ const Page = struct {
         if (stat.has.h1 or stat.text == 0) return;
         const is_heading = isHeading(node.tag());
         if (self.isOffer(node, stat, statOf(root).?.text)) return;
+        if (side == .tail) {
+            if (namesSource(node)) return;
+            var next = if (is_heading) node.next else null;
+            while (next) |after| : (next = after.next) {
+                if (after.type != .element or statOf(after) == null) continue;
+                if (namesSource(after)) return;
+                break;
+            }
+        }
         if (stat.link * 2 >= stat.text or switch (side) {
             .tail => is_heading,
             .head => stat.text < 200 and isByline(node) or is_heading and try writer.repeatsDescription(node),
@@ -3969,6 +3996,18 @@ test "defects tell empty and thin pages from short ones" {
         defer deinit(testing.allocator, result);
         try testing.expectEqual(case[1], result.defect);
     }
+}
+
+test "the files and works at the end of an article stay, other links do not" {
+    const long = "<p>" ++ comptime repeat("The office explains the new rule and who has to follow it. ", 12) ++ "</p>";
+    const page = "<title>The rule - Office</title><meta property=og:type content=article><main><h1>The rule</h1>" ++ long;
+    try expectMarkdownWith(.{ .url = "https://office.example/rule" }, page ++
+        "<h2>Material</h2><ul><li><a href=/a/report.pdf?v=2>Report of the committee [PDF: 3.0MB]</a></li></ul>" ++
+        "<section><h2>Books</h2><ul><li><cite><a href=/w/x>A long history of rules</a> (2004)</cite></li></ul></section>" ++
+        "<ul><li><a href=/news/1>Another page of this office</a></li></ul></main>", comptime blk: {
+        const text = std.mem.trimEnd(u8, repeat("The office explains the new rule and who has to follow it. ", 12), " ");
+        break :blk text ++ "\n\n## Material\n\n- [Report of the committee [PDF: 3.0MB]](https://office.example/a/report.pdf?v=2)\n\n## Books\n\n- [A long history of rules](https://office.example/w/x) (2004)\n";
+    });
 }
 
 test "a short entry is whole when the page names it as the text of an article" {

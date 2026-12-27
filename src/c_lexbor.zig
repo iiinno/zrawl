@@ -43,6 +43,7 @@ pub const Tag = enum(usize) {
     canvas = 0x22,
     caption = 0x23,
     center = 0x24,
+    cite = 0x25,
     code = 0x27,
     datalist = 0x2b,
     dd = 0x2c,
