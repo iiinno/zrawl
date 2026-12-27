@@ -2096,7 +2096,7 @@ fn writtenCookie(arena: Allocator, line: []const u8, host: []const u8, now: i64)
 }
 
 /// `01-Jan-1970` や `UTC` のような、Cookie でよく見る書き方も読む。1970 年からの秒。読めなければ -1。
-extern "c" fn curl_getdate(text: [*:0]const u8, unused: ?*const anyopaque) c_long;
+extern "c" fn curl_getdate(text: [*:0]const u8, unused: ?*const anyopaque) i64;
 
 /// これより長い本文のある `<frameset>` のページは、フレームを取らずにそのまま使う。
 const max_frameset_chars = 1_000;
@@ -3769,6 +3769,7 @@ const FakeDaemon = struct {
 };
 
 test "ブラウザ段も、つながらないプロキシと中身が欠けるプロキシを替えて取り直す" {
+    if (comptime !daemon.supported) return error.SkipZigTest;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var engine: Engine = try .init(testing.allocator, testing.io, &env, .{ .url = "", .proxies = &.{ "http://dead:1", "http://partial:1", "http://alive:1" } });
@@ -3790,6 +3791,7 @@ test "ブラウザ段も、つながらないプロキシと中身が欠ける�
 }
 
 test "常駐を使えなければ自分で起動し、頼まれていなければ常駐に触れない" {
+    if (comptime !daemon.supported) return error.SkipZigTest;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try env.put("ZRAWL_CHROME_PATH", "/nonexistent/chrome");
@@ -3841,6 +3843,8 @@ test "--state-file の Cookie を HTTP 段とブラウザ段で送り、取得�
     defer again.deinit();
     try testing.expectEqualStrings("fresh", again.saved.cookies.items[0].value);
     try testing.expect(again.saved.cookies.items[0].http_only);
+    // ブラウザ段は常駐の代役で確かめるので、常駐のない OS ではここまで。
+    if (comptime !daemon.supported) return error.SkipZigTest;
     var engine: Engine = try .init(testing.allocator, testing.io, &f.env, .{ .url = url, .tier = .browser });
     defer engine.deinit();
     engine.session = &again;

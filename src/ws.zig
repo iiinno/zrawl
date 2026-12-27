@@ -3,6 +3,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const sys = @import("sys.zig");
+const is_windows = sys.os == .windows;
 
 /// 1 メッセージの上限。Chrome 側の上限(256 MiB)より小さくし、暴走したページで親が落ちないようにする。
 pub const default_max_message = 64 * 1024 * 1024;
@@ -205,7 +207,8 @@ fn checkHandshake(head: []const u8, key: []const u8) error{HandshakeRejected}!vo
 pub const Client = struct {
     gpa: Allocator,
     io: Io,
-    stream: Io.net.Stream,
+    /// Windows の `Io` は、時間を区切った受信をまだできない。そこでだけ、ソケットを直接使う。
+    stream: if (is_windows) sys.Socket else Io.net.Stream,
     decoder: Decoder,
     out: std.ArrayList(u8) = .empty,
 
@@ -216,10 +219,12 @@ pub const Client = struct {
     /// 127.0.0.1 の `port` へつなぐ。`path` は `/devtools/browser/<id>`。
     pub fn connect(gpa: Allocator, io: Io, port: u16, path: []const u8, timeout: Io.Timeout) ConnectError!Client {
         const deadline = timeout.toDeadline(io);
-        const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        const stream = address.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.ConnectFailed,
+        const stream = if (is_windows) try connectSocket(port) else blk: {
+            const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+            break :blk address.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return error.ConnectFailed,
+            };
         };
         var c: Client = .{ .gpa = gpa, .io = io, .stream = stream, .decoder = .{ .gpa = gpa } };
         errdefer c.deinit();
@@ -244,8 +249,16 @@ pub const Client = struct {
         }
     }
 
+    fn connectSocket(port: u16) error{ConnectFailed}!sys.Socket {
+        const s = sys.openSocket(sys.AF.INET, sys.STREAM, 0, .blocking);
+        const address = sys.loopback(port);
+        if (s != sys.no_socket and sys.connect(s, @ptrCast(&address), @sizeOf(sys.sockaddr.in)) == 0) return s;
+        sys.close(s);
+        return error.ConnectFailed;
+    }
+
     pub fn deinit(c: *Client) void {
-        c.stream.close(c.io);
+        if (is_windows) sys.close(c.stream) else c.stream.close(c.io);
         c.decoder.deinit();
         c.out.deinit(c.gpa);
         c.* = undefined;
@@ -283,11 +296,21 @@ pub const Client = struct {
     }
 
     fn flush(c: *Client) error{ConnectionClosed}!void {
+        if (is_windows) {
+            var rest: []const u8 = c.out.items;
+            while (rest.len > 0) {
+                const n = sys.send(c.stream, rest);
+                if (n <= 0) return error.ConnectionClosed;
+                rest = rest[@intCast(n)..];
+            }
+            return;
+        }
         var w = c.stream.writer(c.io, &.{});
         w.interface.writeAll(c.out.items) catch return error.ConnectionClosed;
     }
 
     fn fill(c: *Client, deadline: Io.Timeout) ReceiveError!void {
+        if (is_windows) return c.fillSocket(deadline);
         var data: [1][]u8 = .{try c.decoder.writable()};
         const result = c.io.operateTimeout(.{ .net_read = .{
             .socket_handle = c.stream.socket.handle,
@@ -300,6 +323,22 @@ pub const Client = struct {
         const n = (result.net_read catch return error.ConnectionClosed).data_len;
         if (n == 0) return error.ConnectionClosed;
         c.decoder.commit(n);
+    }
+
+    fn fillSocket(c: *Client, deadline: Io.Timeout) ReceiveError!void {
+        const space = try c.decoder.writable();
+        var fds = [_]sys.pollfd{.{ .fd = c.stream, .events = sys.POLL.IN, .revents = 0 }};
+        while (true) {
+            try c.io.checkCancel();
+            const left = if (deadline.toDurationFromNow(c.io)) |d| d.raw.toMilliseconds() else 100;
+            const ready = sys.poll(&fds, @intCast(std.math.clamp(left, 0, 100)));
+            if (ready < 0) return error.ConnectionClosed;
+            if (ready > 0) break;
+            if (left <= 0) return error.Timeout;
+        }
+        const n = sys.recv(c.stream, space);
+        if (n <= 0) return error.ConnectionClosed;
+        c.decoder.commit(@intCast(n));
     }
 };
 
