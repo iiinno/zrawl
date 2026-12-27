@@ -40,6 +40,10 @@ class CheckDocsTest(unittest.TestCase):
     def test_a_consistent_tree_has_no_problems(self):
         self.assertEqual(self.problems(), [])
 
+    def test_a_document_of_the_site_names_places_from_the_site(self):
+        self.assertEqual(self.problems(files={"site/README.md": "`src/copy.ts`", "site/src/copy.ts": ""}), [])
+        self.assertEqual(len(self.problems(files={"site/README.md": "`src/copy.ts`"})), 1)
+
     def test_each_kind_of_drift_is_reported(self):
         cases = {
             "リンク切れ": ("docs/STATUS.md", "[手順](STEPS.md)", "STEPS.md がない"),

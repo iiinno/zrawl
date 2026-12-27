@@ -70,7 +70,10 @@ def missing_paths(name, text):
     base = (ROOT / name).parent
     targets = [(target, base / target) for target in LINK.findall(text)
                if not re.match(r"[a-z][a-z0-9+.-]*:|/", target)]
-    targets += [(target, ROOT / target) for target in CODE_PATH.findall(text)]
+    # site/ の文書は、site/ からの場所を書く。
+    homes = [ROOT, ROOT / "site"] if name.startswith("site/") else [ROOT]
+    targets += [(target, next((home / target for home in homes if (home / target).exists()), ROOT / target))
+                for target in CODE_PATH.findall(text)]
     return [target for target, path in targets if not path.exists() and not ignored(target)]
 
 
