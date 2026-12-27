@@ -1344,7 +1344,7 @@ const Page = struct {
         if (stat.is_content) self.content_depth -= 1;
         if (stat.is_section) self.section_depth -= 1;
         if (stat.is_concealed) self.concealed_depth -= 1;
-        if (stat.is_concealed and !(self.shows_main and self.content_depth > 0 and !stat.is_modal)) {
+        if (stat.is_concealed and !(self.shows_main and self.content_depth > 0 and !stat.is_modal) and !isBehindWindow(node, stat)) {
             if (tag == .a and self.concealed_depth == 0 and self.isHiddenSummary(node, stat)) return self.keepSummary(node, stat);
             // React leaves parts of a page in hidden elements until its scripts have run.
             const is_text = !stat.is_modal and stat.prose >= 40 and stat.link * 2 < stat.text;
@@ -1359,7 +1359,7 @@ const Page = struct {
                 return;
             }
         }
-        if (!self.keep_all and self.isNoise(tag, stat)) {
+        if (!self.keep_all and self.isNoise(node, stat)) {
             node.user = null;
             return;
         }
@@ -1479,6 +1479,14 @@ const Page = struct {
             !stat.has.block and stat.text >= 80;
     }
 
+    /// Whether the element is the list of a shop behind a window that asks for the address. Shops hide the page from
+    /// screen readers as long as the window is open, but it can still be seen.
+    fn isBehindWindow(node: *Node, stat: *const Stat) bool {
+        if (stat.is_modal or stat.text < 2000) return false;
+        const element = node.element().?;
+        return element.attr("hidden") == null and !hidesElement(element.attr("style") orelse "") and pricesUnder(node) >= min_prices;
+    }
+
     /// Count the link as the plain text that `Writer.anchor` makes of it.
     fn keepSummary(_: *Page, node: *Node, stat: *Stat) Error!void {
         stat.link = 0;
@@ -1495,10 +1503,10 @@ const Page = struct {
         return stat.own >= 60 and stat.link * 2 < stat.text;
     }
 
-    fn isNoise(self: *Page, tag: Tag, stat: *const Stat) bool {
+    fn isNoise(self: *Page, node: *Node, stat: *const Stat) bool {
         if (stat.has.h1 or stat.has.content or stat.is_content) return false;
         const mostly_links = stat.link * 5 >= stat.text * 2;
-        if (tag == .header and self.content_depth == 0 and (stat.prose < 200 or stat.has.nav and !stat.has.heading)) return true;
+        if (node.tag() == .header and self.content_depth == 0 and (stat.prose < 200 or stat.has.nav and !stat.has.heading)) return true;
         return switch (stat.noise) {
             .none => false,
             .teasers => {
@@ -1507,12 +1515,18 @@ const Page = struct {
                 self.dropped_teasers = true;
                 return !self.keep_teasers;
             },
-            .links, .share, .footer => mostly_links and !self.relaxed,
+            .links => mostly_links and !self.relaxed and !isGoods(node, stat),
+            .share, .footer => mostly_links and !self.relaxed,
             .companion, .comments => false,
             .banner => stat.text < 1200 and !(stat.is_section and stat.has.heading and stat.text >= 100 and !stat.has.field),
             .unseen => !stat.has.heading,
             .control => true,
         };
+    }
+
+    /// Whether the element is a card with a price. A shop may name one after the pager below the list.
+    fn isGoods(node: *Node, stat: *const Stat) bool {
+        return stat.has.block and stat.links > 0 and stat.text >= 40 and stat.text < 1200 and pricesUnder(node) > 0;
     }
 
     fn collectScript(self: *Page, element: *lxb.Element) Error!void {
@@ -1637,7 +1651,11 @@ const Page = struct {
             if (stat.noise == .footer and stat.prose * 5 > total.prose and total.prose >= 2000) continue;
             try self.drop(node);
         }
-        if (self.kind == .forum and total.text * 5 < before * 2) {
+        const is_repeated = switch (self.kind) {
+            .forum, .service, .collection, .listing => true,
+            .article, .documentation, .product => false,
+        };
+        if (is_repeated and total.text * 5 < before * 2) {
             // Names such as `teaser` were those of the content itself.
             while (self.dropped.pop()) |last| restore(last.node, last.stat);
         }
@@ -4605,6 +4623,20 @@ test "a class that hides an advertisement is not one" {
 }
 
 const collection_head = "<title>All teas</title><script type=application/ld+json>{\"@type\":\"CollectionPage\"}</script>";
+
+test "a list behind a window that asks for the address is read" {
+    const goods = comptime repeat("<li><div><a href=/itm/1>A used laptop with a new battery and a charger</a></div><div>$120.00</div></li>", 60);
+    const page = "<div class=results aria-hidden=true><ul>" ++ goods ++ "</ul></div><div role=dialog aria-modal=true>Where to?</div><div>Prices are shown in dollars of the United States.</div>";
+    try expectParts("https://example.com/s?q=laptop", collection_head ++ page, &.{ "A used laptop", "$120.00" }, &.{});
+    try expectParts("https://example.com/s?q=laptop", collection_head ++ "<div hidden" ++ page["<div class=results".len..], &.{"dollars"}, &.{"A used laptop"});
+}
+
+test "goods named after the pager are the list" {
+    const card = "<li class='card card--pagination-below'><div><a href=/itm/1>A used laptop with a new battery</a></div><div>$120.00</div><div>Free delivery from Osaka</div></li>";
+    const more = "<li class=more><h2>Hand-picked used goods</h2><div><a href=/itm/9>Another laptop of the same make with a charger and a bag, sold by a shop in Kyoto that has been in the business for more than twenty years</a></div><div>$90.00</div><div>The price has been lowered by the shop since last week, and delivery is free for members who order two of them.</div></li>";
+    const goods = comptime repeat(card, 8);
+    try expectParts("https://example.com/s?q=laptop", collection_head ++ "<main><ul>" ++ goods ++ more ++ goods ++ "</ul></main>", &.{ "A used laptop", "$120.00", "Another laptop" }, &.{});
+}
 
 test "the summary that a list hides from screen readers is written without its link" {
     const summary = "The leaves of the first harvest are dried in the sun and packed by hand in the village where they grew.";
