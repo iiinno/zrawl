@@ -435,7 +435,9 @@ fn parsePlain(html: []const u8) Error!?lxb.Document {
 }
 
 /// For tests: whether the tree of `plain_tree.zig` is the one of lexbor.
-fn sameTrees(html: []const u8) Error!enum { no_plain, same, different } {
+const Likeness = enum { no_plain, same, different };
+
+fn sameTrees(html: []const u8) Error!Likeness {
     const plain = try parsePlain(html) orelse return .no_plain;
     defer plain.deinit();
     const full = try parseAny(html);
@@ -469,6 +471,8 @@ fn isSameTree(plain: *Node, full: *Node) bool {
         }
         if (b != null) return false;
     } else if (!std.mem.eql(u8, plain.data(), full.data())) return false;
+    // Lexbor opens formatting elements again inside of a text area, against the standard.
+    if (full.type == .element and full.tag() == .textarea) return std.mem.eql(u8, firstText(plain), firstText(full));
     var a = plain.first_child;
     var b = full.first_child;
     while (true) {
@@ -478,6 +482,12 @@ fn isSameTree(plain: *Node, full: *Node) bool {
         a = child.next;
         b = b.?.next;
     }
+}
+
+fn firstText(node: *Node) []const u8 {
+    var at = node;
+    while (at.first_child) |child| at = child;
+    return at.data();
 }
 
 fn localName(attr: *lxb.Attr) []const u8 {
@@ -4864,28 +4874,47 @@ test "the plain tree is the tree of lexbor" {
         "<thead>",    "<caption>",  "</caption>",     "<colgroup>",                        "<col>",                               "</colgroup>",                    "<article>",             "</article>",               "<x-y>",                         "</x-y>",                         "<noscript>",              "</noscript>",
         "<svg>",      "</svg>",     "<path d='M0'/>", "<g>",                               "</g>",                                "<svg/>",                         "<title>t&amp;</title>", "<textarea>a<b</textarea>", "<template><p>t</template>",     "<script>if (a < b) {}</script>", "<style>p > a {}</style>", "<iframe><p></iframe>",
         "<!-- c -->", "<![endif]>", "<?xml?>",        "<img src=a.png alt=\"A &quot;B\">", "<div class=A id='b' class=c HIDDEN>", "<p title='a&b=c&amp;d' data-x>", "<input type=hidden />", "</head>",                  "<body class=x lang=en>",        "</body>",                        "</html>",                 "<meta name=a>",
-        "<label>",    "</label>",   "<i>",            "</i>",                              "<section>",                           "</section>",                     "<address>",             "</address>",               "<use xlink:href=#a href=#b />",
+        "<label>",    "</label>",   "<i>",            "</i>",                              "<section>",                           "</section>",                     "<address>",             "</address>",               "<use xlink:href=#a href=#b />", "<ruby>",                         "</ruby>",                 "<rt>",
+        "</rt>",      "<rp>",       "<rtc>",          "<nobr>",                            "</nobr>",                             "<object>",                       "</object>",             "<head>",                   "<html class=y>",                "</>",                            "</ x>",                   "</div class>",
+        "&#65 b",     "&#",         "<a href=>",      "<a title='&copy=1&ampx'>",          "<textarea>\r\nx</textarea >",         "<!doctype html>",                "<![CDATA[x]]>",         "<code>",                   "</code>",                       "&notit",
     };
-    const before = [_][]const u8{ "<!DOCTYPE html><html lang=en><head>", "<!doctype html>\n<html>\n<head>\n<title>T</title></head>\n<body>", "<!doctype html><html><head></head><body><main>", "<!doctype html><html><head></head><body><table><tr><td>" };
+    const before = [_][]const u8{ "<!DOCTYPE html><html lang=en><head>", "<!doctype html>\n<html>\n<head>\n<title>T</title></head>\n<body>", "<!doctype html><html><head></head><body><main>", "<!doctype html><html><head></head><body><table><tr><td>", "", "<!-- old page --><html><body>" };
     var random: std.Random.DefaultPrng = .init(7);
     const r = random.random();
-    var html: std.ArrayList(u8) = .empty;
-    defer html.deinit(testing.allocator);
     var plain: usize = 0;
+    var different: usize = 0;
     for (0..runs) |_| {
-        html.clearRetainingCapacity();
-        try html.appendSlice(testing.allocator, before[r.uintLessThan(usize, before.len)]);
-        for (0..r.intRangeAtMost(usize, 1, 14)) |_| try html.appendSlice(testing.allocator, pieces[r.uintLessThan(usize, pieces.len)]);
-        switch (try sameTrees(html.items)) {
+        var buffer: [15][]const u8 = undefined;
+        buffer[0] = before[r.uintLessThan(usize, before.len)];
+        var parts: std.ArrayList([]const u8) = .initBuffer(&buffer);
+        parts.items.len = 1 + r.intRangeAtMost(usize, 1, 14);
+        for (parts.items[1..]) |*part| part.* = pieces[r.uintLessThan(usize, pieces.len)];
+        switch (try sameTreesOf(parts.items)) {
             .same => plain += 1,
             .no_plain => {},
             .different => {
-                std.debug.print("{s}\n", .{html.items});
-                return error.TestUnexpectedResult;
+                // Leave out what makes no difference.
+                var i: usize = parts.items.len;
+                while (i > 1) {
+                    i -= 1;
+                    const part = parts.orderedRemove(i);
+                    if (try sameTreesOf(parts.items) != .different) parts.insertAssumeCapacity(i, part);
+                }
+                for (parts.items) |part| std.debug.print("{s}", .{part});
+                std.debug.print("\n", .{});
+                different += 1;
+                if (different == 12) break;
             },
         }
     }
+    try testing.expectEqual(0, different);
     // Giving up on everything would pass too.
-    try testing.expect(plain * 8 > runs);
+    try testing.expect(plain * 4 > runs * 3);
+}
+
+fn sameTreesOf(parts: []const []const u8) !Likeness {
+    const html = try std.mem.concat(testing.allocator, u8, parts);
+    defer testing.allocator.free(html);
+    return sameTrees(html);
 }
 const runs = 20_000;
