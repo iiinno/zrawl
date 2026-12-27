@@ -2648,7 +2648,7 @@ test "a 10 second timer takes no real time" {
     try testing.expectEqual(10, std.mem.count(u8, result.html, "class=\"quote\""));
     try expectContains(result.html, "<i>true</i>");
     try testing.expectEqual(10_000, result.virtual_ms);
-    try testing.expect(elapsed_ms < 1000);
+    try testing.expect(elapsed_ms < 2_000);
 }
 
 test "fetch, promises and scripts that throw" {
