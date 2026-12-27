@@ -23,15 +23,24 @@ fn keyOf(name: []const u8) u128 {
 pub fn Table(comptime Value: type, comptime entries: anytype) type {
     const bits = std.math.log2_int_ceil(usize, entries.len) + 2;
     return struct {
-        const Slot = struct { key: u128, len: u8, value: Value };
-        const slots: [1 << bits]?Slot = build: {
+        const Entry = struct { key: u128, len: u8, value: Value };
+        const list: [entries.len]Entry = build: {
             @setEvalBranchQuota(1_000_000);
-            var table: [1 << bits]?Slot = @splat(null);
-            for (entries) |entry| {
+            var out: [entries.len]Entry = undefined;
+            for (&out, entries) |*to, entry| {
                 std.debug.assert(entry[0].len <= 16);
-                var at = slotOf(keyOf(entry[0]), entry[0].len);
-                while (table[at] != null) at = (at + 1) % table.len;
-                table[at] = .{ .key = keyOf(entry[0]), .len = entry[0].len, .value = entry[1] };
+                to.* = .{ .key = keyOf(entry[0]), .len = entry[0].len, .value = entry[1] };
+            }
+            break :build out;
+        };
+        /// Places in `list` from 1 on, apart from it so that the few names of most tags stay close together.
+        const places: [1 << bits]u8 = build: {
+            @setEvalBranchQuota(1_000_000);
+            var table: [1 << bits]u8 = @splat(0);
+            for (list, 1..) |entry, place| {
+                var at = slotOf(entry.key, entry.len);
+                while (table[at] != 0) at = (at + 1) % table.len;
+                table[at] = place;
             }
             break :build table;
         };
@@ -45,7 +54,10 @@ pub fn Table(comptime Value: type, comptime entries: anytype) type {
             if (name.len == 0 or name.len > 16) return null;
             const key = keyOf(name);
             var at = slotOf(key, name.len);
-            while (slots[at]) |*slot| : (at = (at + 1) % slots.len) if (slot.key == key and slot.len == name.len) return slot.value;
+            while (places[at] != 0) : (at = (at + 1) % places.len) {
+                const entry = &list[places[at] - 1];
+                if (entry.key == key and entry.len == name.len) return entry.value;
+            }
             return null;
         }
     };

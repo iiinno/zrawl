@@ -6,6 +6,7 @@
 //! with lexbor's own accessors, so a library update that moves a field fails there.
 
 const std = @import("std");
+const vocabulary = @import("vocabulary.zig");
 const plain_tree = @import("plain_tree.zig");
 
 pub const Status = c_uint;
@@ -208,10 +209,10 @@ pub const Element = extern struct {
         plain: ?*PlainAttr = null,
         full: ?*Attr = null,
 
-        pub fn next(self: *Attrs) ?struct { id: usize, value: []const u8 } {
+        pub fn next(self: *Attrs) ?struct { id: usize, value: []const u8, facts: ?vocabulary.Facts = null, keep: ?*?vocabulary.Facts = null } {
             if (self.plain) |a| {
                 self.plain = a.next;
-                return .{ .id = a.id, .value = a.value };
+                return .{ .id = a.id, .value = a.value, .facts = a.facts, .keep = &a.facts };
             }
             const a = self.full orelse return null;
             self.full = a.next;
@@ -250,6 +251,8 @@ pub const PlainAttr = struct {
     name: []const u8,
     value: []const u8,
     next: ?*PlainAttr = null,
+    /// What the vocabularies say about a class or an id, once somebody has asked.
+    facts: ?vocabulary.Facts = null,
 };
 
 const Hash = opaque {};

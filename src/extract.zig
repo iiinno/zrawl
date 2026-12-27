@@ -752,6 +752,12 @@ fn dropPrograms(doc: lxb.Document) void {
     if (last) |program| lxb.detach(program);
 }
 
+const is_program_sign: [256]bool = table: {
+    var table: [256]bool = @splat(false);
+    for ("(){}[];=") |c| table[c] = true;
+    break :table table;
+};
+
 /// Whether a text that is not marked as code is the source of a script or a style
 /// sheet: a statement for the browser, and signs of its grammar all over it.
 fn isProgram(text: []const u8) bool {
@@ -759,7 +765,7 @@ fn isProgram(text: []const u8) bool {
     const source = std.mem.trim(u8, text, " \t\r\n");
     if (source.len < 40 or std.mem.findScalar(u8, source, '{') == null or std.mem.findScalar(u8, source, '}') == null) return false;
     var signs: usize = 0;
-    for (source) |c| signs += @intFromBool(std.mem.findScalar(u8, "(){}[];=", c) != null);
+    for (source) |c| signs += @intFromBool(is_program_sign[c]);
     if (signs * 12 < source.len) return false;
     for ([_][]const u8{
         "function(", "function (", "=>",         "window.", "document.", "window,", "var ", "const ", "let ",
@@ -1230,7 +1236,7 @@ const Page = struct {
                 if (std.mem.endsWith(u8, value, "/Answer")) self.has_answers = true;
             } else if (id == lxb.attr_class or id == lxb.attr_id) {
                 if (is_page or tag == .main or tag == .article) continue;
-                const named = vocabulary.of(value);
+                const named = a.facts orelse vocabulary.of(value);
                 if (self.pre_depth > 0) {
                     if (tag != .code and named.has(.gutter)) return false;
                     continue;
@@ -3179,7 +3185,7 @@ const Writer = struct {
     fn text(self: *Writer, raw: []const u8) Error!void {
         var data = raw;
         // Stack Exchange keeps the macros of a post apart with empty groups.
-        if (scan.find(raw, "group") != null) for ([_][]const u8{
+        if (raw.len > "endgroup".len and scan.find(raw, "group") != null) for ([_][]const u8{
             "\\$\\begingroup\\$", "\\$\\endgroup\\$", "$\\begingroup$", "$\\endgroup$",
         }) |mark| {
             data = try std.mem.replaceOwned(u8, self.arena, data, mark, "");

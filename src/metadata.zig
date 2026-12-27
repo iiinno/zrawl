@@ -186,11 +186,15 @@ fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bo
         if (std.mem.eql(u8, kind_name, "Product")) s.products += 1;
     }
     if (std.mem.eql(u8, element.attr("itemprop") orelse "", "articleBody")) s.has_article_body = true;
-    for ([_]usize{ lxb.attr_class, lxb.attr_id }, [_]?[]const u8{ element.attr("class"), element.attr("id") }) |id, given| {
-        const value = given orelse continue;
+    var attrs = element.attrs();
+    while (attrs.next()) |a| {
+        const id = a.id;
+        const value = a.value;
+        if (id != lxb.attr_class and id != lxb.attr_id) continue;
         // The first post and the replies in one element. `category-open-thread` is a blog.
         if (node.tag() == .article and id == lxb.attr_class and std.ascii.startsWithIgnoreCase(value, "thread")) s.forum_marks += 2;
-        const named = vocabulary.of(value);
+        const named = a.facts orelse vocabulary.of(value);
+        if (a.keep) |facts| facts.* = named;
         if (is_page) {
             // Forum software names itself or the page; `topic` may be a tag of a blog.
             if (named.has(.names_forum)) s.forum_marks += 2 else if (named.has(.names_thread)) s.forum_marks += 1;
