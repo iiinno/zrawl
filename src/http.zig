@@ -994,8 +994,6 @@ const TestServer = struct {
 
     fn startSocks(self: *TestServer, handshake: []const Exchange, responses: []const []const u8) !void {
         const listener = try sys.listenLoopback(4, .blocking);
-        // クライアントが来なくても、テストが止まったままにならないようにする。
-        sys.setReceiveTimeout(listener.socket, 5_000);
         self.* = .{ .listener = listener.socket, .port = listener.port, .responses = responses, .handshake = handshake };
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
@@ -1006,7 +1004,7 @@ const TestServer = struct {
     }
 
     fn serve(self: *TestServer) void {
-        const conn = sys.accept(self.listener, .blocking);
+        const conn = sys.acceptWithin(self.listener, 5_000);
         if (conn == sys.no_socket) return;
         defer sys.close(conn);
         for (self.handshake) |step| {

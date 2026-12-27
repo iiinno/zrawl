@@ -54,6 +54,15 @@ pub fn openSocket(family: c_int, kind: c_int, protocol: c_int, mode: Mode) Socke
     return prepare(if (is_windows) win.socket(family, kind, protocol) else c.socket(@intCast(family), @intCast(kind), @intCast(protocol)), mode);
 }
 
+/// `ms` だけ接続を待つ。来なければ `no_socket` を返す。受信の時間切れが接続待ちにも効くのは Linux だけ。
+pub fn acceptWithin(listener: Socket, ms: u31) Socket {
+    var fds = [_]pollfd{.{ .fd = listener, .events = POLL.IN, .revents = 0 }};
+    if (poll(&fds, ms) != 1) return no_socket;
+    const s = accept(listener, .blocking);
+    if (s != no_socket) setReceiveTimeout(s, ms);
+    return s;
+}
+
 pub fn accept(listener: Socket, mode: Mode) Socket {
     if (os == .linux) return c.accept4(listener, null, null, c.SOCK.CLOEXEC | (if (mode == .nonblocking) @as(c_uint, c.SOCK.NONBLOCK) else 0));
     return prepare(if (is_windows) win.accept(listener, null, null) else c.accept(listener, null, null), mode);

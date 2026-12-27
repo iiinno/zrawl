@@ -1140,13 +1140,12 @@ const TestScript = struct {
 
     fn start(t: *TestScript, steps: []const Step) !void {
         const listener = try sys.listenLoopback(8, .blocking);
-        sys.setReceiveTimeout(listener.socket, 5_000);
         t.* = .{ .listener = listener.socket, .port = listener.port, .steps = steps, .thread = undefined };
         t.thread = try .spawn(.{}, run, .{t});
     }
 
     fn run(t: *TestScript) void {
-        const fd = sys.accept(t.listener, .blocking);
+        const fd = sys.acceptWithin(t.listener, 5_000);
         if (fd == sys.no_socket) return;
         defer sys.close(fd);
         var buf: [1024]u8 = undefined;
