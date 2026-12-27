@@ -28,8 +28,8 @@ decisions), then `docs/STATUS.md` (the current state and the measured results).
   addresses, session IDs, cookies, tokens, proxy credentials or Chrome profiles
   into files, commits, tests or tool output. `scripts/check_docs.py` rejects some
   of these, but not all of them.
-- **Do not publish.** Do not push or create a public repository until the owner
-  approves it.
+- **Pushing publishes.** The repository is public. Push, tag or release only
+  when the owner asks for it, and check the diff for private data first.
 - **Respect licenses.** Record attribution in `NOTICE` and `licenses/` when you
   reuse code. Do not link GPL or LGPL code into the binary.
 
