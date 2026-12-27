@@ -2680,7 +2680,8 @@ test "fetch, promises and scripts that throw" {
 }
 
 test "400 paragraphs after arithmetic on a typed array" {
-    var result = try runHtml(
+    // The arithmetic is slow in Debug, and this test is not about the time limit.
+    var result = try run(testing.allocator,
         \\<body><main id="root"></main><script>
         \\const a = new Float64Array(200000);
         \\for (let i = 0; i < a.length; i++) a[i] = Math.sqrt(i) * 1.5;
@@ -2689,7 +2690,7 @@ test "400 paragraphs after arithmetic on a typed array" {
         \\const root = document.getElementById('root');
         \\for (let i = 0; i < 400; i++) { const p = document.createElement('p'); p.textContent = 'Paragraph ' + i + ' ' + (sum > 0); root.appendChild(p); }
         \\</script></body>
-    );
+    , page_url, .{ .timeout_ms = 20_000 });
     defer result.deinit(testing.allocator);
     try testing.expectEqual(800, result.nodes_added);
     try expectContains(result.html, "<p>Paragraph 399 true</p>");
