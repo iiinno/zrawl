@@ -18,6 +18,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 
+/// 常駐は、Linux のロックの引き継ぎ、`/proc`、Unix ソケットの権限に頼る。ほかの OS では、取得のたびに Chrome を起動する。
+pub const supported = @import("builtin").os.tag == .linux;
+
 pub const Request = struct {
     url: []const u8,
     tier: types.Tier = .browser,
@@ -71,14 +74,14 @@ pub const worker_arg = "--daemon-worker";
 
 /// 常駐として起動されたなら、`runDaemonServer` に渡す指定。違えば null。
 pub fn workerOptions(args: []const [:0]const u8) ?ServerOptions {
-    if (args.len < 2 or !std.mem.eql(u8, args[1], worker_arg)) return null;
+    if (!supported or args.len < 2 or !std.mem.eql(u8, args[1], worker_arg)) return null;
     if (args.len < 4) return .{};
     return .{ .socket_path = args[2], .lock_fd = std.fmt.parseInt(c.fd_t, args[3], 10) catch null };
 }
 
 /// 画面なしのブラウザ段だけを引き受ける。`https://` のプロキシは、Chrome へ渡す中継が扱えない。
 pub fn canUseDaemon(req: Request) bool {
-    if (req.tier != .browser) return false;
+    if (!supported or req.tier != .browser) return false;
     const upstream = req.options.upstream_proxy orelse return true;
     const parsed = proxy.parse(upstream) catch return false;
     return parsed.scheme != .https;
@@ -88,6 +91,7 @@ pub fn canUseDaemon(req: Request) bool {
 
 /// 常駐の Chrome で開く。いなければ起動する。
 pub fn fetchViaDaemon(gpa: Allocator, req: Request) ClientError!Response {
+    if (comptime !supported) return error.DaemonUnavailable;
     if (!canUseDaemon(req)) return error.DaemonUnavailable;
     var buf: PathBuffer = undefined;
     const socket = defaultSocketPath(&buf) orelse return error.DaemonUnavailable;
@@ -96,12 +100,14 @@ pub fn fetchViaDaemon(gpa: Allocator, req: Request) ClientError!Response {
 
 /// 動いている常駐の様子。いなければ `error.NotRunning`。起動はしない。
 pub fn status(gpa: Allocator) (error{NotRunning} || Allocator.Error)!Status {
+    if (comptime !supported) return error.NotRunning;
     var buf: PathBuffer = undefined;
     return statusAt(gpa, defaultSocketPath(&buf) orelse return error.NotRunning);
 }
 
 /// 進行中の取得を待って終わらせ、プロセスが片付くまで戻らない。いなければ false。
 pub fn stop(gpa: Allocator) (error{StopTimeout} || Allocator.Error)!bool {
+    if (comptime !supported) return false;
     var buf: PathBuffer = undefined;
     return stopAt(gpa, defaultSocketPath(&buf) orelse return false);
 }
@@ -540,8 +546,9 @@ pub const ServeError = error{
 
 /// 使われなくなるか、`stop` を受けるまで戻らない。戻る前に Chrome とソケットを片付ける。
 /// `main` のスレッドで呼ぶこと。Chrome は、起動したスレッドが終わると道連れになる。
-/// `gpa` はスレッドセーフであること。`main` が先に `chrome.runChromeExecTrampoline` を呼んでいること。
+/// `gpa` はスレッドセーフであること。`main` が先に `chrome_process.runExecTrampoline` を呼んでいること。
 pub fn runDaemonServer(gpa: Allocator, opts: ServerOptions) ServeError!void {
+    if (comptime !supported) return;
     _ = linux.prctl(@backingInt(linux.PR.SET_NAME), @intFromPtr("zrawl-daemon"), 0, 0, 0);
     const environ: Environ = .{ .block = .{ .slice = std.mem.span(@as([*:null]const ?[*:0]const u8, @ptrCast(c.environ))) } };
     var env = environ.createMap(gpa) catch return error.OutOfMemory;
@@ -1298,6 +1305,7 @@ fn waitUntil(context: anytype, ready: fn (@TypeOf(context)) bool) !void {
 }
 
 test "取得の結果を欠けなく運び、同じ Chrome を使い回す" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1323,6 +1331,7 @@ test "取得の結果を欠けなく運び、同じ Chrome を使い回す" {
 }
 
 test "保存したセッションの Cookie を往復させる" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1336,6 +1345,7 @@ test "保存したセッションの Cookie を往復させる" {
 }
 
 test "ページが読んだ JSON を往復させる" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1346,6 +1356,7 @@ test "ページが読んだ JSON を往復させる" {
 }
 
 test "public_only の有無で Chrome を分ける" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1358,6 +1369,7 @@ test "public_only の有無で Chrome を分ける" {
 }
 
 test "取得の失敗は種類を保ち、起動の失敗は呼び出し側に任せる" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1370,6 +1382,7 @@ test "取得の失敗は種類を保ち、起動の失敗は呼び出し側に�
 }
 
 test "Chrome が落ちたら、起動し直して 1 回だけやり直す" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1379,6 +1392,7 @@ test "Chrome が落ちたら、起動し直して 1 回だけやり直す" {
 }
 
 test "常駐に任せるのは、画面なしのブラウザ段と、中継できるプロキシだけ" {
+    if (comptime !supported) return error.SkipZigTest;
     try testing.expect(canUseDaemon(.{ .url = "http://a/" }));
     try testing.expect(!canUseDaemon(.{ .url = "http://a/", .tier = .http }));
     try testing.expect(!canUseDaemon(.{ .url = "http://a/", .tier = .headed }));
@@ -1388,6 +1402,7 @@ test "常駐に任せるのは、画面なしのブラウザ段と、中継で�
 }
 
 test "別の実行ファイルや別の Chrome を使うクライアントは断る" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1402,6 +1417,7 @@ test "別の実行ファイルや別の Chrome を使うクライアントは断
 }
 
 test "ソケットは 0600 で、別の利用者の接続は読まずに切る" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1438,6 +1454,7 @@ test "ソケットは 0600 で、別の利用者の接続は読まずに切る" 
 }
 
 test "読めない頼みは切り、次の頼みには答える" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1453,6 +1470,7 @@ test "読めない頼みは切り、次の頼みには答える" {
 }
 
 test "status は様子を返し、stop は片付くまで待つ" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1479,6 +1497,7 @@ test "status は様子を返し、stop は片付くまで待つ" {
 }
 
 test "使われなければ終わり、status は寿命を延ばさない" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1494,6 +1513,7 @@ test "使われなければ終わり、status は寿命を延ばさない" {
 }
 
 test "取得の途中では終わらない" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1504,6 +1524,7 @@ test "取得の途中では終わらない" {
 }
 
 test "いなければ 1 つだけ起動し、死んだ常駐のソケットは捨てる" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1533,6 +1554,7 @@ test "いなければ 1 つだけ起動し、死んだ常駐のソケットは�
 }
 
 test "起動しても居着かなければ、早く諦める" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1559,6 +1581,7 @@ const Batch = struct {
 };
 
 test "同時の取得を並べて動かし、上限を超えた分は待たせずに断る" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1580,6 +1603,7 @@ test "同時の取得を並べて動かし、上限を超えた分は待たせ�
 }
 
 test "ページの空きを待たせ、残り時間の 3 分の 1 で空かなければ断る" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1600,6 +1624,7 @@ test "ページの空きを待たせ、残り時間の 3 分の 1 で空かな�
 }
 
 test "メモリが上限を超えた Chrome は、取得が終わってから入れ替える" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1636,6 +1661,7 @@ test "メモリが上限を超えた Chrome は、取得が終わってから入
 }
 
 test "stop は進行中の取得を終わらせてから片付ける" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1655,6 +1681,7 @@ test "stop は進行中の取得を終わらせてから片付ける" {
 }
 
 test "2 つ目の常駐は起動しない" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1664,6 +1691,7 @@ test "2 つ目の常駐は起動しない" {
 }
 
 test "置き場所は、本人だけが使えるディレクトリに限る" {
+    if (comptime !supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var parent_buf: PathBuffer = undefined;
@@ -1688,6 +1716,7 @@ test "置き場所は、本人だけが使えるディレクトリに限る" {
 }
 
 test "常駐の引数を読み、ふつうの引数は無視する" {
+    if (comptime !supported) return error.SkipZigTest;
     try testing.expect(workerOptions(&.{ "zrawl", "auto", "http://a/" }) == null);
     try testing.expect(workerOptions(&.{"zrawl"}) == null);
     const bare = workerOptions(&.{ "zrawl", worker_arg }).?;
@@ -1699,6 +1728,7 @@ test "常駐の引数を読み、ふつうの引数は無視する" {
 }
 
 test "切り離した子は、別のセッションでロックだけを引き継ぐ" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1747,6 +1777,7 @@ test "切り離した子は、別のセッションでロックだけを引き�
 }
 
 test "プロセスグループの PSS を読む" {
+    if (comptime !supported) return error.SkipZigTest;
     try testing.expectEqual(123 * 1024, parsePss("00400000-7ffd rollup\nRss:  900 kB\nPss:                 123 kB\nPss_Dirty:  5 kB\n").?);
     try testing.expect(parsePss("Rss: 900 kB\n") == null);
     try testing.expect(parsePss("Pss: x kB\n") == null);
@@ -1757,6 +1788,7 @@ test "プロセスグループの PSS を読む" {
 }
 
 test "1 枠だけプリウォームし、適格な取得で使い切って作り直す" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1797,6 +1829,7 @@ test "1 枠だけプリウォームし、適格な取得で使い切って作り
 }
 
 test "PSS 超過で退役した Chrome は、次の取得が来るまで再起動しない" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1822,6 +1855,7 @@ test "PSS 超過で退役した Chrome は、次の取得が来るまで再起�
 }
 
 test "SIGTERM を受けたら進行中の取得を待って Chrome とソケットを片付ける" {
+    if (comptime !supported) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1850,6 +1884,7 @@ test "SIGTERM を受けたら進行中の取得を待って Chrome とソケッ�
 }
 
 test "秘密情報を含む取得バッファは解放前にゼロ化される" {
+    if (comptime !supported) return error.SkipZigTest;
     const Spy = struct {
         backing: Allocator,
         leaked: std.atomic.Value(bool) = .init(false),

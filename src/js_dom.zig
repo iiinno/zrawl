@@ -12,6 +12,7 @@
 const std = @import("std");
 const lexbor = @import("c_lexbor.zig");
 const q = @import("c_qjs.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 const Node = lexbor.Node;
 
@@ -191,7 +192,7 @@ const Engine = struct {
         self.rt = rt;
         self.ctx = ctx;
         q.JS_SetContextOpaque(ctx, self);
-        self.deadline_ns = clock(.MONOTONIC) + @as(i64, self.opts.timeout_ms) * std.time.ns_per_ms;
+        self.deadline_ns = sys.monotonicNs() + @as(i64, self.opts.timeout_ms) * std.time.ns_per_ms;
 
         _ = q.JS_NewClassID(rt, &self.node_class);
         if (q.JS_NewClass(rt, self.node_class, &.{ .class_name = "Node" }) != 0) return error.OutOfMemory;
@@ -296,7 +297,7 @@ const Engine = struct {
     }
 
     fn expired(self: *Engine) bool {
-        if (!self.timed_out) self.timed_out = clock(.MONOTONIC) >= self.deadline_ns;
+        if (!self.timed_out) self.timed_out = sys.monotonicNs() >= self.deadline_ns;
         return self.timed_out;
     }
 
@@ -446,8 +447,8 @@ const Engine = struct {
         const fetch_fn = self.opts.fetch_fn orelse return error.Failed;
         if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://")) return error.Failed;
         if (self.subrequests >= self.opts.max_subrequests) return error.Failed;
-        const before = clock(.MONOTONIC);
-        defer self.deadline_ns += clock(.MONOTONIC) - before;
+        const before = sys.monotonicNs();
+        defer self.deadline_ns += sys.monotonicNs() - before;
         const got = fetch_fn(self.opts.fetch_ctx, arena, method, url, body) catch |err| {
             if (err == error.Skipped) return error.Skipped;
             self.subrequests += 1;
@@ -545,20 +546,14 @@ const Proto = enum(u8) {
 };
 const proto_count = std.enums.values(Proto).len;
 
-fn clock(id: std.c.clockid_t) i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(id, &ts);
-    return @as(i64, ts.sec) * std.time.ns_per_s + @as(i64, ts.nsec);
-}
-
 fn realtimeClock(ptr: ?*anyopaque) callconv(.c) i64 {
     const engine: *const Engine = @ptrCast(@alignCast(ptr.?));
-    return clock(.REALTIME) + @as(i64, engine.virtual_ms) * std.time.ns_per_ms;
+    return sys.unixNs() + @as(i64, engine.virtual_ms) * std.time.ns_per_ms;
 }
 
 fn monotonicClock(ptr: ?*anyopaque) callconv(.c) i64 {
     const engine: *const Engine = @ptrCast(@alignCast(ptr.?));
-    return clock(.MONOTONIC) + @as(i64, engine.virtual_ms) * std.time.ns_per_ms;
+    return sys.monotonicNs() + @as(i64, engine.virtual_ms) * std.time.ns_per_ms;
 }
 
 fn interrupt(_: *q.Context, ptr: ?*anyopaque) callconv(.c) c_int {
@@ -2631,7 +2626,7 @@ test "document.write of a script that a same-origin library supports" {
 }
 
 test "a 10 second timer takes no real time" {
-    const before = clock(.MONOTONIC);
+    const before = sys.monotonicNs();
     var result = try runHtml(
         \\<body><div id="placeholder">Loading</div><script>
         \\const t0 = Date.now(), p0 = performance.now();
@@ -2644,7 +2639,7 @@ test "a 10 second timer takes no real time" {
         \\</script></body>
     );
     defer result.deinit(testing.allocator);
-    const elapsed_ms = @divTrunc(clock(.MONOTONIC) - before, std.time.ns_per_ms);
+    const elapsed_ms = @divTrunc(sys.monotonicNs() - before, std.time.ns_per_ms);
     try testing.expectEqual(10, std.mem.count(u8, result.html, "class=\"quote\""));
     try expectContains(result.html, "<i>true</i>");
     try testing.expectEqual(10_000, result.virtual_ms);
@@ -2711,9 +2706,9 @@ test "an endless loop stops after the time limit, whatever it hides behind" {
     }) |script| {
         const html = try std.mem.concat(testing.allocator, u8, &.{ "<body><script>document.write('<p>early text</p>')</script><script>", script, "</script>" });
         defer testing.allocator.free(html);
-        const before = clock(.MONOTONIC);
+        const before = sys.monotonicNs();
         const result = run(testing.allocator, html, page_url, .{});
-        const elapsed_ms = @divTrunc(clock(.MONOTONIC) - before, std.time.ns_per_ms);
+        const elapsed_ms = @divTrunc(sys.monotonicNs() - before, std.time.ns_per_ms);
         errdefer std.debug.print("{s}: {d} ms\n", .{ script, elapsed_ms });
         // The last one may use up the memory for nodes first.
         if (result) |_| return error.TestExpectedError else |err| try testing.expect(err == error.Timeout or err == error.OutOfMemory);

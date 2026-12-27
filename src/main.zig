@@ -5,6 +5,7 @@ const scan = @import("scan.zig");
 const builtin = @import("builtin");
 const cache = @import("cache.zig");
 const chrome = @import("chrome.zig");
+const chrome_process = @import("chrome_process.zig");
 const cli = @import("cli.zig");
 const daemon = @import("daemon.zig");
 const distill = @import("distill.zig");
@@ -26,6 +27,7 @@ const rsc = @import("rsc.zig");
 const sns = @import("sns.zig");
 const ssrf_proxy = @import("ssrf_proxy.zig");
 const state = @import("state.zig");
+const sys = @import("sys.zig");
 const types = @import("types.zig");
 const hostOf = @import("url.zig").hostOf;
 const isWithin = @import("url.zig").isWithin;
@@ -38,13 +40,14 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     // Chrome の起動役として呼ばれたときは、ここから戻らない。
-    chrome.runChromeExecTrampoline(args);
+    chrome_process.runExecTrampoline(args);
     if (daemon.workerOptions(args)) |worker| {
         try daemon.runDaemonServer(init.gpa, worker);
         return 0;
     }
 
     const io = init.io;
+    sys.useUtf8Console();
     var stdout_buffer: [16 * 1024]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     var stderr_buffer: [1024]u8 = undefined;
@@ -155,7 +158,7 @@ pub fn main(init: std.process.Init) !u8 {
 
         // 続きから始めるときは、前の結果に書き足す。
         const continues = if (ledger) |l| l.done.count() > 0 else false;
-        const file: ?Io.File = if (opts.out) |path| openToAppend(path, !continues) catch |err|
+        const file: ?Io.File = if (opts.out) |path| openToAppend(io, path, !continues) catch |err|
             return outFailed(&stderr.interface, path, err) else null;
         defer if (file) |f| f.close(io);
         var file_buffer: [16 * 1024]u8 = undefined;
@@ -233,7 +236,7 @@ fn loadTokens(arena: Allocator, io: Io, files: []const cli.TokenFile, failed_hos
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.NotRegularFile;
-        if (stat.permissions.toMode() & 0o077 != 0) return error.NotPrivate;
+        if (!isPrivate(stat)) return error.NotPrivate;
         const bytes = try arena.alloc(u8, max_token_bytes);
         const text = std.mem.trim(u8, bytes[0..try file.readPositionalAll(io, bytes, 0)], " \t\r\n");
         const line = if (scan.find(text, ": ") != null) text else try arena.print("Authorization: Bearer {s}", .{text});
@@ -244,13 +247,19 @@ fn loadTokens(arena: Allocator, io: Io, files: []const cli.TokenFile, failed_hos
     return tokens;
 }
 
+/// 本人のほかは読めないか。Windows の権限は ACL にあり、モードでは分からないので、確かめない。
+fn isPrivate(stat: Io.File.Stat) bool {
+    if (comptime sys.os == .windows) return true;
+    return stat.permissions.toMode() & 0o077 == 0;
+}
+
 /// `--checkpoint` のファイル。1 行に 1 つ、済んだ URL が並ぶ。
 const LedgerFile = struct {
     file: Io.File,
     done: std.StringHashMapUnmanaged(void),
 
     fn open(arena: Allocator, io: Io, path: []const u8) !LedgerFile {
-        const file = try openToAppend(path, false);
+        const file = try openToAppend(io, path, false);
         errdefer file.close(io);
         const text = try arena.alloc(u8, @intCast(try file.length(io)));
         const read = text[0..try file.readPositionalAll(io, text, 0)];
@@ -264,12 +273,20 @@ const LedgerFile = struct {
             }
             try done.put(arena, line, {});
         }
+        // Windows では、位置を指定した読み取りでも、書く位置が動く。
+        if (comptime sys.os == .windows) try sys.seekToEnd(file.handle);
         return .{ .file = file, .done = done };
     }
 };
 
 /// 末尾に書き足すファイル。`clear` なら、前の中身を捨てる。
-fn openToAppend(path: []const u8, clear: bool) !Io.File {
+fn openToAppend(io: Io, path: []const u8, clear: bool) !Io.File {
+    if (comptime sys.os == .windows) {
+        const file = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = clear });
+        errdefer file.close(io);
+        try sys.seekToEnd(file.handle);
+        return file;
+    }
     const fd = try std.posix.openat(Io.Dir.cwd().handle, path, .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .TRUNC = clear, .CLOEXEC = true }, 0o666);
     return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
@@ -514,6 +531,7 @@ const Session = struct {
 fn openStore(arena: Allocator, io: Io, env: *const std.process.Environ.Map, opts: cli.AutoOptions) ?cache.CacheStore {
     if (opts.no_cache) return null;
     const dir = opts.cache_dir orelse dir: {
+        if (sys.os == .windows) break :dir std.fs.path.join(arena, &.{ env.get("LOCALAPPDATA") orelse return null, "zrawl" }) catch return null;
         const home = env.get("HOME") orelse return null;
         break :dir std.fs.path.join(arena, &.{ home, ".cache", "zrawl" }) catch return null;
     };
@@ -3817,8 +3835,7 @@ test "--state-file の Cookie を HTTP 段とブラウザ段で送り、取得�
         try testing.expect(report.ok());
         try testing.expectEqual(null, report.error_kind);
     }
-    const mode = (try tmp.dir.statFile(testing.io, "state.json", .{})).permissions.toMode();
-    try testing.expectEqual(0o600, mode & 0o777);
+    try testing.expect(isPrivate(try tmp.dir.statFile(testing.io, "state.json", .{})));
 
     var again: Session = try .open(testing.allocator, testing.io, tmp.dir, "state.json");
     defer again.deinit();
@@ -3951,13 +3968,15 @@ test "トークンは結び付けたホストにだけ送り、出力にも保�
     var failed: []const u8 = "";
     const files: []const cli.TokenFile = &.{.{ .host = host, .path = path }};
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "tok-secret\n", .flags = .{ .permissions = .fromMode(0o644) } });
-    try testing.expectError(error.NotPrivate, loadTokens(arena, testing.io, files, &failed));
-    try testing.expectEqualStrings(host, failed);
-    try tmp.dir.deleteFile(testing.io, "token");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "a\nb", .flags = .{ .permissions = .fromMode(0o600) } });
+    if (comptime sys.os != .windows) {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "tok-secret\n", .flags = .{ .permissions = .fromMode(0o644) } });
+        try testing.expectError(error.NotPrivate, loadTokens(arena, testing.io, files, &failed));
+        try testing.expectEqualStrings(host, failed);
+        try tmp.dir.deleteFile(testing.io, "token");
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "a\nb", .flags = .{ .permissions = sys.private_file } });
     try testing.expectError(error.InvalidToken, loadTokens(arena, testing.io, files, &failed));
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "tok-secret\n", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "tok-secret\n", .flags = .{ .permissions = sys.private_file } });
     const tokens = try loadTokens(arena, testing.io, files, &failed);
 
     var engine = testEngine(&f.env);

@@ -4,6 +4,7 @@ __pycache__/
 # ビルド生成物と、文章検査の作業ファイル
 .zig-cache/
 zig-out/
+/dist/
 .yomiyasu/
 
 # 手元だけに置く作業場所

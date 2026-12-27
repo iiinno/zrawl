@@ -5,15 +5,16 @@
 //! コンテキストを破棄する。結果を返すのに、破棄が終わるのを待たない。
 const std = @import("std");
 const headers = @import("headers.zig");
+const Process = @import("chrome_process.zig").Process;
 const ssrf_proxy = @import("ssrf_proxy.zig");
 const state = @import("state.zig");
+const sys = @import("sys.zig");
 const types = @import("types.zig");
 const hostOf = @import("url.zig").hostOf;
 const isWithin = @import("url.zig").isWithin;
 const waf = @import("waf.zig");
 const ws = @import("ws.zig");
 
-const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
@@ -171,7 +172,7 @@ pub const FetchResult = struct {
 pub const Browser = struct {
     gpa: Allocator,
     io: Io,
-    child: std.process.Child,
+    process: Process,
     /// 起動ごとの一時プロファイル。`deinit` で消す。
     profile: Profile,
     /// `public_only` のとき、Chrome の通信がすべて通る。
@@ -185,7 +186,7 @@ pub const Browser = struct {
     slots: Io.Semaphore,
 
     /// `env` は親プロセスの環境変数。`gpa` はスレッドセーフであること。
-    /// `main` が先に `runChromeExecTrampoline` を呼んでいること。
+    /// `main` が先に `chrome_process.runExecTrampoline` を呼んでいること。
     /// Chrome は、これを呼んだスレッドが終わると道連れになる。
     pub fn launch(gpa: Allocator, io: Io, env: *const Environ.Map, options: LaunchOptions) LaunchError!*Browser {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -207,35 +208,29 @@ pub const Browser = struct {
         errdefer profile.delete(gpa, io);
 
         var child_env = try childEnv(arena, env, profile.path, options.screen);
-        var child = std.process.spawn(io, .{
-            .argv = try launchArgs(arena, exe, profile.path, options.screen, if (proxy) |p| p.port else null),
-            .environ_map = &child_env,
-            .pgid = 0,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }) catch |err| switch (err) {
+        const argv = try launchArgs(arena, exe, profile.path, options.screen, if (proxy) |p| p.port else null);
+        var process = Process.spawn(arena, io, argv, &child_env) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => return error.ChromeSpawnFailed,
         };
-        errdefer killTree(io, &child);
+        errdefer process.kill(io);
 
         const deadline = nowMs(io) + options.startup_timeout_ms;
-        const endpoint = try waitForEndpoint(arena, io, &child, profile.path, deadline);
+        const endpoint = try waitForEndpoint(arena, io, &process, profile.path, deadline);
         const ws_path = try gpa.dupe(u8, endpoint.path);
         errdefer gpa.free(ws_path);
 
         b.* = .{
             .gpa = gpa,
             .io = io,
-            .child = child,
+            .process = process,
             .profile = profile,
             .proxy = proxy,
             .port = endpoint.port,
             .ws_path = ws_path,
             .user_agent = "",
-            .override_user_agent = options.screen == .headless,
+            .override_user_agent = isHeadless(options.screen),
             .slots = .{ .permits = @max(options.max_contexts, 1) },
         };
         var s = try Session.connect(b, gpa, deadline);
@@ -248,7 +243,7 @@ pub const Browser = struct {
     /// Chrome を終わらせ、プロファイルを消す。進行中の `fetch` があってはならない。
     /// プロファイルは捨てるので、Chrome に終了処理をさせない。
     pub fn deinit(b: *Browser) void {
-        killTree(b.io, &b.child);
+        b.process.kill(b.io);
         if (b.proxy) |p| p.deinit();
         b.profile.delete(b.gpa, b.io);
         b.gpa.free(b.ws_path);
@@ -439,77 +434,36 @@ fn parseEndpoint(text: []const u8) ?Endpoint {
     return .{ .port = std.fmt.parseInt(u16, port_text, 10) catch return null, .path = path };
 }
 
-fn waitForEndpoint(arena: Allocator, io: Io, child: *std.process.Child, profile_dir: []const u8, deadline: i64) LaunchError!Endpoint {
+fn waitForEndpoint(arena: Allocator, io: Io, process: *const Process, profile_dir: []const u8, deadline: i64) LaunchError!Endpoint {
     const file = try std.fs.path.join(arena, &.{ profile_dir, "DevToolsActivePort" });
     const buffer = try arena.alloc(u8, 512);
     while (true) {
         if (Io.Dir.cwd().readFile(io, file, buffer)) |text| {
             if (parseEndpoint(text)) |endpoint| return endpoint;
         } else |err| if (err == error.Canceled) return error.Canceled;
-        if (hasExited(child)) return error.ChromeExited;
+        if (process.hasExited()) return error.ChromeExited;
         if (nowMs(io) >= deadline) return error.ChromeStartTimeout;
         try sleepMs(io, 10);
     }
 }
 
-/// 回収せずに終了だけを調べる。回収は `Child.kill` が行う。
-fn hasExited(child: *const std.process.Child) bool {
-    const pid = child.id orelse return true;
-    var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
-    const rc = linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
-    return linux.errno(rc) != .SUCCESS or @backingInt(info.signo) != 0;
-}
-
-/// `launch` が `pgid = 0` で起動するので、Chrome と子孫は 1 つのプロセスグループにいる。
-/// crashpad だけは別のグループへ移るが、Chrome が消えると自分で終わる。
-fn killTree(io: Io, child: *std.process.Child) void {
-    if (child.id) |pid| std.posix.kill(-pid, .KILL) catch {};
-    child.kill(io);
-}
-
-/// `argv[1]` に置く合言葉。
-const trampoline_arg = "--chrome-exec";
-
-/// `main` の最初に、受け取った引数をそのまま渡して呼ぶ。ふだんは何もせずに戻る。
-///
-/// `launch` は自分自身を `--chrome-exec <親の PID> <Chrome> <引数...>` で起動する。その子は
-/// ここで「親が死んだら SIGKILL」を予約してから Chrome に置き換わる。親が SIGKILL で
-/// 落ちて後始末ができなくても、Chrome は残らない。
-pub fn runChromeExecTrampoline(args: []const [:0]const u8) void {
-    if (args.len < 2 or !std.mem.eql(u8, args[1], trampoline_arg)) return;
-    if (args.len < 4) std.c._exit(127);
-    const parent = std.fmt.parseInt(linux.pid_t, args[2], 10) catch std.c._exit(127);
-    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
-    _ = linux.setpgid(0, 0);
-    // 予約より先に親が死んでいたら、合図は二度と来ない。
-    if (linux.getppid() != parent) std.c._exit(126);
-    // コアダンプを書き終えるまで、Chrome はレンダラーが落ちたことを知れない(数百 MiB で 10 秒以上)。
-    // ページの中身も Cookie もディスクに残さない。
-    _ = linux.setrlimit(.CORE, &.{ .cur = 0, .max = 0 });
-
-    const command = args[3..];
-    var argv: [128:null]?[*:0]const u8 = @splat(null);
-    if (command.len > argv.len) std.c._exit(127);
-    for (command, argv[0..command.len]) |arg, *slot| slot.* = arg.ptr;
-    _ = std.c.execve(command[0], &argv, @ptrCast(std.c.environ));
-    std.c._exit(127);
-}
-
-/// Chrome の一時プロファイル。使っている間はディレクトリを `flock` でつかむ。
+/// Chrome の一時プロファイル。使っている間はディレクトリを `flock` でつかむ。Windows では、中のファイルをつかむ。
 /// ロックは持ち主が死ねば外れるので、つかめるものは持ち主がいない。
 const Profile = struct {
     path: []const u8,
     dir: Io.Dir,
+    lock_file: if (sys.os == .windows) ?Io.File else void = if (sys.os == .windows) null else {},
 
     const prefix = "zrawl-profile-";
     const nonce_len = 4;
 
     /// Chrome はプロファイルの中(`childEnv` の `TMPDIR`)に Unix ソケットを作る。そのパスは
-    /// 107 バイトまでで、超えると起動しないので、長すぎる `TMPDIR` は使わない。
+    /// 107 バイト(macOS は 103 バイト)までで、超えると起動しないので、長すぎる `TMPDIR` は使わない。
     fn parentDir(env: *const Environ.Map) []const u8 {
+        if (sys.os == .windows) return env.get("TEMP") orelse "C:\\Windows\\Temp";
         const tmp = env.get("TMPDIR") orelse return "/tmp";
         const longest = "/" ++ prefix ++ "/org.chromium.Chromium.XXXXXX/SingletonSocket";
-        return if (tmp.len > 0 and tmp.len + longest.len + 2 * nonce_len <= 107) tmp else "/tmp";
+        return if (tmp.len > 0 and tmp.len + longest.len + 2 * nonce_len <= (if (sys.os == .linux) 107 else 103)) tmp else "/tmp";
     }
 
     fn create(gpa: Allocator, io: Io, tmp: []const u8) (error{ProfileDirFailed} || Allocator.Error || Io.Cancelable)!Profile {
@@ -517,9 +471,9 @@ const Profile = struct {
         for (0..8) |_| {
             var nonce: [nonce_len]u8 = undefined;
             io.random(&nonce);
-            const path = try std.fmt.allocPrint(gpa, "{s}/" ++ prefix ++ "{x}", .{ tmp, &nonce });
+            const path = try std.fmt.allocPrint(gpa, "{s}" ++ std.fs.path.sep_str ++ prefix ++ "{x}", .{ tmp, &nonce });
             errdefer gpa.free(path);
-            Io.Dir.cwd().createDir(io, path, .fromMode(0o700)) catch |err| switch (err) {
+            Io.Dir.cwd().createDir(io, path, sys.private_dir) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.PathAlreadyExists => {
                     gpa.free(path);
@@ -528,10 +482,11 @@ const Profile = struct {
                 else => return error.ProfileDirFailed,
             };
             if (Io.Dir.cwd().openDir(io, path, .{ .iterate = true })) |dir| {
-                if (lock(dir) != .busy) {
-                    if (Io.Dir.cwd().access(io, path, .{})) |_| return .{ .path = path, .dir = dir } else |_| {}
+                var profile: Profile = .{ .path = path, .dir = dir };
+                if (profile.lock(io) != .busy) {
+                    if (Io.Dir.cwd().access(io, path, .{})) |_| return profile else |_| {}
                 }
-                dir.close(io);
+                profile.release(io);
             } else |_| {}
             gpa.free(path);
         }
@@ -541,7 +496,9 @@ const Profile = struct {
     /// 終了直後は Chrome の子プロセスがまだ書いていることがあるので、少し待って繰り返す。
     fn delete(p: *Profile, gpa: Allocator, io: Io) void {
         defer gpa.free(p.path);
-        defer p.dir.close(io);
+        // Windows では、つかんだままのファイルやディレクトリを消せない。
+        if (sys.os == .windows) p.release(io);
+        defer if (sys.os != .windows) p.release(io);
         for (0..100) |_| {
             if (Io.Dir.cwd().deleteTree(io, p.path)) |_| {
                 Io.Dir.cwd().access(io, p.path, .{}) catch return;
@@ -562,14 +519,29 @@ const Profile = struct {
             names.append(arena, arena.dupe(u8, entry.name) catch return) catch return;
         }
         for (names.items) |name| {
-            var dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
-            defer dir.close(io);
-            if (lock(dir) == .held) parent.deleteTree(io, name) catch {};
+            const dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+            var orphan: Profile = .{ .path = name, .dir = dir };
+            const found = orphan.lock(io);
+            if (sys.os == .windows) orphan.release(io);
+            defer if (sys.os != .windows) orphan.release(io);
+            if (found == .held) parent.deleteTree(io, name) catch {};
         }
     }
 
-    fn lock(dir: Io.Dir) enum { held, busy, unsupported } {
-        return switch (linux.errno(linux.flock(dir.handle, std.posix.LOCK.EX | std.posix.LOCK.NB))) {
+    fn release(p: *Profile, io: Io) void {
+        if (sys.os == .windows) if (p.lock_file) |file| file.close(io);
+        p.dir.close(io);
+    }
+
+    fn lock(p: *Profile, io: Io) enum { held, busy, unsupported } {
+        if (sys.os == .windows) {
+            p.lock_file = p.dir.createFile(io, "zrawl.lock", .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| return switch (err) {
+                error.WouldBlock => .busy,
+                else => .unsupported,
+            };
+            return .held;
+        }
+        return switch (std.c.errno(std.c.flock(p.dir.handle, std.c.LOCK.EX | std.c.LOCK.NB))) {
             .SUCCESS => .held,
             .AGAIN => .busy,
             else => .unsupported,
@@ -582,6 +554,30 @@ fn isExecutable(io: Io, path: []const u8) bool {
     return true;
 }
 
+/// それぞれの OS の、決まった置き場所にあるもの。
+fn findInstalled(arena: Allocator, io: Io, env: *const Environ.Map) Allocator.Error!?[]const u8 {
+    const parents: []const ?[]const u8, const programs: []const []const u8 = switch (sys.os) {
+        .windows => .{ &.{ env.get("ProgramFiles"), env.get("ProgramFiles(x86)"), env.get("LOCALAPPDATA") }, &.{
+            "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+            "Google\\Chrome\\Application\\chrome.exe",
+            "Chromium\\Application\\chrome.exe",
+            "Microsoft\\Edge\\Application\\msedge.exe",
+        } },
+        .macos => .{ &.{ "/", env.get("HOME") }, &.{
+            "Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Applications/Chromium.app/Contents/MacOS/Chromium",
+            "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        } },
+        else => .{ &.{"/"}, &.{"usr/bin/brave"} },
+    };
+    for (programs) |program| for (parents) |parent| {
+        const path = try std.fs.path.join(arena, &.{ parent orelse continue, program });
+        if (isExecutable(io, path)) return path;
+    };
+    return null;
+}
+
 /// 明示された場所が使えないときは、黙って別の Chrome を選ばずに失敗させる。
 fn findChrome(arena: Allocator, io: Io, env: *const Environ.Map, explicit: ?[]const u8) (error{ChromeNotFound} || Allocator.Error)![]const u8 {
     for ([_]?[]const u8{ explicit, env.get("ZRAWL_CHROME_PATH") }) |given| {
@@ -589,7 +585,8 @@ fn findChrome(arena: Allocator, io: Io, env: *const Environ.Map, explicit: ?[]co
         if (path.len == 0) continue;
         return if (isExecutable(io, path)) path else error.ChromeNotFound;
     }
-    if (isExecutable(io, "/usr/bin/brave")) return "/usr/bin/brave";
+    if (try findInstalled(arena, io, env)) |path| return path;
+    if (sys.os == .windows) return error.ChromeNotFound;
     for ([_][]const u8{ "chromium", "chromium-browser", "google-chrome", "google-chrome-stable" }) |name| {
         var dirs = std.mem.tokenizeScalar(u8, env.get("PATH") orelse "", ':');
         while (dirs.next()) |dir| {
@@ -604,6 +601,7 @@ fn findChrome(arena: Allocator, io: Io, env: *const Environ.Map, explicit: ?[]co
 const screen_names = [_][]const u8{ "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY" };
 
 pub fn hasScreen(env: *const Environ.Map) bool {
+    if (sys.os != .linux) return true;
     for ([_][]const u8{ "DISPLAY", "WAYLAND_DISPLAY" }) |name| if (env.get(name)) |value| if (value.len > 0) return true;
     return false;
 }
@@ -617,7 +615,7 @@ fn childEnv(arena: Allocator, env: *const Environ.Map, profile_dir: []const u8, 
     // セッションバスがあると Chrome は自分用の systemd scope へ移り、呼び出し側のメモリ上限から外れる。
     try map.put("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     // Chrome が一時ファイルを置く場所。プロファイルと一緒に消える。
-    try map.put("TMPDIR", profile_dir);
+    for (if (sys.os == .windows) &[_][]const u8{ "TEMP", "TMP" } else &[_][]const u8{"TMPDIR"}) |name| try map.put(name, profile_dir);
     return map;
 }
 
@@ -664,23 +662,25 @@ const proxy_flags = [_][]const u8{
     "--disable-quic",
 };
 
+/// Chrome が自分から headless と名乗る起動のしかたか。
+fn isHeadless(screen: Screen) bool {
+    return screen == .headless or (screen == .unseen and sys.os != .linux);
+}
+
 fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen: Screen, proxy_port: ?u16) Allocator.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, &.{
-        "/proc/self/exe",
-        trampoline_arg,
-        try std.fmt.allocPrint(arena, "{d}", .{linux.getpid()}),
         exe,
         try std.fmt.allocPrint(arena, "--user-data-dir={s}", .{profile_dir}),
     });
     try args.appendSlice(arena, &base_flags);
     // 本人の確認を待つとき以外は、headed 段も利用者の画面に窓を出さない。`--headless` を付けず、描画先だけをなくす。
     // 描画先がないと GPU を使えず、WebGL がなくなる。`--headless` は自分で SwiftShader に替えるが、
-    // こちらは許可が要る。
+    // こちらは許可が要る。描画先をなくせるのは Linux だけなので、ほかの OS では `--headless` のまま GPU を使わせる。
     try args.appendSlice(arena, switch (screen) {
         .headless => &.{ "--headless=new", "--disable-gpu" },
-        .unseen => &.{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" },
-        .window => &.{"--ozone-platform-hint=auto"},
+        .unseen => if (sys.os == .linux) &.{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" } else &.{"--headless=new"},
+        .window => if (sys.os == .linux) &.{"--ozone-platform-hint=auto"} else &.{},
     });
     if (proxy_port) |port| {
         try args.append(arena, try std.fmt.allocPrint(arena, "--proxy-server=http://127.0.0.1:{d}", .{port}));
@@ -690,7 +690,9 @@ fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen
 }
 
 fn headfulUserAgent(gpa: Allocator, own: []const u8) Allocator.Error![]const u8 {
-    return std.mem.replaceOwned(u8, gpa, own, "HeadlessChrome/", "Chrome/");
+    const chrome = try std.mem.replaceOwned(u8, gpa, own, "HeadlessChrome/", "Chrome/");
+    defer gpa.free(chrome);
+    return std.mem.replaceOwned(u8, gpa, chrome, "HeadlessEdg/", "Edg/");
 }
 
 /// `file:` や `chrome:` を開かせない。Chrome は http(s) からそれらへの遷移を自分で断る。
@@ -2332,7 +2334,7 @@ test "子プロセスへ画面・LD_PRELOAD・セッションバスを渡さな�
     for (stripped) |name| try testing.expect(!child.contains(name));
     try testing.expectEqualStrings("/home/u", child.get("HOME").?);
     try testing.expectEqualStrings("disabled:", child.get("DBUS_SESSION_BUS_ADDRESS").?);
-    try testing.expectEqualStrings("/tmp/p", child.get("TMPDIR").?);
+    try testing.expectEqualStrings("/tmp/p", child.get(if (sys.os == .windows) "TEMP" else "TMPDIR").?);
 }
 
 test "プロキシを使うときだけ、迂回を塞ぐフラグを付ける" {
@@ -2353,6 +2355,7 @@ test "プロキシを使うときだけ、迂回を塞ぐフラグを付ける" 
 }
 
 test "headed 段は窓を出さず、WebGL を失わない" {
+    if (comptime sys.os != .linux) return error.SkipZigTest;
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", .unseen, null));
@@ -2363,6 +2366,7 @@ test "headed 段は窓を出さず、WebGL を失わない" {
 }
 
 test "Chrome は明示・環境変数・PATH の順に探し、明示が無効なら失敗する" {
+    if (comptime sys.os != .linux) return error.SkipZigTest;
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -2396,13 +2400,14 @@ test "一時プロファイルは本人だけが読め、中身ごと消える" 
     var profile: Profile = try .create(gpa, io, parent);
     const path = try gpa.dupe(u8, profile.path);
     defer gpa.free(path);
-    try testing.expectEqual(@as(u32, 0o700), (try profile.dir.stat(io)).permissions.toMode() & 0o777);
+    if (sys.os != .windows) try testing.expectEqual(@as(u32, 0o700), (try profile.dir.stat(io)).permissions.toMode() & 0o777);
     try profile.dir.createDirPath(io, "Default/Cache");
     profile.delete(gpa, io);
     try testing.expectError(error.FileNotFound, Io.Dir.accessAbsolute(io, path, .{}));
 }
 
 test "長すぎる TMPDIR では Chrome が起動しないので使わない" {
+    if (comptime sys.os == .windows) return error.SkipZigTest;
     var env: Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try testing.expectEqualStrings("/tmp", Profile.parentDir(&env));
@@ -2428,93 +2433,6 @@ test "持ち主のいないプロファイルだけを片付ける" {
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, Profile.prefix ++ "dead", .{}));
     try tmp.dir.access(io, "unrelated", .{});
     try Io.Dir.accessAbsolute(io, alive.path, .{});
-}
-
-/// `args` を付けて踏み台を実行し、終了コードを返す。
-fn trampolineExit(args: []const [:0]const u8) !u8 {
-    const pid = std.c.fork();
-    if (pid == 0) {
-        runChromeExecTrampoline(args);
-        std.c._exit(99);
-    }
-    var status: c_int = 0;
-    try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
-    return @truncate(@as(c_uint, @bitCast(status)) >> 8);
-}
-
-test "踏み台は、親を確かめてから Chrome に置き換わる" {
-    var buf: [16]u8 = undefined;
-    const self = try std.mem.printSentinel(&buf, "{d}", .{linux.getpid()}, 0);
-    try testing.expectEqual(@as(u8, 7), try trampolineExit(&.{ "x", trampoline_arg, self, "/bin/sh", "-c", "exit 7" }));
-    try testing.expectEqual(@as(u8, 126), try trampolineExit(&.{ "x", trampoline_arg, "1", "/bin/sh", "-c", "exit 7" }));
-    try testing.expectEqual(@as(u8, 127), try trampolineExit(&.{ "x", trampoline_arg, self, "/nonexistent/chrome" }));
-    try testing.expectEqual(@as(u8, 127), try trampolineExit(&.{ "x", trampoline_arg }));
-    // コアダンプは残さない。
-    try testing.expectEqual(@as(u8, 7), try trampolineExit(&.{ "x", trampoline_arg, self, "/bin/sh", "-c", "[ $(ulimit -Hc) = 0 ] && exit 7" }));
-    // ふつうの引数では何もしない。
-    try testing.expectEqual(@as(u8, 99), try trampolineExit(&.{ "x", "auto", "https://a.example/" }));
-}
-
-fn processState(io: Io, pid: linux.pid_t, buf: []u8) ?struct { name: []const u8, state: u8 } {
-    var path: [32]u8 = undefined;
-    const text = Io.Dir.cwd().readFile(io, std.mem.print(&path, "/proc/{d}/stat", .{pid}) catch return null, buf) catch return null;
-    const open = std.mem.findScalar(u8, text, '(') orelse return null;
-    const close = std.mem.findScalarLast(u8, text, ')') orelse return null;
-    return .{ .name = text[open + 1 .. close], .state = text[close + 2] };
-}
-
-test "親が SIGKILL されると、置き換わった後の Chrome も消える" {
-    const io = testing.io;
-    var pipe: [2]std.c.fd_t = undefined;
-    try testing.expect(std.c.pipe2(&pipe, .{ .CLOEXEC = true }) == 0);
-    defer _ = std.c.close(pipe[0]);
-    const parent = std.c.fork();
-    if (parent == 0) {
-        var buf: [16]u8 = undefined;
-        const self = std.mem.printSentinel(&buf, "{d}", .{linux.getpid()}, 0) catch std.c._exit(1);
-        const chrome = std.c.fork();
-        if (chrome == 0) runChromeExecTrampoline(&.{ "x", trampoline_arg, self, "/bin/sleep", "30" });
-        _ = std.c.write(pipe[1], std.mem.asBytes(&chrome), @sizeOf(std.c.pid_t));
-        while (true) _ = std.c.nanosleep(&.{ .sec = 30, .nsec = 0 }, null);
-    }
-    _ = std.c.close(pipe[1]);
-    var chrome: std.c.pid_t = undefined;
-    try testing.expect(std.c.read(pipe[0], std.mem.asBytes(&chrome), @sizeOf(std.c.pid_t)) == @sizeOf(std.c.pid_t));
-    var buf: [512]u8 = undefined;
-    for (0..200) |_| {
-        if (processState(io, chrome, &buf)) |p| if (std.mem.eql(u8, p.name, "sleep")) break;
-        try sleepMs(io, 10);
-    } else return error.NeverStarted;
-
-    try std.posix.kill(parent, .KILL);
-    _ = std.c.waitpid(parent, null, 0);
-    for (0..200) |_| {
-        const p = processState(io, chrome, &buf) orelse break;
-        if (p.state == 'Z') break;
-        try sleepMs(io, 10);
-    } else return error.StillRunning;
-}
-
-test "終わらせるときは、孫のプロセスまで消す" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 & echo $! > pid; mv pid grandchild; wait" },
-        .cwd = .{ .dir = tmp.dir },
-        .pgid = 0,
-    });
-    var buf: [512]u8 = undefined;
-    const grandchild = for (0..200) |_| {
-        if (tmp.dir.readFile(io, "grandchild", &buf)) |text| break try std.fmt.parseInt(linux.pid_t, std.mem.trim(u8, text, "\n"), 10) else |_| {}
-        try sleepMs(io, 10);
-    } else return error.NeverStarted;
-    killTree(io, &child);
-    for (0..200) |_| {
-        const p = processState(io, grandchild, &buf) orelse break;
-        if (p.state == 'Z') break;
-        try sleepMs(io, 10);
-    } else return error.StillRunning;
 }
 
 test "headless の名前だけを直す" {
@@ -2713,7 +2631,7 @@ const FakeChrome = struct {
         return .{
             .gpa = testing.allocator,
             .io = testing.io,
-            .child = undefined,
+            .process = undefined,
             .profile = undefined,
             .proxy = f.proxy,
             .port = f.server.socket.address.getPort(),

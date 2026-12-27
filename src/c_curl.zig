@@ -1,13 +1,15 @@
 //! libcurl-impersonate v2.5.0 (curl 8.23.0) の手書き宣言。値は同梱の curl/curl.h と一致させる。
 
+const sys = @import("sys.zig");
+
 pub const CURL = opaque {};
 pub const Code = c_int;
 pub const Option = c_int;
 pub const Info = c_int;
-pub const Socket = c_int;
+pub const Socket = sys.Socket;
 
 pub const ERROR_SIZE = 256;
-pub const SOCKET_BAD: Socket = -1;
+pub const SOCKET_BAD = sys.no_socket;
 
 const LONG = 0;
 const OBJECTPOINT = 10000;

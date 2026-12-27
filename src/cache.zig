@@ -5,6 +5,7 @@
 const std = @import("std");
 const c = @import("c_sqlite.zig");
 const types = @import("types.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// 表の形を変えるときは名前の番号を上げる。古いファイルは読まない。
@@ -120,7 +121,7 @@ pub const CacheStore = struct {
 
     /// `dir` を必要なら作り、その中の `db_file_name` を開く。
     pub fn openDir(gpa: Allocator, io: std.Io, dir: []const u8) !CacheStore {
-        _ = try std.Io.Dir.cwd().createDirPathStatus(io, dir, .fromMode(0o700));
+        _ = try std.Io.Dir.cwd().createDirPathStatus(io, dir, sys.private_dir);
         const path = try std.fs.path.joinZ(gpa, &.{ dir, db_file_name });
         defer gpa.free(path);
         return open(path);
@@ -597,11 +598,21 @@ pub const CacheStore = struct {
 /// SQLite が 0644 で作る前に、空のファイルを 0600 で作っておく。既にあれば何もしない。
 /// 自分で open して close すると、同じプロセスの別の接続が持つ POSIX ロックが外れるので、fd を開かない mknod を使う。
 fn createPrivate(path: [:0]const u8) void {
-    _ = std.os.linux.mknod(path.ptr, std.os.linux.S.IFREG | 0o600, 0);
+    switch (sys.os) {
+        .linux => _ = std.os.linux.mknod(path.ptr, std.os.linux.S.IFREG | 0o600, 0),
+        // 利用者のフォルダの権限を引き継ぐ。
+        .windows => {},
+        // 一般の利用者は mknod を使えない。新しく作れたときだけ閉じるので、ほかの接続のロックは外れない。
+        else => {
+            const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+            if (fd >= 0) _ = std.c.close(fd);
+        },
+    }
 }
 
 /// 以前の版が広い権限で作ったファイルを直す。以後に作られる -wal と -shm は本体の権限を引き継ぐ。
 fn restrictToOwner(path: [:0]const u8) Error!void {
+    if (comptime sys.os == .windows) return;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
         const file = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ path, suffix }, 0) catch return error.InsecurePermissions;
@@ -1036,6 +1047,7 @@ test "API の表がない以前のファイルを開くと、ページを残し�
 }
 
 test "DB と WAL のファイルは所有者だけが読める" {
+    if (comptime sys.os == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [4096]u8 = undefined;

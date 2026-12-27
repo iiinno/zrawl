@@ -6,6 +6,7 @@ const headers = @import("headers.zig");
 const idn = @import("idn.zig");
 const proxy_url = @import("proxy.zig");
 const ssrf_proxy = @import("ssrf_proxy.zig");
+const sys = @import("sys.zig");
 const state = @import("state.zig");
 const types = @import("types.zig");
 const hostOf = @import("url.zig").hostOf;
@@ -322,7 +323,7 @@ pub const HttpClient = struct {
             .gpa = self.gpa,
             .max_body_bytes = self.max_body_bytes,
             .max_header_bytes = self.max_header_bytes,
-            .answer_deadline_ms = if (response_limit_ms) |limit| nowMs() + limit else null,
+            .answer_deadline_ms = if (response_limit_ms) |limit| sys.monotonicMs() + limit else null,
         };
         defer transfer.deinit();
         var error_buffer: [c.ERROR_SIZE]u8 = @splat(0);
@@ -499,7 +500,7 @@ pub const HttpClient = struct {
             var running: c_int = 0;
             if (curl_multi_perform(multi, &running) != 0) return error.NetworkFailed;
             if (running == 0) break;
-            const left = if (transfer.answered) std.time.ms_per_s else deadline - nowMs();
+            const left = if (transfer.answered) std.time.ms_per_s else deadline - sys.monotonicMs();
             if (left <= 0) return error.ProxyFailed;
             if (curl_multi_poll(multi, null, 0, @intCast(@min(left, std.time.ms_per_s)), null) != 0) return error.NetworkFailed;
         }
@@ -904,12 +905,6 @@ fn onHeader(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) 
     return transfer.append(&transfer.headers, line, transfer.max_header_bytes, error.HeadersTooLarge);
 }
 
-fn nowMs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * std.time.ms_per_s + @divTrunc(@as(i64, ts.nsec), std.time.ns_per_ms);
-}
-
 /// 名前解決の後、リダイレクトのたびに呼ばれるので、DNS リバインディングも防げる。
 fn openPublicSocket(clientp: ?*anyopaque, _: c_int, address: *c.SockAddr) callconv(.c) c.Socket {
     if (!isPublicAddress(address)) {
@@ -939,11 +934,7 @@ fn isPublicAddress(address: *const c.SockAddr) bool {
 }
 
 fn openSocket(address: *const c.SockAddr) c.Socket {
-    return std.c.socket(
-        @intCast(address.family),
-        @intCast(address.socktype | std.c.SOCK.CLOEXEC),
-        @intCast(address.protocol),
-    );
+    return sys.openSocket(address.family, address.socktype, address.protocol, .blocking);
 }
 
 fn classify(code: c.Code, transfer: *const Transfer, error_buffer: []const u8) Error {
@@ -983,7 +974,7 @@ test {
 
 /// 1 本の接続で、用意した応答を順に返すサーバー。
 const TestServer = struct {
-    listener: std.c.fd_t,
+    listener: sys.Socket,
     port: u16,
     responses: []const []const u8,
     /// HTTP の前に行う SOCKS5 のやり取り。
@@ -1002,52 +993,44 @@ const TestServer = struct {
     }
 
     fn startSocks(self: *TestServer, handshake: []const Exchange, responses: []const []const u8) !void {
-        const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
-        if (listener < 0) return error.SocketFailed;
-        errdefer _ = std.c.close(listener);
+        const listener = try sys.listenLoopback(4, .blocking);
         // クライアントが来なくても、テストが止まったままにならないようにする。
-        const wait: std.c.timeval = .{ .sec = 5, .usec = 0 };
-        _ = std.c.setsockopt(listener, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, &wait, @sizeOf(std.c.timeval));
-        var address: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-        var len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-        if (std.c.bind(listener, @ptrCast(&address), len) != 0) return error.BindFailed;
-        if (std.c.listen(listener, 4) != 0) return error.ListenFailed;
-        if (std.c.getsockname(listener, @ptrCast(&address), &len) != 0) return error.BindFailed;
-        self.* = .{ .listener = listener, .port = std.mem.bigToNative(u16, address.port), .responses = responses, .handshake = handshake };
+        sys.setReceiveTimeout(listener.socket, 5_000);
+        self.* = .{ .listener = listener.socket, .port = listener.port, .responses = responses, .handshake = handshake };
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
 
     fn stop(self: *TestServer) void {
         self.thread.join();
-        _ = std.c.close(self.listener);
+        sys.close(self.listener);
     }
 
     fn serve(self: *TestServer) void {
-        const conn = std.c.accept(self.listener, null, null);
-        if (conn < 0) return;
-        defer _ = std.c.close(conn);
+        const conn = sys.accept(self.listener, .blocking);
+        if (conn == sys.no_socket) return;
+        defer sys.close(conn);
         for (self.handshake) |step| {
             const end = self.handshake_len + step.receive;
             while (self.handshake_len < end) {
-                const n = std.c.recv(conn, self.handshake_buffer[self.handshake_len..].ptr, end - self.handshake_len, 0);
+                const n = sys.recv(conn, self.handshake_buffer[self.handshake_len..end]);
                 if (n <= 0) return;
                 self.handshake_len += @intCast(n);
             }
-            _ = std.c.send(conn, step.send.ptr, step.send.len, std.c.MSG.NOSIGNAL);
+            _ = sys.send(conn, step.send);
         }
         for (self.responses) |response| {
             var len: usize = 0;
             while (std.mem.find(u8, self.request_buffer[0..len], "\r\n\r\n") == null) {
-                const n = std.c.recv(conn, self.request_buffer[len..].ptr, self.request_buffer.len - len, 0);
+                const n = sys.recv(conn, self.request_buffer[len..]);
                 if (n <= 0) return;
                 len += @intCast(n);
             }
             self.request = self.request_buffer[0..len];
-            _ = std.c.send(conn, response.ptr, response.len, std.c.MSG.NOSIGNAL);
+            _ = sys.send(conn, response);
         }
         // クライアントが切るまで接続を保つ。
         var rest: [64]u8 = undefined;
-        while (std.c.recv(conn, &rest, rest.len, 0) > 0) {}
+        while (sys.recv(conn, &rest) > 0) {}
     }
 
     fn proxyUrl(self: *const TestServer, buffer: []u8, comptime prefix: []const u8) []const u8 {
@@ -1325,6 +1308,7 @@ test "リダイレクト先の全角のホストも直し、内部アドレス�
 test "通信に失敗しても Cookie を標準エラーに出さない" {
     const secret = "cf_clearance=dummy-secret";
     // glibc 2.17 にはこの関数がないので、カーネルを直接呼ぶ。
+    if (comptime sys.os != .linux) return error.SkipZigTest;
     const made = std.os.linux.memfd_create("stderr", 0);
     try testing.expectEqual(.SUCCESS, std.os.linux.errno(made));
     const captured: std.c.fd_t = @intCast(made);
@@ -1628,9 +1612,9 @@ test "応答しないプロキシは期限で見切り、次のプロキシで�
             var client = try HttpClient.init(testing.allocator, .{ .public_only = false, .timeout_ms = 10_000 });
             defer client.deinit();
             var buffer: [64]u8 = undefined;
-            const started = nowMs();
+            const started = sys.monotonicMs();
             try testing.expectError(error.ProxyFailed, client.fetch(url, .{ .proxy = silent.proxyUrl(&buffer, scheme), .proxy_response_timeout_ms = 200 }));
-            try testing.expect(nowMs() - started < 1_000);
+            try testing.expect(sys.monotonicMs() - started < 1_000);
             const response = try client.fetch("http://site.invalid/", .{ .proxy = alive.proxyUrl(&buffer, "http://"), .proxy_response_timeout_ms = 2_000 });
             defer freeResponse(testing.allocator, response);
             try testing.expectEqualStrings("ok", response.body);
@@ -1648,9 +1632,9 @@ test "プロキシが応答した後の遅れは、プロキシのせいにし�
         var client = try HttpClient.init(testing.allocator, .{ .public_only = false, .timeout_ms = 1_500 });
         defer client.deinit();
         var buffer: [64]u8 = undefined;
-        const started = nowMs();
+        const started = sys.monotonicMs();
         try testing.expectError(error.Timeout, client.fetch(url, .{ .proxy = proxy.proxyUrl(&buffer, "http://"), .proxy_response_timeout_ms = 200 }));
-        try testing.expect(nowMs() - started >= 1_400);
+        try testing.expect(sys.monotonicMs() - started >= 1_400);
     }
 }
 
