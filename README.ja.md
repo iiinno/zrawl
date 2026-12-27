@@ -4,7 +4,7 @@
 
 [English](README.md) · [公式サイト](https://iiinno.github.io/zrawl/) · [動画（31 秒）](https://iiinno.github.io/zrawl/film/film-ja.mp4)
 
-Zrawl は URL を Markdown、テキスト、JSON にするコマンドです。Zig で書いた Linux の実行ファイル 1 つで動きます。ほとんどのページはブラウザなしで読め、メモリは数 MiB で済みます。
+Zrawl は URL を Markdown、テキスト、JSON にするコマンドです。Zig で書いた実行ファイルで、Linux、macOS、Windows で動きます。ほとんどのページはブラウザなしで読め、メモリは数 MiB で済みます。
 
 > 見つけるのは [ZigXNG](https://github.com/iiinno/zigxng)、読むのは Zrawl。
 
@@ -47,11 +47,36 @@ WCXB の rs-trafilatura の値は、データの README にあるものです。
 
 ## 使い始める
 
-Linux x86_64 だけに対応しています。配布用の実行ファイルはまだありません。次のものが要ります。
+[リリースのページ](https://github.com/iiinno/zrawl/releases/latest)から、使う OS のファイルを落とします。
+
+| OS | ファイル |
+|---|---|
+| Linux x86_64、glibc 2.17 以降 | `zrawl-v0.1.0-linux-x86_64.tar.gz` |
+| macOS 13 以降、Apple シリコン | `zrawl-v0.1.0-macos-arm64.tar.gz` |
+| macOS 13 以降、Intel | `zrawl-v0.1.0-macos-x86_64.tar.gz` |
+| Windows 10 以降、x86_64 | `zrawl-v0.1.0-windows-x86_64.zip` |
+
+Linux と macOS では、次のように使います。
+
+```sh
+tar xzf zrawl-v0.1.0-linux-x86_64.tar.gz
+./zrawl-v0.1.0-linux-x86_64/zrawl auto https://example.com/
+```
+
+Windows では zip を展開し、`zrawl.exe` と `libcurl-impersonate.dll` を同じフォルダに置いたまま使います。ファイルのハッシュは、リリースのページの `SHA256SUMS` にあります。
+
+実行ファイルに署名はありません。ブラウザで落としたものを macOS が開かせないときは、`xattr -d com.apple.quarantine zrawl` を実行してください。Windows では、初めて動かすときに確認が出ることがあります。
+
+ブラウザの要るページでは、入っている Chrome、Chromium、Brave、Edge のどれかを使います。ほかのページには何も要りません。
+
+macOS と Windows では、裏で Chrome を共有しません。ブラウザの要るコマンドは、毎回 Chrome を起動します。速さと取得率を測ったのは Linux だけです。
+
+### ソースから組む
+
+Linux x86_64 では、次のものが要ります。
 
 - Zig 0.17.1（`~/.local/bin/zig` に置くか、場所を `ZIG_BIN` で渡す）
 - `git`、`curl`、`cmake`、`make`、`cc`、`ninja`、`perl`、`patch`、`unzip`、`bzip2`、`openssl`、`flock`、`nm`、`objcopy`
-- Chrome、Chromium、Brave のどれか（ブラウザの要るページで使う）
 
 ```sh
 ./scripts/fetch-zig-deps.sh --build-no-idn2
@@ -60,6 +85,8 @@ Linux x86_64 だけに対応しています。配布用の実行ファイルは�
 ```
 
 最初のコマンドは版を固定した C ライブラリを `~/.cache/zrawl-zig-deps` に作ります。リリース版は glibc 2.17 以降で動きます。
+
+macOS と Windows では、`./scripts/fetch-zig-deps.sh` と `zig build -Doptimize=ReleaseFast` で組めます。Zig 0.17.1、`git`、`curl`、`openssl` のほかに、macOS では Xcode のコマンドラインツール、Windows では Git Bash が要ります。
 
 ## 例
 

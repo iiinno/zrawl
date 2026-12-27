@@ -124,7 +124,8 @@ publish() {
 
 # same_text <取得したライセンス> <licenses/ の名前>
 same_text() {
-  cmp -s "$1" "$ROOT/licenses/$2" || die "licenses/$2 が $(basename "$1") と違う。NOTICE と一緒に直す"
+  # Windows の配布物は、改行が CRLF になっている。
+  tr -d '\r' < "$1" | cmp -s - "$ROOT/licenses/$2" || die "licenses/$2 が $(basename "$1") と違う。NOTICE と一緒に直す"
 }
 
 # amalgamation は build.zig がコンパイルするので、ここではビルドしない。

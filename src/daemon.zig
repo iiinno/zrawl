@@ -1037,7 +1037,7 @@ fn Server(comptime Browser: type, comptime pssOf: fn (Io, *Browser) u64) type {
 // メモリ
 
 fn chromePss(io: Io, browser: *chrome.Browser) u64 {
-    return groupPss(io, browser.child.id orelse return 0);
+    return groupPss(io, browser.process.child.id orelse return 0);
 }
 
 /// プロセスグループ全体の PSS。Chrome は子孫を 1 つのグループに置く。RSS の合計は、共有するページを何度も数えてしまう。

@@ -6,7 +6,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). Re
 
 ## Set up
 
-[README.md](README.md#quick-start) lists the tools you need. Zrawl builds on Linux x86_64 only.
+[README.md](README.md#quick-start) lists the tools you need. Zrawl builds on Linux, macOS and Windows, and CI tests all of them.
 
 ```sh
 ./scripts/fetch-zig-deps.sh --build-no-idn2
