@@ -1324,8 +1324,10 @@ test "リダイレクト先の全角のホストも直し、内部アドレス�
 
 test "通信に失敗しても Cookie を標準エラーに出さない" {
     const secret = "cf_clearance=dummy-secret";
-    const captured = std.c.memfd_create("stderr", 0);
-    try testing.expect(captured >= 0);
+    // glibc 2.17 にはこの関数がないので、カーネルを直接呼ぶ。
+    const made = std.os.linux.memfd_create("stderr", 0);
+    try testing.expectEqual(.SUCCESS, std.os.linux.errno(made));
+    const captured: std.c.fd_t = @intCast(made);
     defer _ = std.c.close(captured);
     const saved = std.c.dup(2);
     try testing.expect(saved >= 0);
