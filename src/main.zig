@@ -161,7 +161,11 @@ pub fn main(init: std.process.Init) !u8 {
         var file_buffer: [16 * 1024]u8 = undefined;
         var file_writer = if (file) |f| f.writerStreaming(io, &file_buffer) else undefined;
         const out = if (file != null) &file_writer.interface else &stdout.interface;
-        const summary = cli.runBatch(init.gpa, io, if (opts.stdin) &stdin.interface else &listed, out, opts, if (ledger) |*l| .{ .done = &l.done, .out = &ledger_writer.interface } else null, run, Run.fetchOne) catch |err| {
+        var places: Io.Semaphore = .{ .permits = opts.concurrency };
+        engine.places = &places;
+        const cpus = std.Thread.getCpuCount() catch 1;
+        const workers = opts.concurrency + @min(opts.concurrency, max_spare_workers, cpus / 2);
+        const summary = cli.runBatch(init.gpa, io, if (opts.stdin) &stdin.interface else &listed, out, opts, workers, if (ledger) |*l| .{ .done = &l.done, .out = &ledger_writer.interface } else null, run, Run.fetchOne) catch |err| {
             std.log.err("一括取得を続けられません: {s}", .{@errorName(err)});
             return 1;
         };
@@ -584,7 +588,7 @@ fn freeResponses(gpa: Allocator, responses: []const types.HttpResponse) void {
 
 /// 1 件の取得。返り値の文字列は `arena` か `opts` を指す。`turns` は、ホストへ要求を出す順番を取るところ。
 fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, turns: ?cache.CacheStore, engine: anytype, opts: cli.AutoOptions) Allocator.Error!cli.Report {
-    const started = nowMs(io);
+    var started = nowMs(io);
     const now = unixNow(io);
     // 保存と学習のキーを、応答の `final_url` と同じ `xn--` の形にそろえる。報告には頼まれたままの URL を載せる。
     const url: []const u8 = idn.toAsciiUrl(arena, opts.url) catch |err| switch (err) {
@@ -660,9 +664,14 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     var rate_limited = false;
     // 制限時間を数え始める時刻。ほかのページが Chrome を使い終わるのを待った分だけ、後ろへずらす。
     var live_since = started;
+    var place: Place = .{ .places = engine.places };
+    defer place.give(io);
     // ここから先の段が使ってよい時間。
     const tiers_ms = if (mayUseCopy(opts) and opts.tier == null) opts.timeout_ms -| @min(archive_reserve_ms, opts.timeout_ms / 4) else opts.timeout_ms;
     const failure: judge.Failure, const detail: []const u8 = while (true) {
+        const waited = place.take(io);
+        started += waited;
+        live_since += waited;
         var remaining = tiers_ms -| elapsedSince(io, live_since);
         var attempt_started = nowMs(io);
         if (api) |*found| {
@@ -703,7 +712,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         const need_clearance = for (attempts.items) |a| {
             if (a.tier == .http and a.defect != .blocked) break false;
         } else true;
-        var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, as) else try engine.fetch(tier, url, budget, .{ .as = as, .collect = need_clearance, .queued_ms = &queued_ms });
+        var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, as) else try engine.fetch(tier, url, budget, .{ .as = as, .collect = need_clearance, .queued_ms = &queued_ms, .place = &place });
         var is_shell = false;
         defer if (fetched == .page and !is_shell) fetched.page.deinit(gpa);
         live_since += queued_ms;
@@ -840,6 +849,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         if (has_copies and remaining >= min_archive_ms) archive: {
             // 失敗の多い一括取得でも、続けて頼みすぎない。
             if (turns) |s| engine.pause(try waitForTurn(s, io, "web.archive.org", opts, remaining) orelse break :archive);
+            live_since += place.take(io);
             var found = try engine.fetchCopy(arena, url, @intCast(opts.timeout_ms -| elapsedSince(io, live_since))) orelse break :archive;
             defer found.page.deinit(gpa);
             const page = found.page;
@@ -1216,7 +1226,7 @@ fn mapSite(arena: Allocator, engine: *Engine, opts: cli.MapOptions) Allocator.Er
     var fetched: Fetched = undefined;
     const attempt = while (true) {
         const remaining: u64 = @intCast(@max(deadline - nowMs(engine.io), 1));
-        fetched = try engine.fetchHttp(url, budgetMs(.http, remaining, true), as);
+        fetched = try engine.fetchHttp(url, budgetMs(.http, remaining, true), .{ .as = as });
         untried.remove(as.identity);
         const decision = judge.decide(.{
             .tier = .http,
@@ -1366,6 +1376,32 @@ const Visitor = struct {
     }
 };
 
+/// 本文を取り出している間に、次のページを取りに行く作業者の数。
+const max_spare_workers = 2;
+
+/// 1 ページが、一括取得の「同時に取得する数」の枠を持っているか。要求を出す間だけ持ち、本文を取り出す間は
+/// ほかのページに譲る。相手のサイトから見た同時の要求の数は、`--concurrency` を超えない。
+const Place = struct {
+    places: ?*Io.Semaphore,
+    held: bool = false,
+
+    /// 枠が空くまで待ち、待ったミリ秒を返す。待った分は制限時間に数えない。
+    fn take(p: *Place, io: Io) i64 {
+        const places = p.places orelse return 0;
+        if (p.held) return 0;
+        const asked = nowMs(io);
+        places.waitUncancelable(io);
+        p.held = true;
+        return nowMs(io) - asked;
+    }
+
+    fn give(p: *Place, io: Io) void {
+        if (!p.held) return;
+        p.held = false;
+        p.places.?.post(io);
+    }
+};
+
 /// WAF の検査を通った証しの扱い。
 const Passes = struct {
     /// HTTP 段の名乗りと、送る証し。
@@ -1374,6 +1410,14 @@ const Passes = struct {
     collect: bool = true,
     /// 一括取得で Chrome が空くのを待った時間を足す。その間も、制限時間は減らない。
     queued_ms: ?*i64 = null,
+    place: ?*Place = null,
+
+    /// 枠を取り直し、待ったミリ秒を返す。
+    fn retake(passes: Passes, io: Io) i64 {
+        const waited = if (passes.place) |place| place.take(io) else return 0;
+        if (passes.queued_ms) |total| total.* += waited;
+        return waited;
+    }
 };
 
 /// `page` のほかは `arena` のもの。
@@ -1389,6 +1433,8 @@ const Engine = struct {
     proxies: Proxies,
     browser: SharedBrowser(chrome.Browser) = .{},
     clients: HttpClients = .{},
+    /// 一括取得で、要求を同時に出してよい数。`Engine` より長く生きるものを入れる。
+    places: ?*Io.Semaphore = null,
     /// `--state-file` のとき、`Engine` より長く生きるものを入れる。
     session: ?*Session = null,
     tokens: []const Token = &.{},
@@ -1417,7 +1463,7 @@ const Engine = struct {
             .http => {
                 // 公開 JSON から作る本文には、選ぶ要素もリンクもない。
                 if (!e.needsHtml() and e.opts.post == null and e.tokenFor(url) == null) if (try e.fetchSns(url, timeout_ms)) |found| return found;
-                return e.fetchHttp(url, timeout_ms, passes.as);
+                return e.fetchHttp(url, timeout_ms, passes);
             },
             .js => unreachable, // 呼び出し側が `runScripts` を使う。
             .browser, .headed => e.fetchChrome(tier, url, timeout_ms, passes),
@@ -1496,8 +1542,9 @@ const Engine = struct {
         };
     }
 
-    fn fetchHttp(e: *Engine, url: []const u8, timeout_ms: u32, as: Visitor) Allocator.Error!Fetched {
-        const deadline = nowMs(e.io) + timeout_ms;
+    fn fetchHttp(e: *Engine, url: []const u8, timeout_ms: u32, passes: Passes) Allocator.Error!Fetched {
+        const as = passes.as;
+        var deadline = nowMs(e.io) + timeout_ms;
         const response = e.requestAsUser(url, timeout_ms, as, .{
             .prefer_markdown = e.opts.prefer_markdown and !e.needsHtml(),
             .post = if (e.opts.post) |body| .{ .body = body, .content_type = if (isJsonText(e.gpa, body)) "application/json" else "application/x-www-form-urlencoded" } else null,
@@ -1506,6 +1553,7 @@ const Engine = struct {
             return .{ .failed = .{ .kind = http.failKind(err), .detail = @errorName(err) } };
         };
         errdefer http.freeResponse(e.gpa, response);
+        if (passes.place) |place| place.give(e.io);
         const extracted = extractResponse(e.gpa, response) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ParseFailed => {
@@ -1518,9 +1566,14 @@ const Engine = struct {
             extract.deinit(e.gpa, page.extract);
             e.gpa.free(page.author);
         }
-        if (page.is_html and page.extract.text_len < max_frameset_chars and scan.findIgnoreCasePos(response.body, 0, "<frameset") != null)
+        if (page.is_html and page.extract.text_len < max_frameset_chars and scan.findIgnoreCasePos(response.body, 0, "<frameset") != null) {
+            deadline += passes.retake(e.io);
             try e.joinFrames(&page, deadline, as);
-        if (page.is_html and response.status == 200 and page.extract.defect != .none and !e.needsHtml()) try e.readDataEndpoints(&page, deadline, as.identity);
+        }
+        if (page.is_html and response.status == 200 and page.extract.defect != .none and !e.needsHtml()) {
+            deadline += passes.retake(e.io);
+            try e.readDataEndpoints(&page, deadline, as.identity);
+        }
         return .{ .page = page };
     }
 
@@ -1658,13 +1711,13 @@ const Engine = struct {
         defer drawn.deinit(e.gpa);
         if (try reloadCookies(scratch.allocator(), drawn, shell.response.final_url, as.clearance, unixNow(e.io))) |cookies| {
             const remaining = subrequests.deadline - nowMs(e.io);
-            if (remaining > 0) return e.fetchHttp(shell.response.final_url, @intCast(remaining), .{ .identity = as.identity, .clearance = .{
+            if (remaining > 0) return e.fetchHttp(shell.response.final_url, @intCast(remaining), .{ .as = .{ .identity = as.identity, .clearance = .{
                 .cookie_header = cookies,
                 .user_agent = user_agent,
                 .saved_at = 0,
                 .expires_at = 0,
                 .buffer = &.{},
-            } });
+            } } });
         }
         const clean = !drawn.has_fatal_exception and drawn.subrequests_failed == 0 and drawn.scripts_skipped == subrequests.ads and !subrequests.met_check and drawn.navigation == null;
         // 無事に終わって何も足さなかったのなら、届いた本文がすべて。
@@ -2438,6 +2491,34 @@ const test_url = "https://example.com/a";
 const article = "<title>題名</title><main><h1>見出し</h1><p>" ++
     "本文がここにあります。取得した本文は、見出しと段落と一緒に出力されます。短すぎるページだと判定されない長さにしておきます。" ++ "</p></main>";
 
+test "at most as many pages as there are places send requests at once" {
+    const Site = struct {
+        places: Io.Semaphore = .{ .permits = 2 },
+        asking: std.atomic.Value(u32) = .init(0),
+        most: std.atomic.Value(u32) = .init(0),
+
+        fn visit(site: *@This(), io: Io) void {
+            var place: Place = .{ .places = &site.places };
+            defer place.give(io);
+            for (0..50) |_| {
+                _ = place.take(io);
+                _ = place.take(io);
+                _ = site.most.fetchMax(site.asking.fetchAdd(1, .seq_cst) + 1, .seq_cst);
+                std.Thread.yield() catch {};
+                _ = site.asking.fetchSub(1, .seq_cst);
+                place.give(io);
+                place.give(io);
+            }
+        }
+    };
+    var site: Site = .{};
+    var workers: [6]std.Thread = undefined;
+    for (&workers) |*worker| worker.* = try .spawn(.{}, Site.visit, .{ &site, testing.io });
+    for (workers) |worker| worker.join();
+    try testing.expect(site.most.load(.seq_cst) <= 2);
+    try testing.expectEqual(2, site.places.permits);
+}
+
 /// 段ごとに決めた応答を返す。
 const FakeEngine = struct {
     /// null の段を呼ぶと失敗させる。
@@ -2460,6 +2541,7 @@ const FakeEngine = struct {
     /// 最後のブラウザ段が、検査を通った証しを頼まれたか。
     collected: bool = false,
     paused_ms: u64 = 0,
+    places: ?*Io.Semaphore = null,
 
     const Reply = union(enum) {
         page: struct {

@@ -939,7 +939,7 @@ pub const Ledger = struct {
     }
 };
 
-/// 一括取得の本体。`input` の URL を最大 `opts.concurrency` 件ずつ取得し、終わった順に 1 行の JSON で出す。
+/// 一括取得の本体。`input` の URL を最大 `workers` 件ずつ取得し、終わった順に 1 行の JSON で出す。
 /// 1 行ごとに flush する。空行と `#` で始まる行は飛ばし、URL でない行は `invalid_url` の結果にする。
 /// 手元のファイルは、引数に書かれたときだけ読む。標準入力の一覧は、外から来たものかもしれない。
 /// `fetchOne` は複数のスレッドから同時に呼ばれる。渡す `opts` には URL が入っている。
@@ -950,6 +950,7 @@ pub fn runBatch(
     input: *Io.Reader,
     out: *Writer,
     opts: AutoOptions,
+    workers: usize,
     ledger: ?Ledger,
     context: anytype,
     comptime fetchOne: fn (@TypeOf(context), Allocator, AutoOptions) Report,
@@ -1054,7 +1055,7 @@ pub fn runBatch(
     var batch: Batch = .{ .gpa = gpa, .io = io, .input = input, .out = out, .line = .init(gpa), .opts = opts, .ledger = ledger, .context = context };
     defer batch.line.deinit();
     var group: Io.Group = .init;
-    for (0..opts.concurrency) |started| {
+    for (0..workers) |started| {
         group.concurrent(io, Batch.work, .{&batch}) catch {
             // スレッドを作れないときは、ここで順に処理する。
             if (started == 0) batch.work();
@@ -1877,7 +1878,7 @@ test "プロキシ、ヘッダ、Cookie の値は、取得の結果に出ない"
     var input: Io.Reader = .fixed("https://a.test/\nhttps://a.test/blocked\nnot a url\n");
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, opts, null, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, opts, opts.concurrency, null, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([2]usize{ 3, 2 }, [2]usize{ summary.total, summary.failed });
     try testing.expectEqual(null, std.mem.find(u8, out.written(), "SECRET"));
 }
@@ -2053,7 +2054,7 @@ test "--stdin は同時に取得し、1 行に 1 つの JSON を出す" {
     var input: Io.Reader = .fixed("https://a.test/meet1\r\n\n  https://b.test/meet2\nftp://c.test/\nhttps://d.test/blocked\nhttps://e.test/last");
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .view = .outline }, null, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .view = .outline }, default_concurrency, null, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([2]usize{ 5, 2 }, [2]usize{ summary.total, summary.failed });
     try testing.expectEqual(1, summary.exitCode());
 
@@ -2089,7 +2090,7 @@ test "--stdin で長すぎる行があっても、次の行から続ける" {
     var input = source.limited(.unlimited, &buffer);
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const summary = try runBatch(testing.allocator, testing.io, &input.interface, &out.writer, .{ .url = "", .stdin = true }, null, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input.interface, &out.writer, .{ .url = "", .stdin = true }, default_concurrency, null, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([2]usize{ 2, 1 }, [2]usize{ summary.total, summary.failed });
     try testing.expect(std.mem.find(u8, out.written(), "\"url\":\"https://b.test/\"") != null);
 }
@@ -2099,7 +2100,7 @@ test "--stdin は書き出せなくなったら止まる" {
     var input: Io.Reader = .fixed("https://a.test/\nhttps://b.test/\nhttps://c.test/\n");
     var buffer: [16]u8 = undefined;
     var out: Writer = .fixed(&buffer);
-    try testing.expectError(error.WriteFailed, runBatch(testing.allocator, testing.io, &input, &out, .{ .url = "", .stdin = true }, null, &site, FakeSite.fetchOne));
+    try testing.expectError(error.WriteFailed, runBatch(testing.allocator, testing.io, &input, &out, .{ .url = "", .stdin = true }, default_concurrency, null, &site, FakeSite.fetchOne));
 }
 
 const Output = struct {
@@ -2358,12 +2359,12 @@ test "URL を 2 つ以上書くと、手元のファイルも混ぜて一括で�
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var input: Io.Reader = .fixed("page.html\n# https://a.test/skipped\n");
-    _ = try runBatch(testing.allocator, testing.io, &input, &out.writer, many, null, &site, FakeSite.fetchOne);
+    _ = try runBatch(testing.allocator, testing.io, &input, &out.writer, many, many.concurrency, null, &site, FakeSite.fetchOne);
     try testing.expect(std.mem.startsWith(u8, out.written(), "{\"ok\":true,\"url\":\"page.html\""));
     // 標準入力の一覧から、手元のファイルは読まない。
     out.clearRetainingCapacity();
     input = .fixed("/etc/hostname\n");
-    _ = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .format = .json }, null, &site, FakeSite.fetchOne);
+    _ = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .format = .json }, default_concurrency, null, &site, FakeSite.fetchOne);
     try testing.expect(std.mem.startsWith(u8, out.written(), "{\"ok\":false,\"url\":\"/etc/hostname\""));
 }
 
@@ -2381,7 +2382,7 @@ test "--checkpoint は、済んだ URL を飛ばし、取り直せば変わる�
     defer out.deinit();
     var site: FakeSite = .{ .io = testing.io };
     var input: Io.Reader = .fixed("https://a.test/old\nhttps://a.test/new\nhttps://a.test/blocked\n");
-    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .format = .json }, .{ .done = &done, .out = &written.writer }, &site, FakeSite.fetchOne);
+    const summary = try runBatch(testing.allocator, testing.io, &input, &out.writer, .{ .url = "", .stdin = true, .format = .json }, default_concurrency, .{ .done = &done, .out = &written.writer }, &site, FakeSite.fetchOne);
     try testing.expectEqualDeep([3]usize{ 2, 1, 1 }, [3]usize{ summary.total, summary.failed, summary.skipped });
     try testing.expectEqualStrings("https://a.test/new\n", written.written());
     for ([_]struct { bool, Report }{
@@ -2469,7 +2470,8 @@ test "--stdin は ZigXNG の JSONL を直接受け取り、meta を飛ばして 
         testing.io,
         &input,
         &out.writer,
-        .{ .url = "", .stdin = true, .format = .json, .concurrency = 1 },
+        .{ .url = "", .stdin = true, .format = .json },
+        1,
         .{ .done = &done, .out = &written.writer },
         &site,
         FakeSite.fetchOne,
