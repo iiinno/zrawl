@@ -312,8 +312,9 @@ const replacement = [1]u32{0xFFFD};
 /// Bytes in the encoding named by the Content-Type header, else by the page's
 /// `<meta>`, else UTF-8, converted to UTF-8. Undecodable bytes become U+FFFD.
 pub fn decodeToUtf8(allocator: std.mem.Allocator, bytes: []const u8, content_type: []const u8) Document.Error![]u8 {
+    const guess = guessEncoding(bytes);
     const encoding = headerEncoding(content_type) orelse metaEncoding(bytes) orelse
-        lxb_encoding_data_by_pre_name("utf-8", 5) orelse return error.ParseFailed;
+        lxb_encoding_data_by_pre_name(guess.ptr, guess.len) orelse return error.ParseFailed;
 
     var buffer: [4096]u32 = undefined;
     var decoder = std.mem.zeroes(Decoder);
@@ -356,6 +357,52 @@ fn headerEncoding(content_type: []const u8) ?*const EncodingData {
     var name_end: ?[*]const u8 = null;
     const name = lxb_html_encoding_content(content_type.ptr, content_type.ptr + content_type.len, &name_end) orelse return null;
     return lxb_encoding_data_by_pre_name(name, @intFromPtr(name_end orelse return null) - @intFromPtr(name));
+}
+
+/// The encoding of bytes that declare none. Text files and old Japanese pages often leave it out, and
+/// reading them as UTF-8 would turn every character into U+FFFD.
+fn guessEncoding(bytes: []const u8) []const u8 {
+    if (std.mem.find(u8, bytes, "\x1b$") != null) return "iso-2022-jp";
+    var valid: usize = 0;
+    var broken: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
+        if (len > 0 and i + len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i..][0..len])) {
+            valid += @intFromBool(len > 1);
+            i += len;
+        } else {
+            broken += 1;
+            i += 1;
+        }
+    }
+    // A page in UTF-8 with a few damaged characters.
+    if (valid > broken or broken == 0) return "utf-8";
+    if (isDoubleByte(bytes, .euc_jp)) return "euc-jp";
+    return if (isDoubleByte(bytes, .shift_jis)) "shift_jis" else "windows-1252";
+}
+
+fn isDoubleByte(bytes: []const u8, encoding: enum { euc_jp, shift_jis }) bool {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const lead = bytes[i];
+        const trail: u8 = if (i + 1 < bytes.len) bytes[i + 1] else 0;
+        i += switch (encoding) {
+            .euc_jp => switch (lead) {
+                0...0x7f => 1,
+                0x8e => if (trail >= 0xa1 and trail <= 0xdf) 2 else return false,
+                0x8f => if (trail >= 0xa1 and i + 2 < bytes.len and bytes[i + 2] >= 0xa1) 3 else return false,
+                0xa1...0xfe => if (trail >= 0xa1 and trail <= 0xfe) 2 else return false,
+                else => return false,
+            },
+            .shift_jis => switch (lead) {
+                0...0x7f, 0xa1...0xdf => 1,
+                0x81...0x9f, 0xe0...0xfc => if (trail >= 0x40 and trail != 0x7f and trail <= 0xfc) 2 else return false,
+                else => return false,
+            },
+        };
+    }
+    return true;
 }
 
 fn metaEncoding(bytes: []const u8) ?*const EncodingData {
