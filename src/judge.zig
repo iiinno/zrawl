@@ -3,6 +3,7 @@
 //! Every tier runs once, and up to `max_rate_limit_retries` times more after a 429, so the loop ends.
 
 const std = @import("std");
+const scan = @import("scan.zig");
 const types = @import("types.zig");
 const hostOf = @import("url.zig").hostOf;
 const waf = @import("waf.zig");
@@ -173,7 +174,7 @@ fn httpDateSeconds(text: []const u8) ?u64 {
     }.at;
     const day = number(text[5..7]) orelse return null;
     const months = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    const month_at = std.mem.find(u8, months, text[8..11]) orelse return null;
+    const month_at = scan.find(months, text[8..11]) orelse return null;
     if (month_at % 3 != 0) return null;
     const year = number(text[12..16]) orelse return null;
     const hour = number(text[17..19]) orelse return null;
@@ -386,7 +387,7 @@ fn lostMost(markdown: []const u8, response: types.HttpResponse) bool {
     var kept: WordCount = .{};
     var rest = markdown;
     while (rest.len > 0 and kept.words() < min_extracted_words) {
-        const link = std.mem.find(u8, rest, "](") orelse rest.len;
+        const link = scan.find(rest, "](") orelse rest.len;
         kept.add(rest[0..link]);
         rest = rest[link..];
         if (rest.len > 0) rest = rest[std.mem.findScalar(u8, rest, ')') orelse rest.len - 1 ..][1..];
@@ -532,7 +533,7 @@ fn slotBytes(line: []const u8) usize {
     var bytes: usize = 0;
     var pos: usize = 0;
     while (findOutsideCode(line, pos, "{{")) |start| {
-        const end = std.mem.findPos(u8, line, start + 2, "}}") orelse break;
+        const end = scan.findPos(line, start + 2, "}}") orelse break;
         pos = end + 2;
         bytes += pos - start;
     }
@@ -542,7 +543,7 @@ fn slotBytes(line: []const u8) usize {
 /// Finds `needle` where no `code span` encloses it.
 fn findOutsideCode(line: []const u8, from: usize, needle: []const u8) ?usize {
     var pos = from;
-    while (std.mem.findPos(u8, line, pos, needle)) |at| : (pos = at + 1) {
+    while (scan.findPos(line, pos, needle)) |at| : (pos = at + 1) {
         if (std.mem.countScalar(u8, line[0..at], '`') % 2 == 0) return at;
     }
     return null;
@@ -552,7 +553,7 @@ fn findOutsideCode(line: []const u8, from: usize, needle: []const u8) ?usize {
 /// other text, or a few sentences. A lone word or logo is what a shell shows.
 fn looksWritten(page: types.ExtractResult) bool {
     if (page.text_len >= 100) return true;
-    if (page.heading_count == 0 and std.mem.find(u8, page.markdown, "](") == null) return false;
+    if (page.heading_count == 0 and scan.find(page.markdown, "](") == null) return false;
     var blocks: usize = 0;
     var lines = std.mem.tokenizeAny(u8, page.markdown, "\r\n");
     while (lines.next()) |line| {

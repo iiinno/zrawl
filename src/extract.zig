@@ -6,6 +6,7 @@
 //! that the page ships as data (`rsc.zig`) take its place.
 
 const std = @import("std");
+const scan = @import("scan.zig");
 const lxb = @import("c_lexbor.zig");
 const metadata = @import("metadata.zig");
 const rsc = @import("rsc.zig");
@@ -104,7 +105,7 @@ pub fn deinit(gpa: Allocator, result: types.ExtractResult) void {
 
 /// Whether the URL has no path, query or fragment.
 fn isFrontPage(url: []const u8) bool {
-    const at = std.mem.find(u8, url, "://") orelse return false;
+    const at = scan.find(url, "://") orelse return false;
     const rest = url[at + 3 ..];
     const end = std.mem.findAny(u8, rest, "/?#") orelse return true;
     return std.mem.eql(u8, rest[end..], "/");
@@ -190,7 +191,7 @@ fn isAccessWall(url: []const u8, title: []const u8, page: Rendered) bool {
         } else continue;
         for (wall.paths) |start| if (std.mem.startsWith(u8, path, start)) return true;
         if (page.size.weight > max_wall) return false;
-        for (wall.post_titles) |mark| if (std.mem.find(u8, title, mark) != null) return false;
+        for (wall.post_titles) |mark| if (scan.find(title, mark) != null) return false;
         if (startsWithAny(title, wall.phrases)) return true;
         var lines = std.mem.tokenizeScalar(u8, page.markdown, '\n');
         while (lines.next()) |line| if (startsWithAny(std.mem.trimStart(u8, line, "#*->[ "), wall.phrases)) return true;
@@ -245,14 +246,14 @@ fn flightOf(arena: Allocator, html: []const u8) Error!?[]const u8 {
 fn nextDataOf(arena: Allocator, html: []const u8) Error!?[]const u8 {
     var scripts: RawTexts = .{ .html = html };
     while (scripts.next()) |raw| {
-        if (std.mem.find(u8, raw.tag, "__NEXT_DATA__") != null) return rsc.nextDataToHtml(arena, html[raw.start..raw.end]);
+        if (scan.find(raw.tag, "__NEXT_DATA__") != null) return rsc.nextDataToHtml(arena, html[raw.start..raw.end]);
     }
     return null;
 }
 
 pub fn needsDecoding(html: []const u8) bool {
     // ISO-2022-JP is made of ASCII bytes only; its escape sequences give it away.
-    return !std.unicode.utf8ValidateSlice(html) or std.mem.find(u8, html, "\x1b$") != null;
+    return !std.unicode.utf8ValidateSlice(html) or scan.find(html, "\x1b$") != null;
 }
 
 /// Content that scripts carry, collected during the walk. Slices point into the
@@ -294,7 +295,7 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, options: Optio
     var page: Page = .init(arena, doc, data);
     page.kind = if (collected_meta) |m| m.page_type else metadata.classify(metadata.collect(doc, url));
     page.is_front = isFrontPage(url);
-    page.has_tex = std.mem.find(u8, html, "\"math/tex") != null;
+    page.has_tex = scan.find(html, "\"math/tex") != null;
     page.keep_title = options.keep_title or switch (page.kind) {
         .article, .forum => page.is_front,
         // The name of a list or a product is a part of what the page says.
@@ -392,7 +393,7 @@ pub fn parseLean(html: []const u8) Error!lxb.Document {
     var texts: RawTexts = .{ .html = html };
     while (texts.next()) |raw| {
         if (raw.end - raw.start < large_script) continue;
-        if (raw.is_script and (std.mem.find(u8, raw.tag, "ld+json") != null or std.mem.find(u8, raw.tag, "math/tex") != null or std.mem.find(u8, html[raw.start..raw.end], "<!--") != null)) continue;
+        if (raw.is_script and (scan.find(raw.tag, "ld+json") != null or scan.find(raw.tag, "math/tex") != null or scan.find(html[raw.start..raw.end], "<!--") != null)) continue;
         if (doc == null) {
             doc = try .parse("");
             if (lxb_html_document_parse_chunk_begin(doc.?.raw) != lxb.status_ok) return error.ParseFailed;
@@ -427,7 +428,7 @@ const RawTexts = struct {
             const c0 = rest[0];
             if (c0 == '!') {
                 if (std.mem.startsWith(u8, rest, "!--")) {
-                    self.at = (std.mem.findPos(u8, html, open + 4, "-->") orelse return null) + 3;
+                    self.at = (scan.findPos(html, open + 4, "-->") orelse return null) + 3;
                 }
                 continue;
             }
@@ -457,7 +458,7 @@ const RawTexts = struct {
                 return .{ .tag = html[open + 1 .. close_gt], .start = start, .end = end, .is_script = false };
             }
             var end = start;
-            self.at = while (std.mem.findPos(u8, html, end, "</")) |close| {
+            self.at = while (scan.findPos(html, end, "</")) |close| {
                 if (std.ascii.startsWithIgnoreCase(html[close + 2 ..], name)) {
                     end = close;
                     break close;
@@ -507,12 +508,20 @@ const RawTexts = struct {
 // ---------------------------------------------------------------------------
 // Streamed React pages
 
+fn hasStreamCall(html: []const u8) bool {
+    var at: usize = 0;
+    while (scan.findPos(html, at, "$R")) |start| : (at = start + 2) {
+        const call = html[start + 2 ..];
+        if (call.len >= 3 and call[1] == '(' and call[2] == '"' and std.mem.findScalar(u8, "CSR", call[0]) != null) return true;
+    }
+    return false;
+}
+
 /// React streams a suspended part of a page as `<div hidden id="S:0">` at the
 /// end of the document and moves it into place with `$RC("B:0","S:0")` or
 /// `$RS("S:1","P:1")`. Make the same moves on the parsed tree.
 fn placeStreamedSegments(arena: Allocator, doc: lxb.Document, html: []const u8) Error!void {
-    if (std.mem.find(u8, html, "$RC(\"") == null and std.mem.find(u8, html, "$RS(\"") == null and
-        std.mem.find(u8, html, "$RR(\"") == null and std.mem.find(u8, html, "id=\"S:") == null) return;
+    if (!hasStreamCall(html) and scan.find(html, "id=\"S:") == null) return;
 
     var ids: std.StringHashMapUnmanaged(*Node) = .empty;
     var walk: Walk = .init(doc.root());
@@ -621,7 +630,7 @@ fn isProgram(text: []const u8) bool {
     for ([_][]const u8{
         "function(", "function (", "=>",         "window.", "document.", "window,", "var ", "const ", "let ",
         "@media",    "@font-face", "!important", "@import",
-    }) |statement| if (std.mem.find(u8, source, statement) != null) return true;
+    }) |statement| if (scan.find(source, statement) != null) return true;
     return false;
 }
 
@@ -715,7 +724,10 @@ const Print = struct {
     const base = 0x1f3a_5c77_9b1d_2e63;
 
     fn times(a: u64, b: u64) u64 {
-        return @intCast(@as(u128, a) * b % modulus);
+        // 2^61 is 1 here, so the high part is added to the low part.
+        const product = @as(u128, a) * b;
+        const sum = @as(u64, @intCast(product & modulus)) + @as(u64, @intCast(product >> 61));
+        return if (sum >= modulus) sum - modulus else sum;
     }
 
     fn add(self: *Print, next: Print) void {
@@ -1273,7 +1285,7 @@ const Page = struct {
 
     fn readJsonLd(self: *Page, json: []const u8) void {
         for ([_][]const u8{ "Article\"", "\"BlogPosting\"" }) |kind| {
-            if (std.mem.find(u8, json, kind) != null) self.is_article = true;
+            if (scan.find(json, kind) != null) self.is_article = true;
         }
     }
 
@@ -2288,7 +2300,7 @@ fn wordCount(text: []const u8) usize {
 fn wordsOf(markdown: []const u8) usize {
     var words: usize = 0;
     var rest = markdown;
-    while (std.mem.find(u8, rest, "](")) |target| {
+    while (scan.find(rest, "](")) |target| {
         words += wordCount(rest[0..target]);
         rest = rest[std.mem.findScalarPos(u8, rest, target, ')') orelse rest.len ..];
     }
@@ -2308,7 +2320,7 @@ pub fn measure(markdown: []const u8) Size {
             ']' => if (std.mem.startsWith(u8, markdown[i..], "](")) {
                 // A picture may have its caption behind the address.
                 const target = std.mem.findAnyPos(u8, markdown, i, ")\"\n") orelse i;
-                if (markdown[target] == '"') i = std.mem.findPos(u8, markdown, target, "\")") orelse i;
+                if (markdown[target] == '"') i = scan.findPos(markdown, target, "\")") orelse i;
                 i = std.mem.findScalarPos(u8, markdown, i, ')') orelse i;
             },
             else => {
@@ -2425,7 +2437,7 @@ const Writer = struct {
         // Longer ones are the entries of a list or say something themselves.
         if (measure(tail).weight > self.headings.count() * 25) return;
         // Links are a list of what there is, and a page may be nothing but headings.
-        if (std.mem.find(u8, tail, "](") != null or measure(self.out.items[0..self.headings_start]).weight < min_article) return;
+        if (scan.find(tail, "](") != null or measure(self.out.items[0..self.headings_start]).weight < min_article) return;
         self.out.shrinkRetainingCapacity(self.headings_start);
         self.heading_count -= self.headings.count();
     }
@@ -2439,7 +2451,7 @@ const Writer = struct {
 
     fn inTitle(self: *Writer, heading_text: []const u8) Error!bool {
         const key = try self.textKey(heading_text);
-        return key.len > 0 and std.mem.find(u8, try self.textKey(self.page.title), key) != null;
+        return key.len > 0 and scan.find(try self.textKey(self.page.title), key) != null;
     }
 
     /// Whether the document title or the one meant for sharing repeats the heading.
@@ -2536,7 +2548,7 @@ const Writer = struct {
             },
             .math => try self.math(node),
             .script => if (node.first_child) |source|
-                try self.formula(source.data(), std.mem.find(u8, element.attr("type") orelse "", "mode=display") != null),
+                try self.formula(source.data(), scan.find(element.attr("type") orelse "", "mode=display") != null),
             .h1, .h2, .h3, .h4, .h5, .h6 => if (self.flat > 0) {
                 try self.block(node, depth);
             } else try self.heading(node, @intCast(@backingInt(tag) - @backingInt(Tag.h1) + 1), depth),
@@ -3140,7 +3152,7 @@ const Writer = struct {
     fn text(self: *Writer, raw: []const u8) Error!void {
         var data = raw;
         // Stack Exchange keeps the macros of a post apart with empty groups.
-        if (std.mem.find(u8, raw, "group") != null) for ([_][]const u8{
+        if (scan.find(raw, "group") != null) for ([_][]const u8{
             "\\$\\begingroup\\$", "\\$\\endgroup\\$", "$\\begingroup$", "$\\endgroup$",
         }) |mark| {
             data = try std.mem.replaceOwned(u8, self.arena, data, mark, "");
@@ -3311,7 +3323,7 @@ const Writer = struct {
         for (0..4) |_| {
             const around = (at_node orelse return false).element() orelse return false;
             const class = around.attr("class") orelse "";
-            if (std.mem.find(u8, class, "katex-display") != null or std.mem.find(u8, class, "MathJax_Display") != null) return true;
+            if (scan.find(class, "katex-display") != null or scan.find(class, "MathJax_Display") != null) return true;
             if (std.mem.eql(u8, around.attr("display") orelse "", "true")) return true;
             at_node = around.node.parent;
         }
@@ -3525,7 +3537,7 @@ const Writer = struct {
 
     /// `[body](href)` on one line. A body that already holds a link stays as is.
     fn linkText(self: *Writer, body: []const u8, href: []const u8) Error![]const u8 {
-        if (std.mem.find(u8, body, "](") != null) return body;
+        if (scan.find(body, "](") != null) return body;
         var label: std.ArrayList(u8) = try .initCapacity(self.arena, body.len + href.len + 4);
         const balanced = bracketsBalance(body);
         try label.append(self.arena, '[');
@@ -3646,7 +3658,7 @@ const Base = struct {
     path: []const u8 = "",
 
     fn parse(url: []const u8) Base {
-        const scheme_end = std.mem.find(u8, url, "://") orelse return .{};
+        const scheme_end = scan.find(url, "://") orelse return .{};
         const host_start = scheme_end + 3;
         const host_end = std.mem.findAnyPos(u8, url, host_start, "/?#") orelse url.len;
         const path_end = std.mem.findAnyPos(u8, url, host_end, "?#") orelse url.len;
@@ -3959,8 +3971,8 @@ test "wide tables keep every cell, hostile spans stay small" {
     try html.appendSlice(testing.allocator, "</tr></table></main>");
     const wide = try extract(testing.allocator, html.items, .{ .url = test_url });
     defer deinit(testing.allocator, wide);
-    try testing.expect(std.mem.find(u8, wide.markdown, "| h299 |\n") != null);
-    try testing.expect(std.mem.find(u8, wide.markdown, "| d299 |\n") != null);
+    try testing.expect(scan.find(wide.markdown, "| h299 |\n") != null);
+    try testing.expect(scan.find(wide.markdown, "| d299 |\n") != null);
 
     html.clearRetainingCapacity();
     try html.appendSlice(testing.allocator, "<main><table><tr>");
@@ -3971,7 +3983,7 @@ test "wide tables keep every cell, hostile spans stay small" {
     const hostile = try extract(testing.allocator, html.items, .{ .url = test_url });
     defer deinit(testing.allocator, hostile);
     try testing.expect(hostile.markdown.len < html.items.len);
-    for ([_][]const u8{ "s0", "s2999", "r0", "r2999" }) |cell| try testing.expect(std.mem.find(u8, hostile.markdown, cell) != null);
+    for ([_][]const u8{ "s0", "s2999", "r0", "r2999" }) |cell| try testing.expect(scan.find(hostile.markdown, cell) != null);
 }
 
 test "code blocks keep white space, language and fences" {
@@ -4265,8 +4277,8 @@ test "sections of a portal are kept, related links of an article are not" {
         "<p>With the third the page has clearly more sentences than links, which is what makes it an article.</p>" ++
         "<div class=recommended><h2>Recommended</h2><a href=/1>Another article with a long title</a> <a href=/2>And one more of them</a></div></main>", .{});
     defer deinit(testing.allocator, result);
-    try testing.expect(std.mem.find(u8, result.markdown, "Recommended") == null);
-    try testing.expect(std.mem.find(u8, result.markdown, "With the third") != null);
+    try testing.expect(scan.find(result.markdown, "Recommended") == null);
+    try testing.expect(scan.find(result.markdown, "With the third") != null);
 }
 
 fn repeat(comptime text: []const u8, comptime times: usize) *const [text.len * times]u8 {
@@ -4311,7 +4323,7 @@ test "the front page of a site is not trimmed like an article" {
         const result = try extract(testing.allocator, html, .{ .url = url });
         defer deinit(testing.allocator, result);
         for ([_][]const u8{ "Picks of the day", "Contests" }) |heading| {
-            try testing.expectEqual(kept, std.mem.find(u8, result.markdown, heading) != null);
+            try testing.expectEqual(kept, scan.find(result.markdown, heading) != null);
         }
     }
 }
@@ -4360,10 +4372,10 @@ test "links, quotes and sections inside the text of an article are kept" {
     defer deinit(testing.allocator, result);
     for ([_][]const u8{ "An introduction", "> Just had some tea.", "[buy the cup]", "The last section" }) |kept| {
         errdefer std.debug.print("{s} is not in {s}\n", .{ kept, result.markdown });
-        try testing.expect(std.mem.find(u8, result.markdown, kept) != null);
+        try testing.expect(scan.find(result.markdown, kept) != null);
     }
     // A line that is only a link leads away from the article.
-    try testing.expect(std.mem.find(u8, result.markdown, "Another story") == null);
+    try testing.expect(scan.find(result.markdown, "Another story") == null);
 }
 
 test "trimming that takes too much is undone" {
@@ -4428,10 +4440,10 @@ test "a service page is trimmed like an article and keeps what readers say" {
         "<div class=footer><p>Some words about the company in the footer, which every page of the site has at its end.</p></div></main>";
     const result = try extract(testing.allocator, html, .{ .url = "https://example.com/services" });
     defer deinit(testing.allocator, result);
-    try testing.expect(std.mem.find(u8, result.markdown, "thirty years") != null);
-    try testing.expect(std.mem.find(u8, result.markdown, "dry ever since") != null);
-    try testing.expect(std.mem.find(u8, result.markdown, "Gutters") == null);
-    try testing.expect(std.mem.find(u8, result.markdown, "in the footer") == null);
+    try testing.expect(scan.find(result.markdown, "thirty years") != null);
+    try testing.expect(scan.find(result.markdown, "dry ever since") != null);
+    try testing.expect(scan.find(result.markdown, "Gutters") == null);
+    try testing.expect(scan.find(result.markdown, "in the footer") == null);
 }
 
 test "text beside the main element of a list belongs to it when there is more of it" {
@@ -4444,8 +4456,8 @@ test "text beside the main element of a list belongs to it when there is more of
         defer testing.allocator.free(html);
         const result = try extract(testing.allocator, html, .{ .url = "https://example.com/collections/tea" });
         defer deinit(testing.allocator, result);
-        try testing.expect(std.mem.find(u8, result.markdown, "https://example.com/p11") != null);
-        try testing.expectEqual(kept, std.mem.find(u8, result.markdown, "Paragraph 0 says") != null);
+        try testing.expect(scan.find(result.markdown, "https://example.com/p11") != null);
+        try testing.expectEqual(kept, scan.find(result.markdown, "Paragraph 0 says") != null);
     }
 }
 
@@ -4454,8 +4466,8 @@ test "hidden text does not take the place of what the page shows" {
     const hidden = "<section><div hidden>" ++ (comptime repeat("<p>This text about tea is in the page, but nobody who opens the page can see it.</p>", 8)) ++ "</div></section>";
     const result = try extract(testing.allocator, "<body><section><h2>Ranking</h2>" ++ cards ++ "</section>" ++ hidden, .{ .url = "https://example.com/" });
     defer deinit(testing.allocator, result);
-    try testing.expect(std.mem.find(u8, result.markdown, "Ranking") != null);
-    try testing.expect(std.mem.find(u8, result.markdown, "Teapot number 19") != null);
+    try testing.expect(scan.find(result.markdown, "Ranking") != null);
+    try testing.expect(scan.find(result.markdown, "Teapot number 19") != null);
 }
 
 test "a product page keeps its hidden details and drops other products" {
@@ -4465,9 +4477,9 @@ test "a product page keeps its hidden details and drops other products" {
         "<div hidden><p>" ++ (comptime repeat(details, 4)) ++ "</p></div><div hidden class=modal><p>" ++ (comptime repeat("Sign in to see your points and your orders. ", 6)) ++ "</p></div>" ++ others ++ "</main>";
     const result = try extract(testing.allocator, html, .{ .url = "https://example.com/products/green-tea" });
     defer deinit(testing.allocator, result);
-    try testing.expect(std.mem.find(u8, result.markdown, "a hundred grams") != null);
-    try testing.expect(std.mem.find(u8, result.markdown, "your points") == null);
-    try testing.expect(std.mem.find(u8, result.markdown, "Another tea") == null);
+    try testing.expect(scan.find(result.markdown, "a hundred grams") != null);
+    try testing.expect(scan.find(result.markdown, "your points") == null);
+    try testing.expect(scan.find(result.markdown, "Another tea") == null);
 }
 
 test "a YouTube page gives its video, an article about YouTube stays an article" {
@@ -4522,8 +4534,8 @@ fn expectParts(url: []const u8, html: []const u8, kept: []const []const u8, drop
     const result = try extract(testing.allocator, html, .{ .url = url });
     defer deinit(testing.allocator, result);
     errdefer std.debug.print("{s}\n", .{result.markdown});
-    for (kept) |part| try testing.expect(std.mem.find(u8, result.markdown, part) != null);
-    for (dropped) |part| try testing.expect(std.mem.find(u8, result.markdown, part) == null);
+    for (kept) |part| try testing.expect(scan.find(result.markdown, part) != null);
+    for (dropped) |part| try testing.expect(scan.find(result.markdown, part) == null);
 }
 
 test "the source of a program that lies bare in the page is no text" {
@@ -4557,7 +4569,7 @@ test "the summary that a list hides from screen readers is written without its l
     const result = try extract(testing.allocator, html, .{ .url = "https://example.com/category/tea" });
     defer deinit(testing.allocator, result);
     try testing.expectEqual(6, std.mem.count(u8, result.markdown, summary));
-    try testing.expect(std.mem.find(u8, result.markdown, "[The leaves") == null);
+    try testing.expect(scan.find(result.markdown, "[The leaves") == null);
     // In an article such a link repeats something, and elsewhere it may be hidden from all.
     try expectParts(test_url, "<title>Tea</title><article>" ++ service_text ++ "<a href=/x aria-hidden=true>" ++ summary ++ "</a></article>", &.{"thirty years"}, &.{"first harvest"});
     try expectParts("https://example.com/category/tea", "<title>All teas</title><main><h1>All teas</h1>" ++ comptime numbered("<p><a href=/tea{d}>Tea number {0d}</a> grows in the hills.</p>", 6) ++ "<a href=/x aria-hidden=true style='display: none'>" ++ summary ++ "</a></main>", &.{"Tea number 5"}, &.{"first harvest"});
@@ -4747,7 +4759,7 @@ test "a caption stays with its picture in an article" {
     const picture = "<figure><a href=/big.jpg><img src=/a.jpg alt=Boat></a><figcaption>A \"red\" boat (1950)</figcaption></figure>";
     const result = try extract(testing.allocator, og_article ++ "<article><h1>Tea</h1>" ++ test_article ++ picture ++ test_article ++ "</article>", .{ .url = test_url });
     defer deinit(testing.allocator, result);
-    try testing.expect(std.mem.find(u8, result.markdown, "![Boat](https://example.com/a.jpg \"A \\\"red\\\" boat (1950)\")") != null);
+    try testing.expect(scan.find(result.markdown, "![Boat](https://example.com/a.jpg \"A \\\"red\\\" boat (1950)\")") != null);
 }
 
 test "the title is only repeated above the text on request" {

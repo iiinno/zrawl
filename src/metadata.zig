@@ -1,6 +1,7 @@
 //! What kind of page a document is, and the facts that it states about itself.
 
 const std = @import("std");
+const scan = @import("scan.zig");
 const extract = @import("extract.zig");
 const lxb = @import("c_lexbor.zig");
 const hostOf = @import("url.zig").hostOf;
@@ -244,7 +245,7 @@ fn readJson(s: *Signals, json: []const u8) void {
 }
 
 fn containsAny(text: []const u8, parts: []const []const u8) bool {
-    for (parts) |part| if (std.mem.find(u8, text, part) != null) return true;
+    for (parts) |part| if (scan.find(text, part) != null) return true;
     return false;
 }
 
@@ -550,7 +551,7 @@ const Facts = struct {
     /// Some sites give the address of a profile where a name belongs.
     fn addName(self: *Facts, list: *std.ArrayList([]const u8), raw: []const u8) Error!void {
         const name = std.mem.trim(u8, raw, whitespace ++ ",;");
-        if (name.len == 0 or std.mem.find(u8, name, "://") != null) return;
+        if (name.len == 0 or scan.find(name, "://") != null) return;
         for (list.items) |known| if (std.mem.eql(u8, known, name)) return;
         try list.append(self.arena, name);
     }
@@ -672,7 +673,7 @@ fn textMember(object: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
 /// Many sites put HTML into their JSON: `Research &amp; Development`.
 fn markupFree(arena: Allocator, value: ?[]const u8) Error!?[]const u8 {
     const text = value orelse return null;
-    if (std.mem.findScalar(u8, text, '&') == null and std.mem.find(u8, text, "</") == null) return text;
+    if (std.mem.findScalar(u8, text, '&') == null and scan.find(text, "</") == null) return text;
     const doc: lxb.Document = try .parse(text);
     defer doc.deinit();
     return try visibleText(arena, doc.root());
@@ -709,7 +710,7 @@ fn isOfType(object: std.json.ObjectMap, kinds: []const []const u8) bool {
 fn isDate(text: []const u8) bool {
     var digits: usize = 0;
     for (text) |c| digits += @intFromBool(std.ascii.isDigit(c));
-    return digits >= 4 and std.mem.find(u8, text, "{{") == null;
+    return digits >= 4 and scan.find(text, "{{") == null;
 }
 
 fn hasToken(value: ?[]const u8, wanted: []const u8) bool {

@@ -6,6 +6,7 @@
 //! return what only a signed-in reader may see.
 
 const std = @import("std");
+const scan = @import("scan.zig");
 const types = @import("types.zig");
 const hostOf = @import("url.zig").hostOf;
 
@@ -154,7 +155,7 @@ fn reportsError(map: std.json.ObjectMap) bool {
 fn isShareableUrl(url: []const u8) bool {
     if (!std.ascii.startsWithIgnoreCase(url, "https://") and !std.ascii.startsWithIgnoreCase(url, "http://")) return false;
     if (hostOf(url) == null) return false;
-    const rest = url[std.mem.find(u8, url, "://").? + 3 ..];
+    const rest = url[scan.find(url, "://").? + 3 ..];
     if (std.mem.findScalar(u8, rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len], '@') != null) return false;
 
     // Parameters also hide in the path (`;jsessionid=`) and behind `#`.
@@ -181,7 +182,7 @@ fn isPersonalName(name: []u8) bool {
         "token",   "sess",      "secret", "passw", "signature", "credential", "jwt",  "csrf",   "xsrf",
         "apikey",  "accesskey", "oauth",  "email", "cookie",    "ticket",     "hmac", "userid", "authoriz",
         "authkey",
-    }) |part| if (std.mem.find(u8, plain, part) != null) return true;
+    }) |part| if (scan.find(plain, part) != null) return true;
     for ([_][]const u8{ "auth", "sid", "sig", "key", "uid", "pwd", "code", "login", "user" }) |whole| if (std.mem.eql(u8, plain, whole)) return true;
     return false;
 }
@@ -349,7 +350,7 @@ const Writer = struct {
     fn address(w: *Writer, raw: []const u8) Allocator.Error!?[]const u8 {
         const link = std.mem.trim(u8, raw, " \t\r\n");
         for (link) |byte| if (byte <= ' ' or byte == 0x7F) return null;
-        const scheme_end = std.mem.find(u8, w.base, "://") orelse return null;
+        const scheme_end = scan.find(w.base, "://") orelse return null;
         const absolute = if (std.ascii.startsWithIgnoreCase(link, "https://") or std.ascii.startsWithIgnoreCase(link, "http://"))
             link
         else if (std.mem.startsWith(u8, link, "//"))
@@ -378,7 +379,7 @@ fn isOneOf(key: []const u8, keys: []const []const u8) bool {
 
 fn looksLikeAddress(text: []const u8) bool {
     if (std.mem.findAny(u8, text, " \n") != null) return false;
-    return std.mem.find(u8, text, "://") != null or std.mem.startsWith(u8, text, "/") or
+    return scan.find(text, "://") != null or std.mem.startsWith(u8, text, "/") or
         std.mem.startsWith(u8, text, "data:") or std.mem.startsWith(u8, text, "#");
 }
 
@@ -387,7 +388,7 @@ fn isText(key: []const u8, text: []const u8) bool {
     if (text.len == 0 or looksLikeAddress(text)) return false;
     // JSON or code inside a string.
     if ((text[0] == '{' and text[text.len - 1] == '}') or (text[0] == '[' and text[text.len - 1] == ']')) return false;
-    for ([_][]const u8{ "function(", "function (", "=> {", "!important" }) |code| if (std.mem.find(u8, text, code) != null) return false;
+    for ([_][]const u8{ "function(", "function (", "=> {", "!important" }) |code| if (scan.find(text, code) != null) return false;
     var has_letter = false;
     for (text) |byte| {
         if (byte >= 0x80) return true;

@@ -8,6 +8,7 @@
 //! script that only a challenge runs.
 
 const std = @import("std");
+const text_scan = @import("scan.zig");
 const types = @import("types.zig");
 
 const HttpResponse = types.HttpResponse;
@@ -133,7 +134,7 @@ pub fn detect(response: HttpResponse) Verdict {
     const large = response.body.len >= small_page_bytes;
     if (!from_headers.blocked() and !suspicious) {
         if (!mayBeHtml(response.content_type)) return .{};
-        if (large and std.mem.find(u8, body, cloudflare_challenge_script) == null) return .{};
+        if (large and text_scan.find(body, cloudflare_challenge_script) == null) return .{};
     }
 
     const page = scan(body);
@@ -198,7 +199,7 @@ pub const Headers = struct {
     pub fn last(raw: []const u8) Headers {
         var start: usize = 0;
         var pos: usize = 0;
-        while (std.mem.findPos(u8, raw, pos, "HTTP/")) |at| : (pos = at + 1) {
+        while (text_scan.findPos(raw, pos, "HTTP/")) |at| : (pos = at + 1) {
             if (at == 0 or raw[at - 1] == '\n') start = at;
         }
         return .{ .raw = raw[start..] };
@@ -363,7 +364,7 @@ pub const Segments = struct {
             }
             const rest = html[lt..];
             if (std.mem.startsWith(u8, rest, "<!--")) {
-                self.pos = if (std.mem.findPos(u8, html, lt + 4, "-->")) |end| end + 3 else html.len;
+                self.pos = if (text_scan.findPos(html, lt + 4, "-->")) |end| end + 3 else html.len;
                 continue;
             }
             if (rest.len < 2 or !(std.ascii.isAlphabetic(rest[1]) or rest[1] == '/' or rest[1] == '!' or rest[1] == '?')) {

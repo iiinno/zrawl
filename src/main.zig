@@ -1,6 +1,7 @@
 //! `zrawl` の入口。キャッシュ、取得、判定、抽出をつなぐ。
 
 const std = @import("std");
+const scan = @import("scan.zig");
 const builtin = @import("builtin");
 const cache = @import("cache.zig");
 const chrome = @import("chrome.zig");
@@ -230,7 +231,7 @@ fn loadTokens(arena: Allocator, io: Io, files: []const cli.TokenFile, failed_hos
         if (stat.permissions.toMode() & 0o077 != 0) return error.NotPrivate;
         const bytes = try arena.alloc(u8, max_token_bytes);
         const text = std.mem.trim(u8, bytes[0..try file.readPositionalAll(io, bytes, 0)], " \t\r\n");
-        const line = if (std.mem.find(u8, text, ": ") != null) text else try arena.print("Authorization: Bearer {s}", .{text});
+        const line = if (scan.find(text, ": ") != null) text else try arena.print("Authorization: Bearer {s}", .{text});
         const header = headers.parse(line) catch return error.InvalidToken;
         if (text.len == 0 or header.value.len == 0) return error.InvalidToken;
         token.* = .{ .host = source.host, .line = line };
@@ -556,7 +557,7 @@ const Page = struct {
     fn passedCheck(page: Page) bool {
         const result = page.browser_result orelse return false;
         const clearance = result.clearance orelse return false;
-        return std.mem.find(u8, clearance.cookie_header, "cf_clearance=") != null;
+        return scan.find(clearance.cookie_header, "cf_clearance=") != null;
     }
 
     /// 抽出の外で分かった理由で、本文が足りないことにする。
@@ -1190,7 +1191,7 @@ fn mapSite(arena: Allocator, engine: *Engine, opts: cli.MapOptions) Allocator.Er
     }
 
     var subrequests: Subrequests = .{ .engine = engine, .page_url = page_url, .deadline = deadline, .clearance = null };
-    const origin = page_url[0 .. std.mem.findAnyPos(u8, page_url, std.mem.find(u8, page_url, "://").? + 3, "/?#") orelse page_url.len];
+    const origin = page_url[0 .. std.mem.findAnyPos(u8, page_url, scan.find(page_url, "://").? + 3, "/?#") orelse page_url.len];
     var sitemaps: std.ArrayList([]const u8) = .empty;
     if (try subrequests.get(arena, try arena.print("{s}/robots.txt", .{origin}))) |robots| {
         try sitemaps.appendSlice(arena, try map.parseRobotsSitemaps(arena, robots));
@@ -1829,7 +1830,7 @@ fn lastSnapshot(arena: Allocator, json: []const u8) Allocator.Error!?struct { ti
 
 fn hideSecret(text: []u8, secret: []const u8) void {
     var pos: usize = 0;
-    while (std.mem.findPos(u8, text, pos, secret)) |at| : (pos = at + secret.len) @memset(text[at..][0..secret.len], '*');
+    while (scan.findPos(text, pos, secret)) |at| : (pos = at + secret.len) @memset(text[at..][0..secret.len], '*');
 }
 
 fn isJsonText(gpa: Allocator, text: []const u8) bool {
@@ -2462,7 +2463,7 @@ test "HTTP で取れたページは保存され、2 回目は取得しない" {
     const first = try f.run(.{ .url = test_url });
     try testing.expectEqual(types.CacheSource.live, first.source.?);
     try testing.expectEqualStrings("題名", first.title);
-    try testing.expect(std.mem.find(u8, first.markdown, "本文がここにあります。") != null);
+    try testing.expect(scan.find(first.markdown, "本文がここにあります。") != null);
     // 出力形式が違っても同じ 1 件を使う。
     const second = try f.run(.{ .url = test_url, .format = .json });
     try testing.expectEqual(types.CacheSource.cached, second.source.?);
@@ -2559,7 +2560,7 @@ test "ブラウザ段のページが読んだ API を覚え、次は直接読む
     try testing.expectEqual(types.Tier.http, direct.tier.?);
     try testing.expectEqual(1, direct.attempts.len);
     try testing.expectEqualStrings(test_url, direct.final_url.?);
-    try testing.expect(std.mem.find(u8, direct.markdown, sentence) != null);
+    try testing.expect(scan.find(direct.markdown, sentence) != null);
     // API で取れたことは、ページ自体を HTTP で取れることを意味しない。
     try testing.expectEqual(types.Tier.browser, (try f.store.preferredTier("example.com", unixNow(testing.io))).?);
     // 利用者の指定に JSON で応えられないときは使わない。
@@ -2909,7 +2910,7 @@ test "失敗したら、サイトが返した文章の先頭と、やり直す�
     defer f.deinit();
     f.engine.http = .{ .page = .{ .status = 404, .body = article } };
     const gone = try f.call(null, .{ .url = test_url });
-    try testing.expect(std.mem.find(u8, gone.body_excerpt.?, "本文がここにあります。") != null);
+    try testing.expect(scan.find(gone.body_excerpt.?, "本文がここにあります。") != null);
     try testing.expect(!gone.retryable());
     // 429 の後は、同じホストへの次の要求も通信せずに断るが、時間をおけば取れる。
     f.engine.http = .{ .page = .{ .status = 429, .body = article } };
@@ -3002,7 +3003,7 @@ test "PDF は、届いた種類の名前にかかわらず本文にする" {
     }
     f.engine.http = .{ .page = .{ .body = testPdf(3, ""), .content_type = "application/pdf" } };
     const partial = try f.call(null, .{ .url = test_url });
-    try testing.expect(std.mem.find(u8, partial.markdown, "全 3 ページのうち 2 ページは画像だけ") != null);
+    try testing.expect(scan.find(partial.markdown, "全 3 ページのうち 2 ページは画像だけ") != null);
 }
 
 test "文字のファイルは、届いた種類の名前にかかわらず本文にする" {
@@ -3050,7 +3051,7 @@ test "PDF を説明する HTML は、PDF と取り違えない" {
     defer f.deinit();
     f.engine.http = .{ .page = .{ .body = "<title>%PDF-1.7 とは</title>" ++ article } };
     const report = try f.call(null, .{ .url = test_url });
-    try testing.expect(std.mem.find(u8, report.markdown, "本文がここにあります。") != null);
+    try testing.expect(scan.find(report.markdown, "本文がここにあります。") != null);
 }
 
 test "自動選択では次の段の時間を残す" {
@@ -3321,7 +3322,7 @@ const CommandFixture = struct {
 const secret_args = [_][:0]const u8{ "--header", "Authorization: Bearer hdr-secret", "--cookie", "sid=ck-secret" };
 
 fn expectNoSecrets(text: []const u8) !void {
-    for ([_][]const u8{ "hdr-secret", "ck-secret", "px-secret" }) |secret| try testing.expectEqual(null, std.mem.find(u8, text, secret));
+    for ([_][]const u8{ "hdr-secret", "ck-secret", "px-secret" }) |secret| try testing.expectEqual(null, scan.find(text, secret));
 }
 
 test "プロキシ、ヘッダ、Cookie は引数から要求まで届き、出力には出ない" {
@@ -3617,7 +3618,7 @@ test "手元の HTML、Markdown、JSON から本文を作る" {
         const path = try std.fs.path.join(arena, &.{ dir, case[0] });
         const report = try readLocal(arena, testing.allocator, testing.io, .{ .url = path });
         try testing.expectEqual(case[3], report.error_kind);
-        try testing.expect(std.mem.find(u8, report.markdown, case[2]) != null);
+        try testing.expect(scan.find(report.markdown, case[2]) != null);
         try testing.expectEqual(null, report.tier);
     }
     const page = try std.fs.path.join(arena, &.{ dir, "a.html" });
@@ -3658,7 +3659,7 @@ test "--data は、JSON とフォームを見分けて送る" {
     const url = try web.url(f.arena.allocator(), "/search");
     for ([_][]const u8{ "{\"q\":1}", "q=1" }) |data| {
         const report, _ = try f.run(.{ .url = url, .no_cache = true, .tier = .http, .post = data });
-        try testing.expect(std.mem.find(u8, report.markdown, "見つけたもの") != null);
+        try testing.expect(scan.find(report.markdown, "見つけたもの") != null);
     }
     try testing.expectEqual(2, std.mem.count(u8, web.log.items, "POST /search"));
     try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Content-Type: application/json\r\n"));
@@ -3700,12 +3701,12 @@ test "トークンは結び付けたホストにだけ送り、出力にも保�
     const run: Run = .{ .gpa = testing.allocator, .io = testing.io, .store = store, .turns = null, .engine = &engine };
     const url = try web.url(arena, "/echo");
     const report = run.fetchOne(arena, .{ .url = url });
-    try testing.expect(std.mem.find(u8, report.markdown, "鍵の要る本文") != null);
-    try testing.expectEqual(null, std.mem.find(u8, report.markdown, "tok-secret"));
+    try testing.expect(scan.find(report.markdown, "鍵の要る本文") != null);
+    try testing.expectEqual(null, scan.find(report.markdown, "tok-secret"));
     try testing.expectEqual(1, std.mem.count(u8, web.log.items, "Authorization: Bearer tok-secret\r\n"));
     try testing.expectEqual(null, try store.getStale(arena, url, cache_format, .any));
     try testing.expect(run.fetchOne(arena, .{ .url = try other.url(arena, "/echo") }).ok());
-    try testing.expectEqual(null, std.mem.find(u8, other.log.items, "Authorization"));
+    try testing.expectEqual(null, scan.find(other.log.items, "Authorization"));
 
     const token: Token = .{ .host = "api.test", .line = "X-Key: v" };
     for ([_]struct { []const u8, bool }{
@@ -3789,7 +3790,7 @@ test "スクリプトが描くページを、ブラウザを使わずに取る" 
     const report, _ = try f.run(opts);
     try testing.expectEqual(types.Tier.js, report.tier.?);
     try testing.expectEqual(2, report.attempts.len);
-    try testing.expect(std.mem.find(u8, report.markdown, "スクリプトが描いた") != null);
+    try testing.expect(scan.find(report.markdown, "スクリプトが描いた") != null);
     try testing.expectEqualStrings("題名", report.title);
     try testing.expectEqual(0, report.metadata.links_count.?);
     // 同じサイトへの通信には、利用者のヘッダも付く。
@@ -3821,7 +3822,7 @@ test "本文の薄いページは、フレームワークのデータを 1 回�
     var fetched = try engine.fetch(.http, url, 5_000, .{});
     defer fetched.page.deinit(testing.allocator);
     try testing.expectEqual(types.FailKind.none, fetched.page.extract.defect);
-    try testing.expect(std.mem.find(u8, fetched.page.extract.markdown, "スクリプトが描いた") != null);
+    try testing.expect(scan.find(fetched.page.extract.markdown, "スクリプトが描いた") != null);
     try testing.expectEqualStrings("題名", fetched.page.extract.title);
     try testing.expectEqual(2, std.mem.count(u8, web.log.items, "GET "));
     // データには利用者のヘッダを渡さない。
@@ -3850,7 +3851,7 @@ test "先に試したデータの URL が使えなければ、次のフィード
     var fetched = try engine.fetch(.http, try web.url(arena.allocator(), "/a"), 5_000, .{});
     defer fetched.page.deinit(testing.allocator);
     try testing.expectEqual(types.FailKind.none, fetched.page.extract.defect);
-    try testing.expect(std.mem.find(u8, fetched.page.extract.markdown, "スクリプトが描いた") != null);
+    try testing.expect(scan.find(fetched.page.extract.markdown, "スクリプトが描いた") != null);
     try testing.expectEqual(1, std.mem.count(u8, web.log.items, "GET /a/__data.json "));
     try testing.expectEqual(3, std.mem.count(u8, web.log.items, "GET "));
 }
@@ -4065,7 +4066,7 @@ test "<frameset> のページは、中のページをつないで本文にする
     whole.select = null;
     whole.view = .full;
     const joined, _ = try f.run(whole);
-    try testing.expect(std.mem.find(u8, joined.markdown, "フレームの中の本文です。") != null);
+    try testing.expect(scan.find(joined.markdown, "フレームの中の本文です。") != null);
 }
 
 test "--select、--links、構造化した情報を報告に入れる" {

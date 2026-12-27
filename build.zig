@@ -6,7 +6,7 @@ const TestStep = struct { name: []const u8, roots: []const []const u8, deps: Dep
 
 /// One step per area, so an unfinished module only breaks its own step.
 const test_steps = [_]TestStep{
-    .{ .name = "test-core", .roots = &.{ "src/types.zig", "src/url.zig", "src/waf.zig", "src/judge.zig", "src/distill.zig" } },
+    .{ .name = "test-core", .roots = &.{ "src/types.zig", "src/url.zig", "src/scan.zig", "src/waf.zig", "src/judge.zig", "src/distill.zig" } },
     .{ .name = "test-http", .roots = &.{"src/http.zig"}, .deps = .{ .curl = true } },
     .{ .name = "test-extract", .roots = &.{ "src/extract.zig", "src/metadata.zig", "src/rsc.zig" }, .deps = .{ .lexbor = true } },
     .{ .name = "test-chrome", .roots = &.{ "src/ws.zig", "src/chrome.zig", "src/daemon.zig" } },

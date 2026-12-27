@@ -9,6 +9,7 @@
 //! from the caller's arena and is never freed here.
 
 const std = @import("std");
+const scan = @import("scan.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
@@ -410,7 +411,7 @@ pub fn jsonLdToHtml(arena: Allocator, json: []const u8) Error!?[]const u8 {
 /// `headline` and `articleBody` of a JSON-LD block (`Article`, `NewsArticle`,
 /// `BlogPosting`, ... also inside `@graph`).
 pub fn jsonLdArticleToHtml(arena: Allocator, json: []const u8) Error!?[]const u8 {
-    if (std.mem.find(u8, json, "\"articleBody\"") == null) return null;
+    if (scan.find(json, "\"articleBody\"") == null) return null;
     var best: Article = .{};
     findArticleBody(try parseJson(arena, json) orelse return null, &best, 0);
     return articleHtml(arena, best);
@@ -495,7 +496,7 @@ fn proseSize(value: Value, depth: usize) usize {
 
 /// Gatsby ships the `body` of an MDX page as the program that draws it.
 fn isCompiledMdx(text: []const u8) bool {
-    return std.mem.find(u8, text, "function _extends(") != null or std.mem.find(u8, text, "function MDXContent(") != null;
+    return scan.find(text, "function _extends(") != null or scan.find(text, "function MDXContent(") != null;
 }
 
 fn articleHtml(arena: Allocator, article: Article) Error!?[]const u8 {
@@ -557,8 +558,8 @@ fn textLeaf(value: Value) ?[]const u8 {
 }
 
 fn looksLikeHtml(text: []const u8) bool {
-    return std.mem.find(u8, text, "</") != null or std.mem.find(u8, text, "<p") != null or
-        std.mem.find(u8, text, "<br") != null;
+    return scan.find(text, "</") != null or scan.find(text, "<p") != null or
+        scan.find(text, "<br") != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,9 +1008,9 @@ pub fn stateToHtml(arena: Allocator, html: []const u8) Error!?[]const u8 {
         const script = html[open + 1 .. end];
         if (script.len == 0 or script.len > max_script) continue;
 
-        if (std.mem.find(u8, attributes, "__NUXT_DATA__") != null) {
+        if (scan.find(attributes, "__NUXT_DATA__") != null) {
             if (try parseJson(arena, script)) |table| try keepLonger(arena, &best, try Table.read(arena, table));
-        } else if (std.mem.find(u8, attributes, "data-sveltekit-fetched") != null) {
+        } else if (scan.find(attributes, "data-sveltekit-fetched") != null) {
             const answer = try parseJson(arena, script) orelse continue;
             if (answer != .object) continue;
             const body = stringProp(answer.object, "body") orelse continue;
@@ -1021,9 +1022,9 @@ pub fn stateToHtml(arena: Allocator, html: []const u8) Error!?[]const u8 {
                 const candidate = try valueToHtml(arena, value) orelse continue;
                 if (!isTemplate(candidate) and (other == null or candidate.len > other.?.len)) other = candidate;
             };
-        } else if (std.mem.find(u8, attributes, "application/ld+json") == null) {
+        } else if (scan.find(attributes, "application/ld+json") == null) {
             for (state_names) |name| if (try assigned(arena, script, name)) |value| try keepLonger(arena, &best, value);
-            if (std.mem.find(u8, script, "__sveltekit") != null) if (try svelteData(arena, script)) |value| try keepLonger(arena, &best, value);
+            if (scan.find(script, "__sveltekit") != null) if (try svelteData(arena, script)) |value| try keepLonger(arena, &best, value);
             try appendTurboStream(arena, &stream, script);
         }
     }
@@ -1039,7 +1040,7 @@ pub fn stateToHtml(arena: Allocator, html: []const u8) Error!?[]const u8 {
 fn isPlainState(attributes: []const u8) bool {
     const kind = attribute(attributes, "type") orelse return false;
     if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.sliceTo(kind, ';'), " "), "application/json")) return false;
-    if (std.mem.find(u8, attributes, "__NEXT_DATA__") != null) return false;
+    if (scan.find(attributes, "__NEXT_DATA__") != null) return false;
     for ([_][]const u8{ "consent", "cookie", "i18n", "locale", "translation", "message", "setting", "config" }) |word| {
         if (std.ascii.findIgnoreCase(attributes, word) != null) return false;
     }
@@ -1049,8 +1050,8 @@ fn isPlainState(attributes: []const u8) bool {
 /// Whether a template has not been filled in: `{{ name }}`, `<%= name %>`.
 fn isTemplate(html: []const u8) bool {
     for ([_][2][]const u8{ .{ "{{", "}}" }, .{ "<%", "%>" }, .{ "&lt;%", "%&gt;" }, .{ "&lt;%", "%>" } }) |marks| {
-        const open = std.mem.find(u8, html, marks[0]) orelse continue;
-        if (std.mem.findPos(u8, html, open, marks[1]) != null) return true;
+        const open = scan.find(html, marks[0]) orelse continue;
+        if (scan.findPos(html, open, marks[1]) != null) return true;
     }
     return false;
 }
@@ -1447,12 +1448,12 @@ pub fn discoverDataEndpoints(gpa: Allocator, html: []const u8, base_url: []const
 
     var tags: Tags = .{ .html = html };
     while (tags.next()) |tag| {
-        if (std.mem.find(u8, tag.attributes, "data-sveltekit-") != null) is_svelte = true;
+        if (scan.find(tag.attributes, "data-sveltekit-") != null) is_svelte = true;
         const id = attribute(tag.attributes, "id") orelse "";
         if (std.mem.eql(u8, id, "___gatsby")) is_gatsby = true;
         if (tag.is("script")) {
-            if (std.mem.find(u8, tag.content, "__next_f.push(") != null) is_next = true;
-            if (std.mem.find(u8, tag.content, "__sveltekit_") != null) is_svelte = true;
+            if (scan.find(tag.content, "__next_f.push(") != null) is_next = true;
+            if (scan.find(tag.content, "__sveltekit_") != null) is_svelte = true;
             if (std.mem.eql(u8, id, "__NUXT_DATA__")) {
                 is_nuxt = true;
                 if (attribute(tag.attributes, "data-src")) |src| nuxt = try page.resolve(arena, src) orelse nuxt;
@@ -1466,7 +1467,7 @@ pub fn discoverDataEndpoints(gpa: Allocator, html: []const u8, base_url: []const
             } else if (hasToken(rel, "alternate")) {
                 const media_type = std.mem.trim(u8, std.mem.sliceTo(attribute(tag.attributes, "type") orelse "", ';'), " \t\r\n");
                 if (std.ascii.eqlIgnoreCase(media_type, "application/json")) {
-                    if (std.mem.find(u8, href, "/wp/v2/") != null) post = target;
+                    if (scan.find(href, "/wp/v2/") != null) post = target;
                 } else if (std.ascii.eqlIgnoreCase(media_type, "application/atom+xml") or std.ascii.eqlIgnoreCase(media_type, "application/rss+xml")) {
                     if (feed == null and try page.isListedBy(arena, target)) feed = target;
                 }
@@ -1675,7 +1676,7 @@ const Xml = struct {
     /// What stands between two marks, the first of which is next.
     fn pass(self: *Xml, before: []const u8, after: []const u8) Fault![]const u8 {
         const from = self.at + before.len;
-        const to = std.mem.findPos(u8, self.text, from, after) orelse return error.Malformed;
+        const to = scan.findPos(self.text, from, after) orelse return error.Malformed;
         self.at = to + after.len;
         return self.text[from..to];
     }
@@ -1817,7 +1818,7 @@ const Feed = struct {
             } else if (std.mem.eql(u8, tag.name, if (self.is_atom) "entry" else "item")) {
                 const entry = try self.readEntry();
                 // The feed of a single post lists the comments on it.
-                if (std.mem.find(u8, entry.link, "#comment") == null) try self.entries.append(self.arena, entry);
+                if (scan.find(entry.link, "#comment") == null) try self.entries.append(self.arena, entry);
             } else try self.xml.skip();
         }
     }
@@ -1935,7 +1936,7 @@ const Feed = struct {
     fn writeBody(self: *Feed, out: *std.ArrayList(u8), text: Text) Error!void {
         const is_html = switch (text.kind) {
             .plain => false,
-            .unknown => looksLikeHtml(text.value) or std.mem.find(u8, text.value, "<img") != null,
+            .unknown => looksLikeHtml(text.value) or scan.find(text.value, "<img") != null,
             .html => true,
         };
         if (is_html) return appendSafe(self.arena, out, text.value);
@@ -2003,7 +2004,7 @@ fn appendSafe(arena: Allocator, out: *std.ArrayList(u8), html: []const u8) Error
         if (start == html.len) break;
         at = start + 1;
         if (std.mem.startsWith(u8, html[at..], "!--")) {
-            at = (std.mem.findPos(u8, html, start + 4, "-->") orelse break) + 3;
+            at = (scan.findPos(html, start + 4, "-->") orelse break) + 3;
             continue;
         }
         const is_end = std.mem.startsWith(u8, html[at..], "/");
@@ -2021,7 +2022,7 @@ fn appendSafe(arena: Allocator, out: *std.ArrayList(u8), html: []const u8) Error
         if (!is_end) for ([_][]const u8{ "script", "style", "iframe", "noscript", "template", "svg", "textarea", "title" }) |hidden| {
             if (!std.ascii.eqlIgnoreCase(name, hidden)) continue;
             while (true) : (at += 2) {
-                at = std.mem.findPos(u8, html, at, "</") orelse break :scan;
+                at = scan.findPos(html, at, "</") orelse break :scan;
                 if (std.ascii.startsWithIgnoreCase(html[at + 2 ..], hidden)) continue :scan;
             }
         };
@@ -2113,7 +2114,7 @@ const Address = struct {
         if (self.query.len == 0) return true;
         // Page 2, or the answer to a search.
         const wanted = try std.mem.concat(arena, u8, &.{ "&", self.query, "&" });
-        return std.mem.find(u8, try std.mem.concat(arena, u8, &.{ "&", feed.query, "&" }), wanted) != null;
+        return scan.find(try std.mem.concat(arena, u8, &.{ "&", feed.query, "&" }), wanted) != null;
     }
 
     fn write(self: Address, gpa: Allocator) Error![]u8 {
@@ -2169,7 +2170,7 @@ const Tags = struct {
         while (std.mem.findScalarPos(u8, html, self.at, '<')) |open| {
             self.at = open + 1;
             if (std.mem.startsWith(u8, html[open..], "<!--")) {
-                self.at = (std.mem.findPos(u8, html, open + 4, "-->") orelse return null) + 3;
+                self.at = (scan.findPos(html, open + 4, "-->") orelse return null) + 3;
                 continue;
             }
             if (self.at == html.len or !std.ascii.isAlphabetic(html[self.at])) continue;
@@ -2179,7 +2180,7 @@ const Tags = struct {
             self.at = end + 1;
             for ([_][]const u8{ "script", "style", "textarea", "title" }) |raw| if (tag.is(raw)) {
                 var close = self.at;
-                while (std.mem.findPos(u8, html, close, "</")) |i| : (close = i + 2) {
+                while (scan.findPos(html, close, "</")) |i| : (close = i + 2) {
                     if (std.ascii.startsWithIgnoreCase(html[i + 2 ..], raw)) {
                         close = i;
                         break;
@@ -2365,8 +2366,8 @@ test "flight rows become html, and router state does not" {
     )).?;
     try testing.expectEqualStrings("<main><h1>Tea &amp; cups</h1><p>Costs 3 or $$5. Text with\ntwo lines.</p>" ++
         "<a href=\"/more?a=1&amp;b=2\" class=\"card\"><h2>Read more about the history of tea</h2></a>" ++
-        "<img src=\"/x.png\" alt=\"A cup\"></main>", html[0 .. std.mem.find(u8, html, "</main>").? + 7]);
-    try testing.expect(std.mem.find(u8, html, "blog") == null);
+        "<img src=\"/x.png\" alt=\"A cup\"></main>", html[0 .. scan.find(html, "</main>").? + 7]);
+    try testing.expect(scan.find(html, "blog") == null);
 }
 
 test "flight rows that refer to themselves end" {
@@ -2404,7 +2405,7 @@ test "rows that the root does not show stay out of a full page" {
     , .{@as([]const u8, @ptrCast(&words))});
     const html = (try flightToHtml(arena.allocator(), payload)).?;
     try testing.expect(std.mem.startsWith(u8, html, "<p>content "));
-    try testing.expect(std.mem.find(u8, html, "404") == null);
+    try testing.expect(scan.find(html, "404") == null);
 }
 
 test "client component props supply the article" {
