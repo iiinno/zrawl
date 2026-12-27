@@ -541,13 +541,21 @@ const RawTexts = struct {
     at: usize = 0,
 
     /// `tag` is the start tag without its brackets; the text is `html[start..end]`.
-    pub const RawText = struct { tag: []const u8, start: usize, end: usize, is_script: bool, is_unclosed: bool = false };
+    pub const RawText = struct {
+        tag: []const u8,
+        start: usize,
+        end: usize,
+        is_script: bool,
+        is_unclosed: bool = false,
+        /// Whether there is a `<!--` in it, once somebody has looked.
+        has_comment: ?bool = null,
+    };
 
     pub fn isDropped(raw: RawText, html: []const u8) bool {
         if (raw.is_unclosed) return true;
         if (raw.end - raw.start < large_script) return false;
         return !raw.is_script or scan.find(raw.tag, "ld+json") == null and scan.find(raw.tag, "math/tex") == null and
-            scan.find(html[raw.start..raw.end], "<!--") == null;
+            !(raw.has_comment orelse (scan.find(html[raw.start..raw.end], "<!--") != null));
     }
 
     /// `<noscript><iframe /></noscript>`: no browser that runs scripts looks inside,
@@ -1346,7 +1354,7 @@ const Page = struct {
     }
 
     fn countText(self: *Page, node: *Node) Error!void {
-        const weight = scan.weight(node.data());
+        const weight = node.textWeight();
         if (weight == 0) return;
         const stat = statOf(node.parent orelse return) orelse return;
         stat.text += weight;
@@ -1460,14 +1468,14 @@ const Page = struct {
             var child = at.first_child;
             const parent = at;
             at = while (child) |c| : (child = c.next) {
-                if (c.type == .text and scan.weight(c.data()) > 0) break c;
+                if (c.type == .text and c.textWeight() > 0) break c;
                 if (statOf(c)) |first| if (first.text > 0) {
                     if (parent == node and isContainer(c.tag())) inner = first.text;
                     break c;
                 };
             } else return false;
         }
-        const words = scan.weight(at.data()) + 40;
+        const words = at.textWeight() + 40;
         if (stat.text < words or inner >= words) return false;
         const text = std.mem.trimStart(u8, at.data(), " \t\r\n");
         for (offer_headings) |heading| if (std.ascii.startsWithIgnoreCase(text, heading)) return true;
@@ -2048,7 +2056,7 @@ const Page = struct {
     fn isEmphasized(node: *Node) bool {
         var walk: Walk = .init(node);
         while (walk.next()) |inner| switch (inner.type) {
-            .text => if (scan.weight(inner.data()) > 1) return false,
+            .text => if (inner.textWeight() > 1) return false,
             .element => if (inner.tag() == .em or inner.tag() == .i) {
                 walk.skip = true;
             },
@@ -2091,7 +2099,7 @@ const Page = struct {
         var is_named = false;
         var walk: Walk = .init(root);
         while (walk.next()) |node| {
-            if (node.type == .text and scan.weight(node.data()) > 0) return;
+            if (node.type == .text and node.textWeight() > 0) return;
             if (node.type != .element) continue;
             const stat = statOf(node) orelse {
                 walk.skip = true;
@@ -2264,7 +2272,7 @@ fn proseOf(node: *Node) usize {
     var letters: usize = 0;
     var walk: Walk = .init(node);
     while (walk.next()) |n| switch (n.type) {
-        .text => letters += scan.weight(n.data()),
+        .text => letters += n.textWeight(),
         .element => switch (n.tag()) {
             .a, .script, .style, .iframe, .svg => walk.skip = true,
             else => {},

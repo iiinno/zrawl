@@ -6,6 +6,7 @@
 //! with lexbor's own accessors, so a library update that moves a field fails there.
 
 const std = @import("std");
+const text_scan = @import("scan.zig");
 const vocabulary = @import("vocabulary.zig");
 const plain_tree = @import("plain_tree.zig");
 
@@ -163,6 +164,16 @@ pub const Node = extern struct {
         return if (self.type == .element) @ptrCast(self) else null;
     }
 
+    /// The weight of a text, see `scan.zig`. `metadata.zig` leaves it on a node of `plain_tree.zig`, which
+    /// belongs to no document of lexbor and has no prefix.
+    pub fn textWeight(self: *const Node) usize {
+        return if (self.owner_document == null and self.prefix != 0) self.prefix - 1 else text_scan.weight(self.data());
+    }
+
+    pub fn keepWeight(self: *Node, weight: usize) void {
+        if (self.owner_document == null) self.prefix = weight + 1;
+    }
+
     /// Text of a text, CDATA or comment node.
     pub fn data(self: *const Node) []const u8 {
         return switch (self.type) {
@@ -177,6 +188,7 @@ pub const CharacterData = extern struct { node: Node, data: Str };
 pub const Element = extern struct {
     node: Node,
     upper_name: usize,
+    /// On an element of `plain_tree.zig` the marks of its attributes, see `mayHave`.
     qualified_name: usize,
     is_value: ?*Str,
     first_attr: ?*Attr,
@@ -188,11 +200,22 @@ pub const Element = extern struct {
         const id = comptime plain_tree.attrId(name) orelse @compileError("add this name to `attr_ids` in plain_tree.zig: " ++ name);
         // An element of `plain_tree.zig` belongs to no document of lexbor.
         if (self.node.owner_document == null) {
+            if (!self.mayHave(id)) return null;
             var at = self.plainAttrs();
             while (at) |a| : (at = a.next) if (a.id == id) return a.value;
             return null;
         }
         return self.anyAttr(name);
+    }
+
+    /// The ids of the attributes that somebody reads are below 0x40 or a few from 0x1000 on.
+    pub fn markOf(id: usize) usize {
+        return @as(usize, 1) << @intCast(if (id >= 0x1000) id - 0x1000 + 0x21 else id);
+    }
+
+    /// Whether an element of `plain_tree.zig` has the attribute. Most have none that is asked for.
+    pub fn mayHave(self: *const Element, id: usize) bool {
+        return self.qualified_name & markOf(id) != 0;
     }
 
     /// The attributes of an element that `plain_tree.zig` made.

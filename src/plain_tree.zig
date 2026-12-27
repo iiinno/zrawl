@@ -995,19 +995,36 @@ const Builder = struct {
 
     // -- Tags ---------------------------------------------------------------
 
-    /// The name in lower case and where it ends.
-    fn readName(self: *Builder, from: usize, what: enum { tag, attribute }) Error!struct { []const u8, usize } {
+    /// In lower case. `key` is for `names.Table`, null for a name of more than 16 bytes.
+    const Name = struct { text: []const u8, end: usize, key: ?u128 };
+
+    fn readName(self: *Builder, from: usize, comptime what: enum { tag, attribute }) Error!Name {
+        const html = self.html;
+        if (html.len - from >= 16) {
+            const Block = @Vector(16, u8);
+            const block: Block = html[from..][0..16].*;
+            var ends = (block <= @as(Block, @splat(' '))) | (block == @as(Block, @splat('/'))) | (block == @as(Block, @splat('>')));
+            if (what == .attribute) ends |= block == @as(Block, @splat('='));
+            const found: u16 = @bitCast(ends);
+            if (found != 0) {
+                const len = @ctz(found);
+                const capitals: u16 = @bitCast(block -% @as(Block, @splat('A')) < @as(Block, @splat(26)));
+                // Other control characters belong to the name.
+                if (capitals & (found ^ (found - 1)) == 0 and bytes[html[from + len]] != .other)
+                    return .{ .text = html[from..][0..len], .end = from + len, .key = names.keyIn(block, len) };
+            }
+        }
         var has_capitals = false;
-        const end = for (self.html[from..], from..) |c, i| switch (bytes[c]) {
+        const end = for (html[from..], from..) |c, i| switch (bytes[c]) {
             .other => {},
             .capital => has_capitals = true,
             .equals => if (what == .attribute) break i,
             .end => break i,
-        } else self.html.len;
-        const name = self.html[from..end];
-        return .{ if (has_capitals) try std.ascii.allocLowerString(self.arena, name) else name, end };
+        } else html.len;
+        const text_of = html[from..end];
+        const name = if (has_capitals) try std.ascii.allocLowerString(self.arena, text_of) else text_of;
+        return .{ .text = name, .end = end, .key = if (name.len <= 16) names.keyOf(name) else null };
     }
-
     const Byte = enum { other, capital, equals, end };
     const bytes: [256]Byte = table: {
         var of: [256]Byte = @splat(.other);
@@ -1021,15 +1038,16 @@ const Builder = struct {
 
     fn readTag(self: *Builder) Error!Tag {
         const html = self.html;
-        const name, const name_end = try self.readName(self.at + 1, .tag);
+        const read = try self.readName(self.at + 1, .tag);
+        const name = read.text;
         // Custom elements only have to differ from each other.
-        const kind = kinds.get(name) orelse Kind{ .id = std.hash.Wyhash.hash(0, name) | 1 << 63 };
+        const kind = (if (read.key) |key| kinds.getKey(key, name.len) else null) orelse Kind{ .id = std.hash.Wyhash.hash(0, name) | 1 << 63 };
         const element = try self.make(Element);
         element.* = std.mem.zeroes(Element);
         element.node = emptyNode(.element, kind.id);
 
         const in_svg = kind.rule == .svg or self.depth > 0 and self.current().in_svg;
-        var i = name_end;
+        var i = read.end;
         while (true) {
             while (i < html.len and isSpace(html[i])) i += 1;
             if (i >= html.len) return error.NotPlain;
@@ -1046,8 +1064,10 @@ const Builder = struct {
                 continue;
             }
             const start = i;
-            const attribute, i = try self.readName(start, .attribute);
+            const attribute = try self.readName(start, .attribute);
+            i = attribute.end;
             if (i == start) return error.NotPlain;
+            const id = if (attribute.key) |key| attr_ids.getKey(key, attribute.text.len) else null;
             while (i < html.len and isSpace(html[i])) i += 1;
             var value: []const u8 = "";
             if (i < html.len and html[i] == '=') {
@@ -1064,10 +1084,12 @@ const Builder = struct {
                 };
                 i = end.at + @intFromBool(is_quoted);
                 // Most attributes are for the scripts of the page.
-                if (!in_svg and attrId(attribute) == null) continue;
+                if (!in_svg and id == null) continue;
                 value = try self.decoded(html[from..end.at], end.is_noted, true);
             }
-            try self.addAttr(element, attribute, value, in_svg);
+            if (!in_svg) {
+                try self.addKnown(element, id orelse continue, attribute.text, value, false);
+            } else try self.addAttr(element, attribute.text, value, true);
         }
     }
 
@@ -1075,11 +1097,14 @@ const Builder = struct {
         // `href` and `xlink:href` are two attributes with one local name.
         const linked = if (in_svg) std.mem.cutPrefix(u8, written, "xlink:") else null;
         const name = linked orelse written;
-        const id = attr_ids.get(name) orelse return;
+        try self.addKnown(element, attr_ids.get(name) orelse return, name, value, linked != null);
+    }
+
+    fn addKnown(self: *Builder, element: *Element, id: usize, name: []const u8, value: []const u8, is_linked: bool) Error!void {
         if (id == lxb.attr_id and std.mem.startsWith(u8, value, "S:")) self.notes.may_have_segments = true;
         // The first one of a name counts.
-        var at = element.plainAttrs();
-        while (at) |a| : (at = a.next) if (linked == null and a.id == id) return;
+        if (!is_linked and element.mayHave(id)) return;
+        element.qualified_name |= Element.markOf(id);
         const attr = try self.make(lxb.PlainAttr);
         attr.* = .{ .id = id, .name = name, .value = value };
         const last: ?*lxb.PlainAttr = @ptrCast(@alignCast(element.last_attr));
@@ -1369,7 +1394,11 @@ const Builder = struct {
     fn rawText(self: *Builder, tag: Tag, tag_start: usize, has_references: bool, comptime skipped: type) Error!void {
         const html = self.html;
         const start = self.at;
-        const end = while (scan.findPos(html, self.at, "</")) |close| : (self.at = close + 2) {
+        var has_comment = false;
+        const end = while (std.mem.findScalarPos(u8, html, self.at, '<')) |close| : (self.at = close + 1) {
+            if (close + 1 == html.len) return error.NotPlain;
+            if (html[close + 1] == '!') has_comment = has_comment or std.mem.startsWith(u8, html[close + 2 ..], "--");
+            if (html[close + 1] != '/') continue;
             const rest = html[close + 2 ..];
             if (std.ascii.startsWithIgnoreCase(rest, tag.name) and rest.len > tag.name.len and
                 (isSpace(rest[tag.name.len]) or rest[tag.name.len] == '/' or rest[tag.name.len] == '>')) break close;
@@ -1387,9 +1416,9 @@ const Builder = struct {
         }
         const is_script = std.mem.eql(u8, tag.name, "script");
         if (is_script or std.mem.eql(u8, tag.name, "style")) {
-            if (skipped.isDropped(.{ .tag = html[tag_start..start], .start = start, .end = end, .is_script = is_script }, html)) return;
+            if (skipped.isDropped(.{ .tag = html[tag_start..start], .start = start, .end = end, .is_script = is_script, .has_comment = has_comment }, html)) return;
             // A script inside a comment inside a script does not end at its end tag.
-            if (is_script and scan.find(raw, "<!--") != null and std.ascii.findIgnoreCase(raw, "<script") != null) return error.NotPlain;
+            if (is_script and has_comment and std.ascii.findIgnoreCase(raw, "<script") != null) return error.NotPlain;
         }
         try self.addText(&tag.element.node, try self.newlines(raw));
     }
@@ -1666,11 +1695,12 @@ const Builder = struct {
             return;
         }
         if (!std.ascii.isAlphabetic(html[start])) return self.bogusComment(start);
-        const name, const end = try self.readName(start, .tag);
-        const gt = scan.findByte(html, end, '>') orelse return error.NotPlain;
-        if (std.mem.findAny(u8, html[end..gt], "\"'") != null) return error.NotPlain;
+        const read = try self.readName(start, .tag);
+        const name = read.text;
+        const gt = if (read.end < html.len and html[read.end] == '>') read.end else scan.findByte(html, read.end, '>') orelse return error.NotPlain;
+        if (std.mem.findAny(u8, html[read.end..gt], "\"'") != null) return error.NotPlain;
         self.at = gt + 1;
-        const kind = kinds.get(name) orelse Kind{ .id = 0 };
+        const kind = (if (read.key) |key| kinds.getKey(key, name.len) else null) orelse Kind{ .id = 0 };
         const rule = kind.rule;
         if (rule == .unsupported) return error.NotPlain;
         const is_break = std.mem.eql(u8, name, "br");

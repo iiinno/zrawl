@@ -147,7 +147,9 @@ pub fn classify(s: Signals) PageType {
 fn enter(s: *Signals, node: *Node, in_link: bool, in_paragraph: bool, in_pre: bool) bool {
     if (node.type == .text) {
         const text = node.data();
-        const letters = scan.letters(text);
+        const weighed = scan.weigh(text);
+        const letters = weighed.letters;
+        node.keepWeight(weighed.weight);
         if (in_link) s.link_text += letters else {
             s.text += letters;
             if (in_paragraph) s.paragraph_text += letters;
@@ -845,7 +847,16 @@ fn hrefOf(element: *lxb.Element) ?[]const u8 {
 fn countLinks(arena: Allocator, hrefs: []const []const u8, base: Base) Error!usize {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     try seen.ensureTotalCapacity(arena, @intCast(hrefs.len));
-    for (hrefs) |href| seen.putAssumeCapacity(try base.resolve(arena, href) orelse continue, {});
+    for (hrefs) |href| {
+        // A path on the site of the page stands for the whole address.
+        const path = switch (Base.shapeOf(href)) {
+            .rooted => |path| if (base.origin.len > 0) path else null,
+            else => null,
+        };
+        const url = path orelse try base.resolve(arena, href) orelse continue;
+        const after = if (base.origin.len > 0) std.mem.cutPrefix(u8, url, base.origin) else null;
+        seen.putAssumeCapacity(if (after) |rest| if (rest.len > 0 and rest[0] == '/') rest else url else url, {});
+    }
     return seen.count();
 }
 
@@ -923,7 +934,7 @@ const Base = struct {
 
     fn shapeOf(reference: []const u8) Shape {
         const text = std.mem.sliceTo(std.mem.trim(u8, reference, whitespace), '#');
-        for (text) |c| if (!plain_bytes[c]) return .other;
+        if (!isPlain(text)) return .other;
         if (text.len > 1 and text[0] == '/' and text[1] != '/') {
             const path = text[0 .. std.mem.findScalar(u8, text, '?') orelse text.len];
             return if (scan.find(path, "/.") == null and scan.find(path, "//") == null) .{ .rooted = text } else .other;
@@ -932,6 +943,29 @@ const Base = struct {
         const host = after[0 .. std.mem.findScalar(u8, after, '/') orelse return .other];
         for (host) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') return .other;
         return if (host.len > 0) .{ .whole = text } else .other;
+    }
+
+    fn isPlain(text: []const u8) bool {
+        const Block = @Vector(16, u8);
+        var i: usize = 0;
+        while (i + 16 <= text.len) : (i += 16) {
+            const block: Block = text[i..][0..16].*;
+            // From `[` to backquote only `_` is plain, from `{` on only `~`.
+            const others = (block <= @as(Block, @splat(' '))) | (block == @as(Block, @splat('"'))) | (block == @as(Block, @splat('#'))) |
+                (block == @as(Block, @splat('<'))) | (block == @as(Block, @splat('>'))) |
+                (block -% @as(Block, @splat('[')) < @as(Block, @splat(4))) | (block == @as(Block, @splat('`'))) |
+                (block -% @as(Block, @splat('{')) < @as(Block, @splat(3))) | (block >= @as(Block, @splat(0x7f)));
+            if (@reduce(.Or, others)) return false;
+        }
+        for (text[i..]) |c| if (!plain_bytes[c]) return false;
+        return true;
+    }
+
+    test isPlain {
+        for (0..256) |c| {
+            const text: [16]u8 = @splat(@intCast(c));
+            try std.testing.expectEqual(plain_bytes[c], isPlain(&text));
+        }
     }
 
     /// Bytes that stay as they are in a path and a query.

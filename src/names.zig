@@ -3,20 +3,29 @@
 
 const std = @import("std");
 
-/// The bytes of a name as one number. With its length it tells names of up to 16 bytes apart.
-fn keyOf(name: []const u8) u128 {
+/// A name of up to 16 bytes as one number: its bytes, and nothing behind them.
+pub fn keyOf(name: []const u8) u128 {
     const half = std.mem.bytesToValue;
     if (name.len >= 8) {
         const low: u128 = half(u64, name[0..8]);
-        return low | @as(u128, half(u64, name[name.len - 8 ..][0..8])) << 64;
+        const high: u128 = half(u64, name[name.len - 8 ..][0..8]);
+        return low | high << @intCast(8 * (name.len - 8));
     }
     if (name.len >= 4) {
-        const low: u128 = half(u32, name[0..4]);
-        return low | @as(u128, half(u32, name[name.len - 4 ..][0..4])) << 32;
+        const low: u64 = half(u32, name[0..4]);
+        const high: u64 = half(u32, name[name.len - 4 ..][0..4]);
+        return low | high << @intCast(8 * (name.len - 4));
     }
-    var key: u128 = 0;
-    for (name) |c| key = key << 8 | c;
+    var key: u64 = 0;
+    for (name, 0..) |c, i| key |= @as(u64, c) << @intCast(8 * i);
     return key;
+}
+
+/// The same for the first `len` bytes of a block.
+pub fn keyIn(block: @Vector(16, u8), len: usize) u128 {
+    const ends: [32]u8 = comptime @as([16]u8, @splat(0xff)) ++ @as([16]u8, @splat(0));
+    const mask: @Vector(16, u8) = ends[16 - len ..][0..16].*;
+    return @bitCast(block & mask);
 }
 
 /// `entries` are pairs of a name of up to 16 bytes and a `Value`.
@@ -51,16 +60,23 @@ pub fn Table(comptime Value: type, comptime entries: anytype) type {
         }
 
         pub fn get(name: []const u8) ?Value {
-            if (name.len == 0 or name.len > 16) return null;
-            const key = keyOf(name);
-            var at = slotOf(key, name.len);
+            return if (name.len == 0 or name.len > 16) null else getKey(keyOf(name), name.len);
+        }
+
+        pub fn getKey(key: u128, len: usize) ?Value {
+            var at = slotOf(key, len);
             while (places[at] != 0) : (at = (at + 1) % places.len) {
                 const entry = &list[places[at] - 1];
-                if (entry.key == key and entry.len == name.len) return entry.value;
+                if (entry.key == key and entry.len == len) return entry.value;
             }
             return null;
         }
     };
+}
+
+test "a name in a block has the same key" {
+    const text = "a-name-of-16-byt and more".*;
+    for (0..17) |len| try std.testing.expectEqual(keyOf(text[0..len]), keyIn(text[0..16].*, len));
 }
 
 test "a name is found, one that only looks like it is not" {

@@ -4,6 +4,7 @@
 //! on most of its elements. So a value is read once, for all vocabularies together, and the answer is kept.
 
 const std = @import("std");
+const names = @import("names.zig");
 const scan = @import("scan.zig");
 
 /// The vocabularies. The words of a value are the runs of letters and digits, cut where a capital begins:
@@ -130,9 +131,8 @@ const longest_word = 16;
 
 /// The lower-case letters and digits of a word as one number.
 fn wordKey(word: []const u8) u128 {
-    var bytes: [longest_word]u8 = @splat(0);
-    for (word, bytes[0..word.len]) |c, *b| b.* = c | 0x20;
-    return @bitCast(bytes);
+    const small: u128 = @bitCast(@as([longest_word]u8, @splat(0x20)));
+    return names.keyOf(word) | small >> @intCast(8 * (longest_word - word.len));
 }
 
 fn slotOf(key: u128) usize {
@@ -374,8 +374,12 @@ fn hashOf(value: []const u8) u64 {
     var rest = value;
     while (rest.len > 16) : (rest = rest[16..]) sum = mixed(sum ^ word64(rest[0..8]), word64(rest[8..16]));
     if (rest.len >= 8) return mixed(sum ^ word64(rest[0..8]), word64(rest[rest.len - 8 ..][0..8]));
-    var last: u64 = 0;
-    for (rest) |c| last = last << 8 | c;
+    const half = std.mem.bytesToValue;
+    const last: u64 = switch (rest.len) {
+        0 => 0,
+        1...3 => @as(u64, rest[0]) << 16 | @as(u64, rest[rest.len / 2]) << 8 | rest[rest.len - 1],
+        else => @as(u64, half(u32, rest[0..4])) << 32 | half(u32, rest[rest.len - 4 ..][0..4]),
+    };
     return mixed(sum ^ last, last);
 }
 

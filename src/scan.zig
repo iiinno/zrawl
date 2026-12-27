@@ -11,6 +11,10 @@ const widths = if (lanes == 16) [_]usize{16} else [_]usize{ lanes, 16 };
 const Block = @Vector(lanes, u8);
 const Mask = @Int(.unsigned, lanes);
 
+/// Four blocks at a time, where nearly all of them have nothing to stop at.
+const far = 4 * lanes;
+const Far = @Vector(far, u8);
+
 pub fn find(haystack: []const u8, needle: []const u8) ?usize {
     return findPos(haystack, 0, needle);
 }
@@ -26,19 +30,35 @@ pub fn findPos(haystack: []const u8, from: usize, needle: []const u8) ?usize {
     const starts = haystack.len - last;
     const one, const other = if (starts - from >= 8 * lanes) rarest(needle) else .{ 0, last };
     var i = from;
+    while (i + far <= starts) {
+        const ones: Far = haystack[i + one ..][0..far].*;
+        const others: Far = haystack[i + other ..][0..far].*;
+        if (@reduce(.Or, (ones == @as(Far, @splat(needle[one]))) & (others == @as(Far, @splat(needle[other]))))) {
+            for (0..far / lanes) |_| {
+                if (findIn(lanes, haystack, needle, i, one, other)) |at| return at;
+                i += lanes;
+            }
+        } else i += far;
+    }
     inline for (widths) |width| while (i + width <= starts) : (i += width) {
-        const ones: @Vector(width, u8) = haystack[i + one ..][0..width].*;
-        const others: @Vector(width, u8) = haystack[i + other ..][0..width].*;
-        const is_one = ones == @as(@Vector(width, u8), @splat(needle[one]));
-        const is_other = others == @as(@Vector(width, u8), @splat(needle[other]));
-        var hits: @Int(.unsigned, width) = @bitCast(is_one & is_other);
-        while (hits != 0) : (hits &= hits - 1) {
-            const at = i + @ctz(hits);
-            if (std.mem.eql(u8, haystack[at..][0..needle.len], needle)) return at;
-        }
+        if (findIn(width, haystack, needle, i, one, other)) |at| return at;
     };
     while (i < starts) : (i += 1) {
         if (haystack[i] == needle[0] and std.mem.eql(u8, haystack[i + 1 ..][0..last], needle[1..])) return i;
+    }
+    return null;
+}
+
+/// Where the needle begins in the block at `i`.
+inline fn findIn(comptime width: usize, haystack: []const u8, needle: []const u8, i: usize, one: usize, other: usize) ?usize {
+    const ones: @Vector(width, u8) = haystack[i + one ..][0..width].*;
+    const others: @Vector(width, u8) = haystack[i + other ..][0..width].*;
+    const is_one = ones == @as(@Vector(width, u8), @splat(needle[one]));
+    const is_other = others == @as(@Vector(width, u8), @splat(needle[other]));
+    var hits: @Int(.unsigned, width) = @bitCast(is_one & is_other);
+    while (hits != 0) : (hits &= hits - 1) {
+        const at = i + @ctz(hits);
+        if (std.mem.eql(u8, haystack[at..][0..needle.len], needle)) return at;
     }
     return null;
 }
@@ -56,6 +76,13 @@ pub fn findIgnoreCasePos(haystack: []const u8, from: usize, needle: []const u8) 
     const other_byte: Block = @splat(needle[other] | 0x20);
     var i = from;
     while (i + lanes <= starts) : (i += lanes) {
+        while (i + far <= starts) : (i += far) {
+            const ones: Far = haystack[i + one ..][0..far].*;
+            const others: Far = haystack[i + other ..][0..far].*;
+            const wide_small: Far = @splat(0x20);
+            if (@reduce(.Or, (ones | wide_small == @as(Far, @splat(needle[one] | 0x20))) & (others | wide_small == @as(Far, @splat(needle[other] | 0x20))))) break;
+        }
+        if (i + lanes > starts) break;
         const ones: Block = haystack[i + one ..][0..lanes].*;
         const others: Block = haystack[i + other ..][0..lanes].*;
         var hits: Mask = @as(Mask, @bitCast(ones | small == one_byte)) & @as(Mask, @bitCast(others | small == other_byte));
@@ -140,11 +167,15 @@ pub fn marksOf(text: []const u8) Marks {
         while (i + lanes <= text.len) : (i += lanes) {
             const block: Block = text[i..][0..lanes].*;
             const outside: Mask = @bitCast(block >= @as(Block, @splat(0x80)));
-            const ascii = if (outside == 0) lanes else @ctz(outside);
-            // Nearly every block has a line end, so that one does not count.
-            const notable = (block == @as(Block, @splat('$'))) | (block == @as(Block, @splat(0))) |
-                (block == @as(Block, @splat('\r'))) | (block == @as(Block, @splat(0x1b)));
-            if (@reduce(.Or, notable)) {
+            if (outside == 0 and !@reduce(.Or, isNotable(lanes, block))) {
+                // The rest of most pages is like this too.
+                while (i + lanes + far <= text.len) : (i += far) {
+                    const blocks: Far = text[i + lanes ..][0..far].*;
+                    if (@reduce(.Or, isNotable(far, blocks) | (blocks >= @as(Far, @splat(0x80))))) break;
+                }
+                continue;
+            }
+            if (@reduce(.Or, isNotable(lanes, block))) {
                 if (@reduce(.Or, block == @as(Block, @splat(0x1b)))) return .{};
                 marks.has_nul = marks.has_nul or @reduce(.Min, block) == 0;
                 marks.has_returns = marks.has_returns or @reduce(.Or, block == @as(Block, @splat('\r')));
@@ -157,7 +188,7 @@ pub fn marksOf(text: []const u8) Marks {
                 }
             }
             if (outside == 0) continue;
-            i += ascii;
+            i += @ctz(outside);
             break;
         } else while (i < text.len and text[i] < 0x80) : (i += 1) switch (text[i]) {
             0x1b => return .{},
@@ -187,46 +218,53 @@ pub fn marksOf(text: []const u8) Marks {
     }
 }
 
-/// Bytes that begin a letter or sign other than white space.
-pub fn letters(text: []const u8) usize {
-    return weigh(text, false);
+/// Bytes that `marksOf` looks at one by one. Nearly every block has a line end, so that one is none of them.
+inline fn isNotable(comptime width: usize, block: @Vector(width, u8)) @Vector(width, bool) {
+    const Wide = @Vector(width, u8);
+    return (block == @as(Wide, @splat('$'))) | (block == @as(Wide, @splat(0))) | (block == @as(Wide, @splat('\r'))) | (block == @as(Wide, @splat(0x1b)));
 }
 
-/// The same with ideographs and kana counting double. An ideographic space counts nothing.
+pub const Weight = struct {
+    /// Bytes that begin a letter or sign other than white space.
+    letters: usize = 0,
+    /// The same with ideographs and kana counting double. An ideographic space counts nothing.
+    weight: usize = 0,
+};
+
 pub fn weight(text: []const u8) usize {
-    return weigh(text, true);
+    return weigh(text).weight;
 }
 
-fn weigh(text: []const u8, comptime doubled: bool) usize {
-    var sum: usize = 0;
+pub fn weigh(text: []const u8) Weight {
+    var letters: usize = 0;
+    var doubled: usize = 0;
     var i: usize = 0;
     var has_kana = false;
     inline for (widths) |width| while (i + width <= text.len) : (i += width) {
         const Wide = @Vector(width, u8);
-        const one: Wide = @splat(1);
-        const none: Wide = @splat(0);
         const block: Wide = text[i..][0..width].*;
+        const Bits = @Int(.unsigned, width);
         const signed: @Vector(width, i8) = @bitCast(block);
-        var values = @select(u8, signed > @as(@Vector(width, i8), @splat(0x20)), one, none);
-        if (@reduce(.Or, block >= @as(Wide, @splat(0x80)))) {
+        var begins: Bits = @bitCast(signed > @as(@Vector(width, i8), @splat(0x20)));
+        const outside: Bits = @bitCast(block >= @as(Wide, @splat(0x80)));
+        if (outside != 0) {
             // The bytes that go on with a letter are below 0xC0.
-            values += @select(u8, block >= @as(Wide, @splat(0xC0)), one, none);
-            if (doubled) {
-                values += @select(u8, block >= @as(Wide, @splat(0xE3)), one, none);
-                has_kana = has_kana or @reduce(.Or, block == @as(Wide, @splat(0xE3)));
-            }
+            begins |= @bitCast(block >= @as(Wide, @splat(0xC0)));
+            doubled += @popCount(@as(Bits, @bitCast(block >= @as(Wide, @splat(0xE3)))));
+            has_kana = has_kana or @reduce(.Or, block == @as(Wide, @splat(0xE3)));
         }
-        sum += @reduce(.Add, values);
+        letters += @popCount(begins);
     };
     for (text[i..]) |c| {
-        sum += if (doubled) weights[c] else @min(weights[c], 1);
+        letters += @min(weights[c], 1);
+        doubled += weights[c] >> 1;
         has_kana = has_kana or c == 0xE3;
     }
-    if (doubled and has_kana) {
+    if (has_kana) {
         var at: usize = 0;
-        while (findPos(text, at, "\u{3000}")) |space| : (at = space + 3) sum -= 2;
+        while (findPos(text, at, "\u{3000}")) |space| : (at = space + 3) doubled -%= 2;
     }
-    return sum;
+    return .{ .letters = letters, .weight = letters +% doubled };
 }
 
 const weights: [256]u8 = table: {
@@ -286,8 +324,7 @@ test "letters and their weight" {
             plain += 1;
             doubled += if (c < 0xE3) 1 else if (std.mem.startsWith(u8, text[i..end], "\u{3000}")) 0 else 2;
         }
-        try std.testing.expectEqual(plain, letters(text[0..end]));
-        try std.testing.expectEqual(doubled, weight(text[0..end]));
+        try std.testing.expectEqual(Weight{ .letters = plain, .weight = doubled }, weigh(text[0..end]));
     }
 }
 
