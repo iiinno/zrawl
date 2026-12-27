@@ -280,7 +280,7 @@ fn assess(in: Input) Finding {
     if (page.extract.defect == .none or page.extract.defect == .thin) {
         if (isCode(page.extract.markdown, page.response)) return .{ .kind = .thin };
         // The text is in the page already, so without scripts a browser would find no more.
-        if (lostMost(page.extract.markdown, page.response))
+        if (lostMost(page.extract, page.response))
             return .{ .kind = .thin, .retry = std.ascii.findIgnoreCase(page.response.body, "<script") != null };
     }
 
@@ -380,10 +380,10 @@ const min_extracted_words = 40;
 const min_page_words = 300;
 
 /// Whether the extractor kept next to nothing of a page that shows a lot of text.
-fn lostMost(markdown: []const u8, response: types.HttpResponse) bool {
+fn lostMost(page: types.ExtractResult, response: types.HttpResponse) bool {
     if (response.body.len == 0 or !waf.mayBeHtml(response.content_type)) return false;
-    var kept: WordCount = .{};
-    var rest = markdown;
+    var kept: WordCount = .{ .halves = 2 * page.repeated_words };
+    var rest = page.markdown;
     while (rest.len > 0 and kept.words() < min_extracted_words) {
         const link = scan.find(rest, "](") orelse rest.len;
         kept.add(rest[0..link]);
@@ -1073,6 +1073,10 @@ test "a page whose text the extractor lost is thin, a short page is not" {
             try testing.expectEqual(if (lost) Action{ .fail = .{ .kind = .thin } } else .accept, d.action);
         }
     }
+    // A picture left out because the link next to it says the same was found all the same.
+    var repeated = textOutcome(page, few);
+    repeated.page.extract.repeated_words = 1;
+    try testing.expectEqual(Action.accept, decide(.{ .tier = .http, .outcome = repeated, .remaining_ms = 20_000 }).action);
     var other = textOutcome(page, few);
     other.page.response.content_type = "application/json";
     try testing.expectEqual(Action.accept, decide(.{ .tier = .http, .outcome = other, .remaining_ms = 0 }).action);

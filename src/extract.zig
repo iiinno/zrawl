@@ -90,6 +90,7 @@ pub fn extract(gpa: Allocator, html: []const u8, options: Options) Error!types.E
         .markdown = try gpa.dupe(u8, best.markdown),
         .text_len = best.size.chars,
         .heading_count = best.headings,
+        .repeated_words = best.repeated_words,
         .used_rsc = used_data,
         .defect = if (isAccessWall(options.url, if (dom.title.len > 0) dom.title else best.title, best))
             .blocked
@@ -285,6 +286,7 @@ const Rendered = struct {
     markdown: []const u8,
     size: Size,
     headings: usize,
+    repeated_words: usize = 0,
     /// The page has much more text than the few words written, or those are from
     /// a window over the page.
     is_remnant: bool = false,
@@ -326,14 +328,14 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Ma
     var writer: Writer = try .init(arena, &page, url);
     try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
 
-    var size = measure(writer.out.items);
+    var size = writer.size();
     if (size.weight < sparse_page and page.fallback_text >= sparse_page and page.fallback_text > 2 * size.weight) {
         // Forum software in particular gives readers without scripts the whole thread.
         page.keep_fallback = true;
         try page.analyze();
         writer = try .init(arena, &page, url);
         try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
-        size = measure(writer.out.items);
+        size = writer.size();
     }
     if (size.weight < sparse_page and page.concealed_text >= sparse_page) {
         // The whole page waits for a script to show it.
@@ -341,7 +343,7 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Ma
         try page.analyze();
         writer = try .init(arena, &page, url);
         try writer.writeRoot(try page.joinSections(try page.trimmedRoot(&writer)));
-        size = measure(writer.out.items);
+        size = writer.size();
     }
     if (size.weight < 200 and !page.is_whole) {
         // The class names may have misled: keep what only they marked as noise,
@@ -352,7 +354,7 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Ma
         if (statOf(root)) |stat| if (stat.text - stat.link >= 200) {
             writer = try .init(arena, &page, url);
             try writer.writeRoot(root);
-            size = measure(writer.out.items);
+            size = writer.size();
         };
         // A shop may name its list after related goods, or hide it until a script has run. The
         // goods are links, so prices tell them from a menu.
@@ -364,7 +366,7 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Ma
             if (pricesUnder(list) < min_prices) continue;
             writer = try .init(arena, &page, url);
             try writer.writeRoot(list);
-            size = measure(writer.out.items);
+            size = writer.size();
         }
     }
     const title = try writer.pageTitle();
@@ -373,7 +375,8 @@ fn renderPage(gpa: Allocator, arena: Allocator, html: []const u8, marks: scan.Ma
         .markdown = writer.out.items,
         .size = size,
         .headings = writer.heading_count,
-        .is_remnant = !page.is_whole and page.isRemnant(writer.out.items),
+        .repeated_words = writer.repeated.words,
+        .is_remnant = !page.is_whole and page.isRemnant(writer.out.items, writer.repeated.words),
         .is_whole = page.is_whole,
     };
 }
@@ -1122,8 +1125,8 @@ const Page = struct {
 
     /// Whether a page of 300 words or more came down to less than 40: a loading
     /// message or the labels around content that a script draws.
-    fn isRemnant(self: *Page, markdown: []const u8) bool {
-        const words = wordsOf(markdown, max_window);
+    fn isRemnant(self: *Page, markdown: []const u8, repeated: usize) bool {
+        const words = wordsOf(markdown, max_window) + repeated;
         if (words >= max_window) return false;
         const body = self.body orelse return false;
         // All that is left is a question to the reader in a window over the page.
@@ -2497,6 +2500,9 @@ const Writer = struct {
     /// Captions that a picture has already taken.
     used_captions: std.AutoHashMapUnmanaged(*Node, void) = .empty,
 
+    /// The pictures left out because a link next to them says the same. They still tell a page with something on
+    /// it from an empty one.
+    repeated: struct { weight: usize = 0, words: usize = 0 } = .{},
     heading_count: usize = 0,
     /// Key of the last heading while nothing else has followed it.
     fresh_heading: ?[]const u8 = null,
@@ -2523,6 +2529,12 @@ const Writer = struct {
         const own: Base = .parse(url);
         const base = if (page.base_href.len > 0) try own.resolve(arena, page.base_href) orelse url else url;
         return .{ .arena = arena, .page = page, .base = .parse(base) };
+    }
+
+    fn size(self: *const Writer) Size {
+        var written = measure(self.out.items);
+        written.weight += self.repeated.weight;
+        return written;
     }
 
     fn writeRoot(self: *Writer, root: *Node) Error!void {
@@ -3600,6 +3612,11 @@ const Writer = struct {
     fn anchor(self: *Writer, element: *lxb.Element, stat: *const Stat, depth: usize) Error!void {
         const node = &element.node;
         if (stat.text == 0 and self.flat == 0 and !self.in_link) if (try self.captionedImage(node)) return;
+        if (stat.text == 0 and !self.in_link) if (try self.isNamedBelow(element)) |alt| {
+            self.repeated.weight += scan.weight(alt);
+            self.repeated.words += wordCount(alt);
+            return;
+        };
         const href = if (self.in_link or stat.is_concealed) null else try self.base.resolve(self.arena, element.attr("href") orelse "");
         if (href == null) {
             if (stat.has.block and self.flat == 0) return self.block(node, depth);
@@ -3626,6 +3643,47 @@ const Writer = struct {
         try self.flush();
         self.in_link = false;
         self.card = card_before;
+    }
+
+    /// What the picture in a link says when one of the next links says it in words and leads to the
+    /// same place, as the picture and the title of a card do. Null when only the picture tells where the link leads.
+    fn isNamedBelow(self: *Writer, link: *lxb.Element) Error!?[]const u8 {
+        const href = link.attr("href") orelse return null;
+        const alt = altIn(&link.node) orelse return null;
+        var place = &link.node;
+        var is_inside = false;
+        var links: usize = 0;
+        for (0..80) |_| {
+            place = (if (is_inside) place.first_child else null) orelse next: {
+                while (place.next == null) place = place.parent orelse return null;
+                break :next place.next.?;
+            };
+            is_inside = false;
+            if (place.type != .element) continue;
+            // What was removed is not going to say it.
+            const stat = statOf(place) orelse continue;
+            is_inside = true;
+            if (place.tag() != .a) continue;
+            if (stat.text > 0 and std.mem.eql(u8, place.element().?.attr("href") orelse "", href)) {
+                // `+15` and `Read more` are no names.
+                if (stat.has.heading or stat.text >= 20) return alt;
+                const said = try self.textKey(alt);
+                const name = try self.textKey(try self.nodeText(place));
+                if (name.len >= 4 and (scan.find(said, name) != null or scan.find(name, said) != null)) return alt;
+            }
+            links += 1;
+            if (links == 3) return null;
+        }
+        return null;
+    }
+
+    fn altIn(link: *Node) ?[]const u8 {
+        var walk: Walk = .init(link);
+        while (walk.next()) |node| if (node.type == .element and node.tag() == .img) {
+            const alt = std.mem.trim(u8, node.element().?.attr("alt") orelse "", " \t\r\n");
+            if (alt.len > 0) return alt;
+        };
+        return null;
     }
 
     /// Write the picture of a link that leads to a larger one, when it has a
@@ -3945,6 +4003,20 @@ test "picture links use the alternative text once" {
             "<a href='/q'><img src='/j.png'></a><a href='/r'></a><p>End [1</p><a href='/s'>a]b</a></main>",
         "## [Red cup](https://example.com/p)\n\nEnd [1\n\n[a\\]b](https://example.com/s)\n",
     );
+}
+
+test "the picture of a card is left out when the title below leads to the same place" {
+    try expectMarkdown(
+        "<main><div><a href='/p'><img src='/i.png' alt='Red cup, front view'></a><p>New</p><a href='/p'>Red cup</a></div>" ++
+            // What the next link says is no name, or it leads elsewhere.
+            "<div><a href='/q'><img src='/j.png' alt='Blue cup'></a><a href='/q'>+15</a></div>" ++
+            "<div><a href='/r'><img src='/k.png' alt='Green cup'></a><a href='/s'>Green cup</a></div></main>",
+        "New\n\n[Red cup](https://example.com/p)\n\n[Blue cup](https://example.com/q) [+15](https://example.com/q)\n\n" ++
+            "[Green cup](https://example.com/r) [Green cup](https://example.com/s)\n",
+    );
+    const result = try extract(testing.allocator, "<main><a href='/p'><img src='/i.png' alt='Red cup, front view'></a><a href='/p'>Red cup</a></main>", .{ .url = test_url });
+    defer deinit(testing.allocator, result);
+    try testing.expectEqual(4, result.repeated_words);
 }
 
 test "empty and repeated headings are left out" {

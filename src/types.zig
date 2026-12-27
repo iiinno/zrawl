@@ -85,6 +85,8 @@ pub const ExtractResult = struct {
     markdown: []const u8,
     text_len: usize,
     heading_count: usize,
+    /// Words of the pictures left out because a link next to them says the same.
+    repeated_words: usize = 0,
     used_rsc: bool,
     /// `.none` when the content is usable.
     defect: FailKind,
