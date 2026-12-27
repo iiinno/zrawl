@@ -16,7 +16,13 @@ pub const Tier = enum {
     }
 };
 
-pub const OutputFormat = enum { md, json, text };
+pub const OutputFormat = enum {
+    md,
+    json,
+    text,
+    /// The page as it arrived. Never stored in the cache.
+    html,
+};
 
 pub const CacheSource = enum { live, cached, stale_cache };
 

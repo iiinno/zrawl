@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !u8 {
         else => |usage_err| {
             var message_buf: [512]u8 = undefined;
             const report = cli.usageReport(usage_err, diag, &message_buf);
-            try cli.writeReport(&stdout.interface, &stderr.interface, diag.format, report);
+            try cli.writeReport(&stdout.interface, &stderr.interface, .{ .format = diag.format }, report);
             try stdout.interface.flush();
             try stderr.interface.flush();
             return report.exitCode();
@@ -80,13 +80,17 @@ pub fn main(init: std.process.Init) !u8 {
             try stderr.interface.flush();
             return report.exitCode();
         },
-        .auto => |opts| opts,
+        .auto => |parsed| opts: {
+            var opts = parsed;
+            if (opts.wrap_untrusted) opts.boundary = try arena.print("{x:0>16}", .{randomInt(io)});
+            break :opts opts;
+        },
     };
 
     // 読めない Cookie のまま取ると、ログインしていないページを成功として返してしまう。
     var session: ?Session = if (opts.state_file) |path| Session.open(init.gpa, io, .cwd(), path) catch |err| {
         const report = try stateFileReport(arena, opts.url, path, err);
-        try cli.writeReport(&stdout.interface, &stderr.interface, opts.format, report);
+        try cli.writeReport(&stdout.interface, &stderr.interface, opts.style(), report);
         try stdout.interface.flush();
         try stderr.interface.flush();
         return report.exitCode();
@@ -108,17 +112,55 @@ pub fn main(init: std.process.Init) !u8 {
     if (opts.stdin) {
         var stdin_buffer: [16 * 1024]u8 = undefined;
         var stdin = Io.File.stdin().readerStreaming(io, &stdin_buffer);
-        const summary = cli.runBatch(init.gpa, io, &stdin.interface, &stdout.interface, opts, run, Run.fetchOne) catch |err| {
+        const file: ?Io.File = if (opts.out) |path| Io.Dir.cwd().createFile(io, path, .{}) catch |err|
+            return outFailed(&stderr.interface, path, err) else null;
+        defer if (file) |f| f.close(io);
+        var file_buffer: [16 * 1024]u8 = undefined;
+        var file_writer = if (file) |f| f.writerStreaming(io, &file_buffer) else undefined;
+        const out = if (file != null) &file_writer.interface else &stdout.interface;
+        const summary = cli.runBatch(init.gpa, io, &stdin.interface, out, opts, run, Run.fetchOne) catch |err| {
             std.log.err("一括取得を続けられません: {s}", .{@errorName(err)});
             return 1;
         };
+        if (opts.out) |path| {
+            try cli.writeBatchReceipt(&stdout.interface, path, summary.bytes, summary);
+            try stdout.interface.flush();
+        }
         return summary.exitCode();
     }
     const report = try cli.applyView(arena, run.fetchOne(arena, opts), opts);
-    try cli.writeReport(&stdout.interface, &stderr.interface, opts.format, report);
+    if (opts.out) |path| if (report.ok()) {
+        var text: Io.Writer.Allocating = .init(arena);
+        try cli.writeReport(&text.writer, &stderr.interface, opts.style(), report);
+        writeFile(arena, io, path, text.written()) catch |err| return outFailed(&stderr.interface, path, err);
+        try cli.writeReceipt(&stdout.interface, path, text.written().len, report);
+        try stdout.interface.flush();
+        try stderr.interface.flush();
+        return report.exitCode();
+    };
+    try cli.writeReport(&stdout.interface, &stderr.interface, opts.style(), report);
     try stdout.interface.flush();
     try stderr.interface.flush();
     return report.exitCode();
+}
+
+fn outFailed(stderr: *Io.Writer, path: []const u8, err: anyerror) Io.Writer.Error!u8 {
+    try stderr.print("エラー: --out に書けません({s}): {s}\n", .{ @errorName(err), path });
+    try stderr.flush();
+    return 1;
+}
+
+/// 途中まで書いたファイルを見せない。
+fn writeFile(arena: Allocator, io: Io, path: []const u8, text: []const u8) !void {
+    const dir = Io.Dir.cwd();
+    const partial = try arena.print("{s}.{x:0>16}.part", .{ path, randomInt(io) });
+    const file = try dir.createFile(io, partial, .{ .exclusive = true });
+    errdefer dir.deleteFile(io, partial) catch {};
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, text);
+    }
+    try dir.rename(partial, dir, path, io);
 }
 
 /// 1 回の起動で使い回すもの。`fetchOne` は複数のスレッドから同時に呼べる。
@@ -556,6 +598,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                 var report = try cachedReport(arena, opts.url, .live, data, elapsedSince(io, started));
                 report.metadata = facts;
                 if (opts.view == .links) report.links = links;
+                if (opts.format == .html and page.is_html) report.html = try arena.dupe(u8, try utf8Html(arena, page.response));
                 if (selected) |markdown| {
                     report.markdown = markdown;
                     report.selected = true;
@@ -1029,7 +1072,7 @@ const Engine = struct {
     }
 
     fn needsHtml(e: *const Engine) bool {
-        return e.opts.select != null or e.opts.view == .links;
+        return e.opts.select != null or e.opts.view == .links or e.opts.format == .html;
     }
 
     /// 公開 JSON から本文を作る。手順のない URL なら null。
@@ -2428,7 +2471,7 @@ test "失敗も JSON で stdout に出て、終了コードは 0 にならない
     defer out.deinit();
     var err: Io.Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
-    try cli.writeReport(&out.writer, &err.writer, .json, report);
+    try cli.writeReport(&out.writer, &err.writer, .{ .format = .json }, report);
     try testing.expect(std.mem.startsWith(u8, out.written(), "{\"ok\":false"));
     try testing.expectEqual(cli.ErrorKind.http_error, report.error_kind.?);
     try testing.expectEqual(404, report.status.?);
@@ -2785,7 +2828,7 @@ const CommandFixture = struct {
         const store = openStore(arena, testing.io, &f.env, opts);
         const report = try runAuto(arena, testing.allocator, testing.io, store, store, &engine, opts);
         var out: Io.Writer.Allocating = .init(arena);
-        for ([_]types.OutputFormat{ .json, .md, .text }) |format| try cli.writeReport(&out.writer, &out.writer, format, report);
+        for ([_]types.OutputFormat{ .json, .md, .text }) |format| try cli.writeReport(&out.writer, &out.writer, .{ .format = format }, report);
         return .{ report, out.written() };
     }
 };
@@ -3048,7 +3091,7 @@ test "--state-file の Cookie を HTTP 段とブラウザ段で送り、取得�
     try testing.expectEqual(cli.ErrorKind.internal, unsaved.error_kind.?);
     var out: Io.Writer.Allocating = .init(arena);
     var notes: Io.Writer.Allocating = .init(arena);
-    try cli.writeReport(&out.writer, &notes.writer, .md, unsaved);
+    try cli.writeReport(&out.writer, &notes.writer, .{}, unsaved);
     try testing.expectEqualStrings("注意: Cookie を --state-file に保存できません: WriteFailed\n", notes.written());
 }
 

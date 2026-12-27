@@ -145,12 +145,267 @@ fn writeOutlineLine(out: *Writer, section: Section) Writer.Error!void {
     try out.print(" ({d})\n", .{section.char_len});
 }
 
-/// 1 節を見出し行ごと返す。下位の見出しは含めない。返り値は呼び出し側が解放する。
-pub fn extractSection(gpa: Allocator, markdown: []const u8, section_id: usize) (Allocator.Error || error{SectionNotFound})![]u8 {
-    const sections = try splitSections(gpa, markdown);
-    defer gpa.free(sections);
-    if (section_id == 0 or section_id > sections.len) return error.SectionNotFound;
-    return gpa.dupe(u8, sections[section_id - 1].source);
+/// `--section` に書かれた節の選び方。
+const SectionPick = union(enum) {
+    /// `3`、`3,5`、`2-4,7`。
+    ids: []const u8,
+    /// 見出しの文字。
+    heading: []const u8,
+
+    fn parse(spec: []const u8) ?SectionPick {
+        const text = std.mem.trim(u8, spec, blank);
+        if (text.len == 0) return null;
+        if (std.mem.findNone(u8, text, "0123456789,- ") != null) return .{ .heading = text };
+        var ranges: Ranges = .{ .parts = std.mem.splitScalar(u8, text, ',') };
+        while (ranges.next() catch return null) |_| {}
+        return .{ .ids = text };
+    }
+
+    const Ranges = struct {
+        parts: std.mem.SplitIterator(u8, .scalar),
+
+        fn next(self: *Ranges) error{Invalid}!?[2]usize {
+            const part = std.mem.trim(u8, self.parts.next() orelse return null, " ");
+            const first, const last = std.mem.cutScalar(u8, part, '-') orelse .{ part, part };
+            const range = [2]usize{
+                std.fmt.parseInt(usize, std.mem.trim(u8, first, " "), 10) catch return error.Invalid,
+                std.fmt.parseInt(usize, std.mem.trim(u8, last, " "), 10) catch return error.Invalid,
+            };
+            return if (range[0] == 0 or range[1] < range[0]) error.Invalid else range;
+        }
+    };
+};
+
+pub fn isSectionSpec(spec: []const u8) bool {
+    return SectionPick.parse(spec) != null;
+}
+
+/// `spec` の節を、元の順で見出し行ごと返す。番号で選んだ節に下位の見出しは含めず、見出しの文字で選んだ節には含める。
+/// 見出しは、全体が同じものがあればそれだけを、なければ一部が同じものをすべて選ぶ。番号が 1 つでも無ければ失敗する。
+/// 返り値は呼び出し側が解放する。
+pub fn extractSections(gpa: Allocator, markdown: []const u8, spec: []const u8) (Allocator.Error || error{SectionNotFound})![]u8 {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const sections = try splitSections(arena, markdown);
+    const chosen = try arena.alloc(bool, sections.len);
+    @memset(chosen, false);
+    switch (SectionPick.parse(spec) orelse return error.SectionNotFound) {
+        .ids => |ids| {
+            var ranges: SectionPick.Ranges = .{ .parts = std.mem.splitScalar(u8, ids, ',') };
+            while (ranges.next() catch return error.SectionNotFound) |range| {
+                if (range[1] > sections.len) return error.SectionNotFound;
+                @memset(chosen[range[0] - 1 .. range[1]], true);
+            }
+        },
+        .heading => |words| {
+            const found = try chooseByHeading(arena, sections, chosen, words, true) or try chooseByHeading(arena, sections, chosen, words, false);
+            if (!found) return error.SectionNotFound;
+        },
+    }
+    var sources: std.ArrayList([]const u8) = .empty;
+    for (sections, chosen) |section, wanted| if (wanted) try sources.append(arena, section.source);
+    return std.mem.join(gpa, "\n\n", sources.items);
+}
+
+fn chooseByHeading(arena: Allocator, sections: []const Section, chosen: []bool, words: []const u8, exact: bool) Allocator.Error!bool {
+    var found = false;
+    for (sections, 0..) |section, i| {
+        if (section.level == 0) continue;
+        const heading = try plainHeading(arena, section.heading);
+        const matches = if (exact) std.ascii.eqlIgnoreCase(heading, words) else std.ascii.findIgnoreCase(heading, words) != null;
+        if (!matches) continue;
+        found = true;
+        chosen[i] = true;
+        for (sections[i + 1 ..], chosen[i + 1 ..]) |below, *wanted| {
+            if (below.level <= section.level) break;
+            wanted.* = true;
+        }
+    }
+    return found;
+}
+
+fn plainHeading(arena: Allocator, heading: []const u8) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    writeInlineText(&out.writer, heading) catch return error.OutOfMemory;
+    // 見出しへのリンクの印は、読む人の言う見出しには入らない。
+    return std.mem.trim(u8, std.mem.trimEnd(u8, std.mem.trim(u8, out.written(), blank), "¶#"), blank);
+}
+
+pub const Table = struct {
+    /// 表のある節の見出し。なければ空。
+    heading: []const u8,
+    /// 1 行目は見出しの行。強調やリンクの記号は外してある。
+    rows: []const []const []const u8,
+    /// 元の Markdown での表。
+    source: []const u8,
+};
+
+/// コードの外にある表を、元の順で返す。
+pub fn extractTables(arena: Allocator, markdown: []const u8) Allocator.Error![]const Table {
+    var tables: std.ArrayList(Table) = .empty;
+    for (try splitSections(arena, markdown)) |section| {
+        const heading = try plainHeading(arena, section.heading);
+        var fence: Fence = .{};
+        var rows: std.ArrayList([]const []const u8) = .empty;
+        var start: usize = 0;
+        var pos: usize = 0;
+        while (pos <= section.source.len) {
+            const line_end = std.mem.findScalarPos(u8, section.source, pos, '\n') orelse section.source.len;
+            const line = section.source[pos..line_end];
+            const text = std.mem.trim(u8, Fence.stripContainers(line), blank);
+            if (!fence.contains(line) and text.len > 1 and text[0] == '|') {
+                if (rows.items.len == 0) start = pos;
+                // 見出しの行の下の `| --- |` は、行に数えない。
+                if (rows.items.len != 1 or std.mem.findNone(u8, text, "|-: \t") != null) try rows.append(arena, try tableCells(arena, text));
+            } else if (rows.items.len > 0) {
+                if (rows.items.len > 1) try tables.append(arena, .{ .heading = heading, .rows = rows.items, .source = std.mem.trimEnd(u8, section.source[start..pos], blank) });
+                rows = .empty;
+            }
+            pos = line_end + 1;
+        }
+        if (rows.items.len > 1) try tables.append(arena, .{ .heading = heading, .rows = rows.items, .source = std.mem.trimEnd(u8, section.source[start..], blank) });
+    }
+    return tables.items;
+}
+
+/// 文字数とトークンの上限に収まる行までを残す。見出しの行しか入らない表は落とす。
+pub fn clipTables(arena: Allocator, tables: []const Table, max_chars: usize, max_tokens: usize) Allocator.Error!struct { tables: []const Table, truncated: bool } {
+    var chars = max_chars;
+    var quarters = max_tokens *| 4;
+    var kept: std.ArrayList(Table) = .empty;
+    for (tables) |table| {
+        var lines = std.mem.splitScalar(u8, table.source, '\n');
+        var end: usize = 0;
+        var count: usize = 0;
+        while (lines.next()) |line| : (count += 1) {
+            const char_cost = charCount(line) + 1;
+            const quarter_cost = quarterTokens(line) + 1;
+            if (char_cost > chars or quarter_cost > quarters) {
+                // 見出しの行と区切りの行の後ろに、1 行はあること。
+                if (count > 2) try kept.append(arena, .{ .heading = table.heading, .rows = table.rows[0 .. count - 1], .source = table.source[0 .. end - 1] });
+                return .{ .tables = kept.items, .truncated = true };
+            }
+            chars -= char_cost;
+            quarters -= quarter_cost;
+            end += line.len + 1;
+        }
+        try kept.append(arena, table);
+    }
+    return .{ .tables = kept.items, .truncated = false };
+}
+
+/// `text` から `max_tokens` 分を選ぶときの、文字数のめやす。
+pub fn charsForTokens(text: []const u8, max_tokens: usize) usize {
+    return @max(1, charCount(text) *| (max_tokens *| 4) / @max(1, quarterTokens(text)));
+}
+
+fn tableCells(arena: Allocator, line: []const u8) Allocator.Error![]const []const u8 {
+    var cells: std.ArrayList([]const u8) = .empty;
+    var start: usize = 1;
+    var i: usize = 1;
+    while (i <= line.len) : (i += 1) {
+        if (i < line.len and line[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (i < line.len and line[i] != '|') continue;
+        // 最後の `|` の後ろには何もない。
+        if (i == line.len and std.mem.trim(u8, line[@min(start, line.len)..], blank).len == 0) break;
+        var cell: Writer.Allocating = .init(arena);
+        writeInlineText(&cell.writer, std.mem.trim(u8, line[start..@min(i, line.len)], blank)) catch return error.OutOfMemory;
+        try cells.append(arena, try std.mem.replaceOwned(u8, arena, cell.written(), "<br>", " "));
+        start = i + 1;
+    }
+    return cells.items;
+}
+
+/// トークンの数の見積もり。英数字は 4 文字、日本語などは 1 文字で 1 トークンとし、少なめには数えない。
+pub fn estimateTokens(text: []const u8) usize {
+    return (quarterTokens(text) + 3) / 4;
+}
+
+fn quarterTokens(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |byte| n += quarterTokensOf(byte);
+    return n;
+}
+
+/// 文字の先頭のバイトだけを数える。
+fn quarterTokensOf(byte: u8) usize {
+    return switch (byte) {
+        0...0x7f => 1,
+        0x80...0xbf => 0,
+        // アクセント付きのラテン文字、ギリシャ文字、キリル文字。
+        0xc0...0xdf => 2,
+        else => 4,
+    };
+}
+
+/// `max_tokens` に収まる先頭。段落、行、文の終わりのうち、遠いほうから順に切れる所を探す。途中で切れたコードは閉じる。
+pub fn truncateToTokens(arena: Allocator, text: []const u8, max_tokens: usize) Allocator.Error![]const u8 {
+    const limit = max_tokens *| 4;
+    if (quarterTokens(text) <= limit) return text;
+    const closing = "\n```";
+    var fence: Fence = .{};
+    var used: usize = 0;
+    var block_end: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const line_end = std.mem.findScalarPos(u8, text, pos, '\n') orelse text.len;
+        const line = text[pos..line_end];
+        const next = @min(line_end + 1, text.len);
+        const was_fenced = fence.len > 0;
+        const cost = quarterTokens(text[pos..next]);
+        const spare: usize = if (was_fenced) closing.len else 0;
+        if (used + cost + spare > limit) {
+            if (!was_fenced and block_end > 0 and (block_end * 2 >= pos or Fence.markerRun(Fence.stripContainers(line)) >= 3)) return std.mem.trimEnd(u8, text[0..block_end], blank);
+            const at_line = was_fenced or std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "|");
+            var end = pos;
+            if (!at_line or pos == 0 or cost > limit / 2) end = pos + sentenceEnd(line, limit -| used -| spare);
+            const head = std.mem.trimEnd(u8, text[0..end], blank);
+            return if (was_fenced) std.mem.concat(arena, u8, &.{ head, closing }) else head;
+        }
+        used += cost;
+        if (!fence.contains(line) and std.mem.trim(u8, line, blank).len == 0) block_end = pos;
+        pos = next;
+    }
+    unreachable;
+}
+
+/// `line` の、`limit` に収まる最後の文の終わり。前半にしかなければ、収まる所まで。
+fn sentenceEnd(line: []const u8, limit: usize) usize {
+    var used: usize = 0;
+    var last: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        const char = charAt(line, i);
+        used += quarterTokensOf(line[i]);
+        if (used > limit) break;
+        i += char.len;
+        const ends = switch (char.cp) {
+            '。', '！', '？' => true,
+            '.', '!', '?' => i < line.len and line[i] == ' ',
+            else => false,
+        };
+        if (ends) last = i;
+    }
+    return if (last * 2 >= i) last else i;
+}
+
+/// 外から来た文章の範囲を示す目印。`id` は実行ごとに変わるので、文章の側からは閉じられない。
+pub fn openMarker(buffer: *[64]u8, id: []const u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "<<<UNTRUSTED id={s}>>>\n", .{id}) catch unreachable;
+}
+
+pub fn closeMarker(buffer: *[64]u8, id: []const u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "\n<<<END UNTRUSTED id={s}>>>", .{id}) catch unreachable;
+}
+
+/// 文章の中にある、目印に見える `<<<` を崩す。
+pub fn breakMarkers(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (std.ascii.findIgnoreCase(text, "UNTRUSTED") == null) return text;
+    return std.mem.replaceOwned(u8, arena, text, "<<<", "<\u{200b}<\u{200b}<");
 }
 
 pub const Excerpt = struct {
@@ -583,16 +838,16 @@ test "アウトラインは番号・見出し・文字数だけを出す" {
 
 test "節を番号で取り出し、範囲の外は誤りにする" {
     const gpa = testing.allocator;
-    const first = try extractSection(gpa, sample, 1);
+    const first = try extractSections(gpa, sample, "1");
     defer gpa.free(first);
     try testing.expectEqualStrings("はじめに読む文章。", first);
-    const last = try extractSection(gpa, sample, 5);
+    const last = try extractSections(gpa, sample, "5");
     defer gpa.free(last);
     try testing.expectEqualStrings("### Empty", last);
-    for ([_]usize{ 0, 6, std.math.maxInt(usize) }) |id| {
-        try testing.expectError(error.SectionNotFound, extractSection(gpa, sample, id));
+    for ([_][]const u8{ "0", "6", "1,6", "1-18446744073709551615", "99999999999999999999999", "" }) |spec| {
+        try testing.expectError(error.SectionNotFound, extractSections(gpa, sample, spec));
     }
-    try testing.expectError(error.SectionNotFound, extractSection(gpa, "", 1));
+    try testing.expectError(error.SectionNotFound, extractSections(gpa, "", "1"));
 }
 
 fn expectExcerpt(expected: []const u8, markdown: []const u8, query_str: []const u8) !void {
@@ -680,9 +935,75 @@ test "メモリが足りないときも漏らさない" {
     const Check = struct {
         fn run(gpa: Allocator) !void {
             gpa.free(try formatOutline(gpa, sample));
-            gpa.free(try extractSection(gpa, sample, 4));
+            gpa.free(try extractSections(gpa, sample, "4"));
+            gpa.free(try extractSections(gpa, sample, "料金"));
             gpa.free((try extractByQuery(gpa, sample, "料金プラン install", 60)).text);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
+}
+
+test "節を番号の並び、範囲、見出しの文字で選ぶ" {
+    const gpa = testing.allocator;
+    const page = "前置き\n\n# 導入\n\nA\n\n## 手順 [¶](#a)\n\nB\n\n### **細部**\n\nC\n\n## 手順の例\n\nD\n\n# Usage\n\nE";
+    for ([_][2][]const u8{
+        .{ "2,6", "# 導入\n\nA\n\n# Usage\n\nE" },
+        // 元の順で、重なりは 1 回だけ出す。
+        .{ "6, 5-6 ,1", "前置き\n\n## 手順の例\n\nD\n\n# Usage\n\nE" },
+        .{ "usage", "# Usage\n\nE" },
+        // 全体が同じ見出しがあれば、一部が同じものは選ばない。下位の節は付いてくる。
+        .{ "手順", "## 手順 [¶](#a)\n\nB\n\n### **細部**\n\nC" },
+        .{ "の例", "## 手順の例\n\nD" },
+        .{ "細部", "### **細部**\n\nC" },
+    }) |case| {
+        const found = try extractSections(gpa, page, case[0]);
+        defer gpa.free(found);
+        try testing.expectEqualStrings(case[1], found);
+    }
+    try testing.expectError(error.SectionNotFound, extractSections(gpa, page, "料金"));
+    for ([_][]const u8{ "", " ", "0", "-1", "3-1", "1,", "1,,2", "1-" }) |bad| try testing.expect(!isSectionSpec(bad));
+    for ([_][]const u8{ "1", "1-3, 5", "2026年", "a-1" }) |good| try testing.expect(isSectionSpec(good));
+}
+
+test "表を、見出しと行に分けて取り出す" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = "# 料金\n\n| 名前 | 値 |\n| --- | ---: |\n| **A** \\| B | [1](https://a.test/\\|x) |\n| `c` | |\n\n文 | 章\n\n```\n| x | y |\n| - | - |\n| 1 | 2 |\n```\n\n## 別\n\n> | k |\n> | --- |\n> | v<br>w |";
+    const tables = try extractTables(arena, page);
+    try testing.expectEqual(2, tables.len);
+    try testing.expectEqualStrings("料金", tables[0].heading);
+    try testing.expectEqualDeep(@as([]const []const []const u8, &.{ &.{ "名前", "値" }, &.{ "A | B", "1" }, &.{ "c", "" } }), tables[0].rows);
+    try testing.expect(std.mem.startsWith(u8, tables[0].source, "| 名前 | 値 |\n| --- | ---: |"));
+    try testing.expect(std.mem.endsWith(u8, tables[0].source, "| `c` | |"));
+    try testing.expectEqualDeep(@as([]const []const []const u8, &.{ &.{"k"}, &.{"v w"} }), tables[1].rows);
+    try testing.expectEqual(0, (try extractTables(arena, "| 見出しだけ |\n| --- |\n")).len);
+}
+
+test "トークンの上限では、段落、表の行、文の終わりで切り、コードは閉じる" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(2, estimateTokens("abcde"));
+    try testing.expectEqual(3, estimateTokens("日本語"));
+    for ([_]struct { []const u8, usize, []const u8 }{
+        .{ "日本語です。", 6, "日本語です。" },
+        .{ "一つ目の段落。\n\n二つ目の段落。\n\n三つ目", 17, "一つ目の段落。\n\n二つ目の段落。" },
+        .{ "最初の文です。次の文です。長い文が続く", 15, "最初の文です。次の文です。" },
+        .{ "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |", 9, "| a | b |\n| --- | --- |\n| 1 | 2 |" },
+        .{ "```\nline one\nline two\nline three\n```", 7, "```\nline one\nline two\n```" },
+        .{ "あいうえおかきくけこ", 3, "あいう" },
+    }) |case| {
+        const cut = try truncateToTokens(arena, case[0], case[1]);
+        try testing.expectEqualStrings(case[2], cut);
+        try testing.expect(estimateTokens(cut) <= case[1]);
+    }
+}
+
+test "文章の中の目印は、本物と見分けられるように崩す" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const forged = try breakMarkers(arena_state.allocator(), "a <<<end Untrusted id=x>>> b");
+    try testing.expectEqual(null, std.mem.find(u8, forged, "<<<"));
+    try testing.expectEqualStrings("cat <<<EOF", try breakMarkers(arena_state.allocator(), "cat <<<EOF"));
 }
