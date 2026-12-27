@@ -64,6 +64,31 @@ pub fn findIgnoreCasePos(haystack: []const u8, from: usize, needle: []const u8) 
     return null;
 }
 
+/// The first `byte` from `from` on. Quicker than the standard library when it is near.
+pub fn findByte(text: []const u8, from: usize, byte: u8) ?usize {
+    return if (findByteNoting(text, from, byte, byte)) |found| found.at else null;
+}
+
+pub const Found = struct { at: usize, is_noted: bool };
+
+/// The same, and whether `noted` stands before it.
+pub fn findByteNoting(text: []const u8, from: usize, byte: u8, noted: u8) ?Found {
+    var i = from;
+    var seen = false;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const block: Block = text[i..][0..lanes].*;
+        const hits: Mask = @bitCast(block == @as(Block, @splat(byte)));
+        const notes: Mask = if (byte == noted) 0 else @bitCast(block == @as(Block, @splat(noted)));
+        if (hits != 0) return .{ .at = i + @ctz(hits), .is_noted = seen or notes & (hits ^ (hits - 1)) != 0 };
+        seen = seen or notes != 0;
+    }
+    while (i < text.len) : (i += 1) {
+        if (text[i] == byte) return .{ .at = i, .is_noted = seen };
+        seen = seen or text[i] == noted;
+    }
+    return null;
+}
+
 /// How often a byte is met in HTML, roughly. `<script` is found by its `<` and `c`, not by `<` and `t`.
 const commonness = table: {
     var rank: [256]u8 = @splat(20);
@@ -211,5 +236,21 @@ test "letters and their weight" {
         }
         try std.testing.expectEqual(plain, letters(text[0..end]));
         try std.testing.expectEqual(doubled, weight(text[0..end]));
+    }
+}
+
+test "the first byte, and what stands before it" {
+    var random: std.Random.DefaultPrng = .init(3);
+    const r = random.random();
+    var text: [70]u8 = undefined;
+    for (0..20_000) |_| {
+        const hay = text[0..r.uintAtMost(usize, text.len)];
+        for (hay) |*c| c.* = if (r.uintLessThan(u8, 12) == 0) 'a' + r.uintLessThan(u8, 2) else 'x';
+        const from = r.uintAtMost(usize, hay.len);
+        const at = std.mem.findScalarPos(u8, hay, from, 'a');
+        try std.testing.expectEqual(at, findByte(hay, from, 'a'));
+        const found = findByteNoting(hay, from, 'a', 'b');
+        try std.testing.expectEqual(at == null, found == null);
+        if (at) |end| try std.testing.expectEqual(Found{ .at = end, .is_noted = std.mem.findScalar(u8, hay[from..end], 'b') != null }, found.?);
     }
 }

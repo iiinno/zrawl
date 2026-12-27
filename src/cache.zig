@@ -113,6 +113,8 @@ pub const Lookup = union(enum) {
 
 pub const CacheStore = struct {
     db: *c.Db,
+    /// `reserveHost` の文。どの取得も使うので、毎回は組み立てない。スレッドが分け合うので、`db` のミューテックスを取って使う。
+    reserve: Query,
 
     /// `dir` を必要なら作り、その中の `db_file_name` を開く。
     pub fn openDir(gpa: Allocator, io: std.Io, dir: []const u8) !CacheStore {
@@ -130,7 +132,7 @@ pub const CacheStore = struct {
         errdefer _ = c.sqlite3_close_v2(maybe_db);
         try check(rc);
         if (on_disk) try restrictToOwner(path);
-        const store: CacheStore = .{ .db = maybe_db orelse return error.SqliteFailed };
+        var store: CacheStore = .{ .db = maybe_db orelse return error.SqliteFailed, .reserve = undefined };
         try store.exec(std.fmt.comptimePrint("PRAGMA busy_timeout={d};", .{busy_timeout_ms}));
         try store.enableWal();
         try store.exec("PRAGMA synchronous=NORMAL;");
@@ -185,10 +187,12 @@ pub const CacheStore = struct {
             \\  next_ms INTEGER NOT NULL
             \\) WITHOUT ROWID;
         );
+        store.reserve = try .init(store.db, reserve_sql);
         return store;
     }
 
     pub fn close(store: *CacheStore) void {
+        store.reserve.deinit();
         _ = c.sqlite3_close_v2(store.db);
         store.* = undefined;
     }
@@ -395,19 +399,25 @@ pub const CacheStore = struct {
         try q.run();
     }
 
+    // 時計が戻ると `next_ms` がずっと先に見える。ありえないほど先なら、空いているものとして扱う。
+    const reserve_sql =
+        \\INSERT INTO host_pace (host, next_ms) VALUES (?1, ?2 + ?3)
+        \\ON CONFLICT (host) DO UPDATE SET
+        \\  next_ms = ?3 + CASE WHEN next_ms BETWEEN ?2 AND ?5 THEN next_ms ELSE ?2 END
+        \\  WHERE next_ms NOT BETWEEN ?2 AND ?5 OR next_ms - ?2 <= ?4
+        \\RETURNING next_ms - ?3 - ?2
+    ;
+
     /// `host` へ次の要求を出す順番を取り、それまで待つミリ秒を返す。同じファイルを開いたほかのスレッドや
     /// プロセスとも順番が重ならない。`max_wait_ms` までに番が来なければ、順番を取らずに null を返す。
     /// `interval_ms` は、この要求から次の要求までに空ける時間。0 なら 429 の後の休みだけを守る。
     pub fn reserveHost(store: CacheStore, host: []const u8, now_ms: i64, interval_ms: u32, max_wait_ms: u64) Error!?u64 {
-        // 時計が戻ると `next_ms` がずっと先に見える。ありえないほど先なら、空いているものとして扱う。
-        const q = try Query.init(store.db,
-            \\INSERT INTO host_pace (host, next_ms) VALUES (?1, ?2 + ?3)
-            \\ON CONFLICT (host) DO UPDATE SET
-            \\  next_ms = ?3 + CASE WHEN next_ms BETWEEN ?2 AND ?5 THEN next_ms ELSE ?2 END
-            \\  WHERE next_ms NOT BETWEEN ?2 AND ?5 OR next_ms - ?2 <= ?4
-            \\RETURNING next_ms - ?3 - ?2
-        );
-        defer q.deinit();
+        const mutex = c.sqlite3_db_mutex(store.db);
+        c.sqlite3_mutex_enter(mutex);
+        defer c.sqlite3_mutex_leave(mutex);
+        const q = store.reserve;
+        // 前の実行の失敗は、そのときに返している。
+        defer _ = c.sqlite3_reset(q.stmt);
         try q.bindText(1, host);
         try q.bindInt(2, now_ms);
         try q.bindInt(3, interval_ms);

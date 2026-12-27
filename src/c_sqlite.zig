@@ -2,6 +2,7 @@
 
 pub const Db = opaque {};
 pub const Stmt = opaque {};
+pub const Mutex = opaque {};
 
 pub const OK: c_int = 0;
 pub const BUSY: c_int = 5;
@@ -27,6 +28,10 @@ pub extern "c" fn sqlite3_sleep(ms: c_int) c_int;
 pub extern "c" fn sqlite3_exec(db: *Db, sql: [*:0]const u8, callback: ExecCallback, arg: ?*anyopaque, errmsg: ?*?[*:0]u8) c_int;
 pub extern "c" fn sqlite3_prepare_v2(db: *Db, sql: [*]const u8, len: c_int, stmt: *?*Stmt, tail: ?*?[*]const u8) c_int;
 pub extern "c" fn sqlite3_finalize(stmt: ?*Stmt) c_int;
+pub extern "c" fn sqlite3_reset(stmt: *Stmt) c_int;
+pub extern "c" fn sqlite3_db_mutex(db: *Db) ?*Mutex;
+pub extern "c" fn sqlite3_mutex_enter(mutex: ?*Mutex) void;
+pub extern "c" fn sqlite3_mutex_leave(mutex: ?*Mutex) void;
 pub extern "c" fn sqlite3_step(stmt: *Stmt) c_int;
 pub extern "c" fn sqlite3_bind_int64(stmt: *Stmt, index: c_int, value: i64) c_int;
 pub extern "c" fn sqlite3_bind_null(stmt: *Stmt, index: c_int) c_int;

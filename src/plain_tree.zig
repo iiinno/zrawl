@@ -717,8 +717,8 @@ const max_formats = 128;
 /// The tree with its nodes in `arena`, or null when the page needs lexbor.
 /// `skipped` says which scripts, styles and SVGs to leave empty (`extract.RawTexts`).
 pub fn parse(arena: Allocator, html: []const u8, comptime skipped: type) error{OutOfMemory}!?*Node {
-    if (std.mem.findScalar(u8, html, 0) != null) return null;
-    var builder: Builder = .{ .arena = arena, .html = html, .document = undefined };
+    if (scan.findByte(html, 0, 0) != null) return null;
+    var builder: Builder = .{ .arena = arena, .html = html, .document = undefined, .has_returns = scan.findByte(html, 0, '\r') != null };
     const document = try arena.create(Node);
     document.* = emptyNode(.document, 0x03);
     builder.document = document;
@@ -749,6 +749,10 @@ const Builder = struct {
     arena: Allocator,
     html: []const u8,
     at: usize = 0,
+    /// Whether there are line ends of `\r\n` or `\r`.
+    has_returns: bool,
+    /// Room for the next nodes.
+    room: []align(8) u8 = &.{},
     document: *Node,
     root: ?*Node = null,
     mode: Mode = .before_html,
@@ -762,12 +766,21 @@ const Builder = struct {
     /// A table closes a paragraph unless the page is from before the standards.
     table_closes_paragraph: ?bool = false,
 
+    /// A page has thousands of nodes, and the arena takes a lock-free path for each piece.
+    fn make(self: *Builder, comptime T: type) Error!*T {
+        comptime std.debug.assert(@alignOf(T) == 8 and @sizeOf(T) % 8 == 0);
+        if (self.room.len < @sizeOf(T)) self.room = try self.arena.alignedAlloc(u8, .@"8", 32 * 1024);
+        const place: *T = @ptrCast(self.room[0..@sizeOf(T)]);
+        self.room = @alignCast(self.room[@sizeOf(T)..]);
+        return place;
+    }
+
     fn run(self: *Builder, comptime skipped: type) Error!void {
         const html = self.html;
         if (std.mem.startsWith(u8, html, "\xef\xbb\xbf")) self.at = 3;
         while (self.at < html.len) {
             if (html[self.at] != '<') {
-                try self.text(try self.textEnd());
+                try self.text();
                 continue;
             }
             const rest = html[self.at + 1 ..];
@@ -777,7 +790,7 @@ const Builder = struct {
                 '/' => try self.endTag(),
                 '!' => try self.markup(rest),
                 '?' => try self.bogusComment(self.at + 1),
-                else => try self.text(try self.textEnd()),
+                else => try self.text(),
             }
         }
         try self.beginBody();
@@ -807,18 +820,24 @@ const Builder = struct {
         }
     }
 
-    /// The first `<` that begins a tag or a comment.
-    fn textEnd(self: *Builder) Error!usize {
+    /// The text up to the first `<` that begins a tag or a comment.
+    fn textRun(self: *Builder) Error!struct { raw: []const u8, has_marks: bool } {
         const html = self.html;
-        var from = self.at;
-        while (std.mem.findScalarPos(u8, html, from, '<')) |lt| {
-            if (lt + 1 == html.len) return error.NotPlain;
-            switch (html[lt + 1]) {
-                'a'...'z', 'A'...'Z', '/', '!', '?' => return lt,
-                else => from = lt + 1,
+        const start = self.at;
+        var from = start;
+        var has_marks = false;
+        self.at = while (scan.findByteNoting(html, from, '<', '&')) |found| {
+            has_marks = has_marks or found.is_noted;
+            if (found.at + 1 == html.len) return error.NotPlain;
+            switch (html[found.at + 1]) {
+                'a'...'z', 'A'...'Z', '/', '!', '?' => break found.at,
+                else => from = found.at + 1,
             }
-        }
-        return html.len;
+        } else end: {
+            has_marks = true;
+            break :end html.len;
+        };
+        return .{ .raw = html[start..self.at], .has_marks = has_marks };
     }
 
     fn markup(self: *Builder, rest: []const u8) Error!void {
@@ -832,7 +851,7 @@ const Builder = struct {
             return self.comment(body);
         }
         if (rest.len > 7 and std.ascii.eqlIgnoreCase(rest[0..8], "!doctype")) {
-            const end = std.mem.findScalarPos(u8, self.html, self.at, '>') orelse return error.NotPlain;
+            const end = scan.findByte(self.html, self.at, '>') orelse return error.NotPlain;
             if (self.mode == .before_html and self.table_closes_paragraph == false) {
                 const says = std.mem.trim(u8, self.html[self.at + "<!doctype".len .. end], " \t\r\n");
                 self.table_closes_paragraph = if (std.ascii.eqlIgnoreCase(says, "html")) true else null;
@@ -843,7 +862,7 @@ const Builder = struct {
 
     /// `<?xml …>` and `<![endif]>` count as comments.
     fn bogusComment(self: *Builder, start: usize) Error!void {
-        const end = std.mem.findScalarPos(u8, self.html, start, '>') orelse return error.NotPlain;
+        const end = scan.findByte(self.html, start, '>') orelse return error.NotPlain;
         self.at = end + 1;
         try self.comment(self.html[start..end]);
     }
@@ -854,7 +873,7 @@ const Builder = struct {
             .after_body => self.root.?,
             else => self.current().node,
         };
-        const node = try self.arena.create(lxb.CharacterData);
+        const node = try self.make(lxb.CharacterData);
         node.* = .{ .node = emptyNode(.comment, 0x04), .data = string(try self.newlines(body)) };
         append(parent, &node.node);
     }
@@ -865,11 +884,11 @@ const Builder = struct {
 
     // -- Text ---------------------------------------------------------------
 
-    fn text(self: *Builder, end: usize) Error!void {
-        const raw = self.html[self.at..end];
-        self.at = end;
+    fn text(self: *Builder) Error!void {
+        const run_of = try self.textRun();
+        const raw = run_of.raw;
         if (self.mode != .in_body and !(self.mode == .after_body or self.mode == .after_html)) {
-            const value = try self.decoded(raw, false);
+            const value = try self.decoded(raw, run_of.has_marks, false);
             const rest = std.mem.trimStart(u8, value, " \t\r\n\x0c");
             if (self.mode != .before_html and self.mode != .before_head)
                 try self.addText(self.current().node, value[0 .. value.len - rest.len]);
@@ -877,13 +896,12 @@ const Builder = struct {
             try self.beginBody();
             return self.addText(self.current().node, rest);
         }
-        const blank = isBlank(raw);
-        if (!blank) self.mode = .in_body;
+        if (self.mode != .in_body and !isBlank(raw)) self.mode = .in_body;
         switch (self.current().kind.rule) {
-            .table, .rows, .row, .colgroup => if (!blank) return error.NotPlain,
+            .table, .rows, .row, .colgroup => if (!isBlank(raw)) return error.NotPlain,
             else => if (!self.current().in_svg and self.needsReopening() and !self.isOpen("select")) try self.reopen(),
         }
-        try self.addText(self.current().node, try self.decoded(raw, false));
+        try self.addText(self.current().node, try self.decoded(raw, run_of.has_marks, false));
     }
 
     fn addText(self: *Builder, parent: *Node, value: []const u8) Error!void {
@@ -894,13 +912,13 @@ const Builder = struct {
             before.data = string(try std.mem.concat(self.arena, u8, &.{ before.data.slice(), value }));
             return;
         };
-        const node = try self.arena.create(lxb.CharacterData);
+        const node = try self.make(lxb.CharacterData);
         node.* = .{ .node = emptyNode(.text, 0x02), .data = string(value) };
         append(parent, &node.node);
     }
 
     fn newlines(self: *Builder, raw: []const u8) Error![]const u8 {
-        const first = std.mem.findScalar(u8, raw, '\r') orelse return raw;
+        const first = if (self.has_returns) scan.findByte(raw, 0, '\r') orelse return raw else return raw;
         var out: std.ArrayList(u8) = try .initCapacity(self.arena, raw.len);
         out.appendSliceAssumeCapacity(raw[0..first]);
         for (raw[first..], first..) |c, i| {
@@ -909,9 +927,10 @@ const Builder = struct {
         return out.items;
     }
 
-    fn decoded(self: *Builder, raw: []const u8, in_attribute: bool) Error![]const u8 {
+    /// `has_marks`: there may be an `&` in it.
+    fn decoded(self: *Builder, raw: []const u8, has_marks: bool, in_attribute: bool) Error![]const u8 {
         const value = try self.newlines(raw);
-        var mark = std.mem.findScalar(u8, value, '&') orelse return value;
+        var mark = if (has_marks) scan.findByte(value, 0, '&') orelse return value else return value;
         // No reference is shorter than the text it stands for.
         var out: std.ArrayList(u8) = try .initCapacity(self.arena, value.len);
         var copied: usize = 0;
@@ -955,7 +974,7 @@ const Builder = struct {
                     copied = mark + 1;
                 }
             }
-            mark = std.mem.findScalarPos(u8, value, copied, '&') orelse break;
+            mark = scan.findByte(value, copied, '&') orelse break;
         }
         out.appendSliceAssumeCapacity(value[copied..]);
         return out.items;
@@ -992,10 +1011,11 @@ const Builder = struct {
         const name, const name_end = try self.readName(self.at + 1, .tag);
         // Custom elements only have to differ from each other.
         const kind = kinds.get(name) orelse Kind{ .id = std.hash.Wyhash.hash(0, name) | 1 << 63 };
-        const element = try self.arena.create(Element);
+        const element = try self.make(Element);
         element.* = std.mem.zeroes(Element);
         element.node = emptyNode(.element, kind.id);
 
+        const in_svg = kind.rule == .svg or self.depth > 0 and self.current().in_svg;
         var i = name_end;
         while (true) {
             while (i < html.len and isSpace(html[i])) i += 1;
@@ -1021,16 +1041,19 @@ const Builder = struct {
                 i += 1;
                 while (i < html.len and isSpace(html[i])) i += 1;
                 if (i >= html.len) return error.NotPlain;
-                const is_quoted = html[i] == '"' or html[i] == '\'';
-                const from, const to = if (is_quoted) .{ i + 1, std.mem.findScalarPos(u8, html, i + 1, html[i]) orelse return error.NotPlain } else unquoted: {
-                    var end = i;
+                const quote = html[i];
+                const is_quoted = quote == '"' or quote == '\'';
+                const from = i + @intFromBool(is_quoted);
+                const end: scan.Found = if (is_quoted) scan.findByteNoting(html, from, quote, '&') orelse return error.NotPlain else unquoted: {
+                    var end = from;
                     while (end < html.len and !isSpace(html[end]) and html[end] != '>') end += 1;
-                    break :unquoted .{ i, end };
+                    break :unquoted .{ .at = end, .is_noted = true };
                 };
-                value = try self.decoded(html[from..to], true);
-                i = if (is_quoted) to + 1 else to;
+                i = end.at + @intFromBool(is_quoted);
+                // Most attributes are for the scripts of the page.
+                if (!in_svg and attrId(attribute) == null) continue;
+                value = try self.decoded(html[from..end.at], end.is_noted, true);
             }
-            const in_svg = kind.rule == .svg or self.depth > 0 and self.current().in_svg;
             try self.addAttr(element, attribute, value, in_svg);
         }
     }
@@ -1044,7 +1067,7 @@ const Builder = struct {
         var at = element.first_attr;
         while (at) |a| : (at = a.next) if (linked == null and a.node.local_name == id) return;
         const Stored = extern struct { attr: lxb.Attr, value: lxb.Str };
-        const stored = try self.arena.create(Stored);
+        const stored = try self.make(Stored);
         stored.attr = std.mem.zeroes(lxb.Attr);
         stored.value = string(value);
         const attr = &stored.attr;
@@ -1077,7 +1100,7 @@ const Builder = struct {
 
     fn pushImplied(self: *Builder, name: []const u8) Error!void {
         const kind = kinds.get(name).?;
-        const element = try self.arena.create(Element);
+        const element = try self.make(Element);
         element.* = std.mem.zeroes(Element);
         element.node = emptyNode(.element, kind.id);
         try self.push(.{ .name = name, .kind = kind, .element = element, .closes_itself = false });
@@ -1270,7 +1293,7 @@ const Builder = struct {
                 const end = skipped.findSvgEnd(self.html, self.at) orelse return error.NotPlain;
                 if (skipped.isDropped(.{ .tag = "", .start = self.at, .end = end, .is_script = false }, self.html)) {
                     self.at = end;
-                    self.at = (std.mem.findScalarPos(u8, self.html, end, '>') orelse return error.NotPlain) + 1;
+                    self.at = (scan.findByte(self.html, end, '>') orelse return error.NotPlain) + 1;
                     return;
                 }
                 if (self.depth == max_open) return error.NotPlain;
@@ -1292,7 +1315,7 @@ const Builder = struct {
     fn skipTemplate(self: *Builder, comptime skipped: type) Error!void {
         const html = self.html;
         var depth: usize = 1;
-        while (std.mem.findScalarPos(u8, html, self.at, '<')) |lt| {
+        while (scan.findByte(html, self.at, '<')) |lt| {
             self.at = lt;
             const rest = html[lt + 1 ..];
             if (std.mem.startsWith(u8, rest, "!--")) {
@@ -1313,7 +1336,7 @@ const Builder = struct {
                     else => {},
                 }
             } else if (rest.len > 8 and std.ascii.startsWithIgnoreCase(rest, "/template")) {
-                self.at = (std.mem.findScalarPos(u8, html, lt, '>') orelse return error.NotPlain) + 1;
+                self.at = (scan.findByte(html, lt, '>') orelse return error.NotPlain) + 1;
                 depth -= 1;
                 if (depth == 0) return;
             } else self.at = lt + 1;
@@ -1352,7 +1375,7 @@ const Builder = struct {
         const raw = html[start..end];
         if (raw.len == 0) return;
         if (has_references) {
-            const value = try self.decoded(raw, false);
+            const value = try self.decoded(raw, true, false);
             const skips = std.mem.eql(u8, tag.name, "textarea") and (raw[0] == '\n' or raw[0] == '\r');
             return self.addText(&tag.element.node, value[@intFromBool(skips)..]);
         }
@@ -1491,7 +1514,7 @@ const Builder = struct {
     }
 
     fn copyOf(self: *Builder, element: *Element) Error!*Element {
-        const copy = try self.arena.create(Element);
+        const copy = try self.make(Element);
         copy.* = std.mem.zeroes(Element);
         copy.node = emptyNode(.element, element.node.local_name);
         var at = element.first_attr;
@@ -1638,7 +1661,7 @@ const Builder = struct {
         }
         if (!std.ascii.isAlphabetic(html[start])) return self.bogusComment(start);
         const name, const end = try self.readName(start, .tag);
-        const gt = std.mem.findScalarPos(u8, html, end, '>') orelse return error.NotPlain;
+        const gt = scan.findByte(html, end, '>') orelse return error.NotPlain;
         if (std.mem.findAny(u8, html[end..gt], "\"'") != null) return error.NotPlain;
         self.at = gt + 1;
         const kind = kinds.get(name) orelse Kind{ .id = 0 };

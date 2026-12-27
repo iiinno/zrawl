@@ -3568,16 +3568,29 @@ const Writer = struct {
 
     /// The letters and digits of a text, for comparing headings.
     fn textKey(self: *Writer, body: []const u8) Error![]const u8 {
-        var key: std.ArrayList(u8) = try .initCapacity(self.arena, body.len);
+        const key = try self.arena.alloc(u8, body.len);
+        var len: usize = 0;
         var i: usize = 0;
         while (i < body.len) : (i += 1) {
             const c = body[i];
             if (c == ']' and std.mem.startsWith(u8, body[i..], "](")) {
                 i = std.mem.findScalarPos(u8, body, i, ')') orelse i;
-            } else if (std.ascii.isAlphanumeric(c) or c >= 0x80) key.appendAssumeCapacity(std.ascii.toLower(c));
+                continue;
+            }
+            key[len] = key_letters[c];
+            len += @intFromBool(key_letters[c] != 0);
         }
-        return key.items;
+        return key[0..len];
     }
+};
+
+/// The letter that a byte is for a comparison, or 0.
+const key_letters: [256]u8 = table: {
+    var table: [256]u8 = @splat(0);
+    for (0..256) |c| if (std.ascii.isAlphanumeric(c) or c >= 0x80) {
+        table[c] = std.ascii.toLower(c);
+    };
+    break :table table;
 };
 
 fn trimmed(body: []const u8) []const u8 {
