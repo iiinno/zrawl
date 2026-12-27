@@ -4,7 +4,7 @@
 
 [日本語](README.ja.md) · [Website](https://iiinno.github.io/zrawl/en/) · [Film (31 seconds)](https://iiinno.github.io/zrawl/film/film-en.mp4)
 
-Zrawl turns a URL into Markdown, plain text or JSON. It is one Linux command-line program written in Zig. Most pages need no browser and take a few megabytes of memory.
+Zrawl turns a URL into Markdown, plain text or JSON. It is a command-line program written in Zig, for Linux, macOS and Windows. Most pages need no browser and take a few megabytes of memory.
 
 > [ZigXNG](https://github.com/iiinno/zigxng) finds the pages. Zrawl reads them.
 
@@ -47,11 +47,34 @@ The rs-trafilatura values for WCXB come from the data set's README. We did not m
 
 ## Quick start
 
-Zrawl builds and runs on Linux x86_64 only. There is no prebuilt binary yet. You need:
+Download the archive for your system from the [releases page](https://github.com/iiinno/zrawl/releases/latest).
+
+| System | Archive |
+|---|---|
+| Linux x86_64, glibc 2.17 or later | `zrawl-v0.1.0-linux-x86_64.tar.gz` |
+| macOS 13 or later, Apple silicon | `zrawl-v0.1.0-macos-arm64.tar.gz` |
+| macOS 13 or later, Intel | `zrawl-v0.1.0-macos-x86_64.tar.gz` |
+| Windows 10 or later, x86_64 | `zrawl-v0.1.0-windows-x86_64.zip` |
+
+On Linux and macOS:
+
+```sh
+tar xzf zrawl-v0.1.0-linux-x86_64.tar.gz
+./zrawl-v0.1.0-linux-x86_64/zrawl auto https://example.com/
+```
+
+On Windows, unpack the zip and keep `zrawl.exe` and `libcurl-impersonate.dll` in the same folder. `SHA256SUMS` on the releases page holds the checksums.
+
+The programs are not signed. If macOS refuses to open one that you downloaded with a browser, run `xattr -d com.apple.quarantine zrawl`. Windows may ask before the first run.
+
+Pages that need a browser use Chrome, Chromium, Brave or Edge, whichever is installed. The other pages need nothing else.
+
+### Build from source
+
+On Linux x86_64 you need:
 
 - Zig 0.17.1 at `~/.local/bin/zig`, or its path in `ZIG_BIN`
 - `git`, `curl`, `cmake`, `make`, `cc`, `ninja`, `perl`, `patch`, `unzip`, `bzip2`, `openssl`, `flock`, `nm` and `objcopy`
-- Chrome, Chromium or Brave, for the pages that need a browser
 
 ```sh
 ./scripts/fetch-zig-deps.sh --build-no-idn2
@@ -62,6 +85,8 @@ Zrawl builds and runs on Linux x86_64 only. There is no prebuilt binary yet. You
 The first command builds the pinned C libraries into `~/.cache/zrawl-zig-deps`. Keep `--build-no-idn2` for any binary you distribute. Without it the script downloads an archive that contains libidn2 and libunistring, which are LGPL/GPL.
 
 `scripts/zig-safe` runs one build at a time with a 4 GB memory limit. A release binary runs on glibc 2.17 or later. SQLite is compiled in.
+
+On macOS and Windows, `./scripts/fetch-zig-deps.sh` and `zig build -Doptimize=ReleaseFast` are enough. They need Zig 0.17.1, `git`, `curl` and `openssl`, plus the Xcode command line tools on macOS and Git Bash on Windows.
 
 ## Examples
 
@@ -165,7 +190,12 @@ Set `ZRAWL_CHROME_PATH` to choose the browser.
 
 ## Known limits
 
-**Platform.** Only Linux x86_64 is supported.
+**Platform.** The measurements above come from Linux. macOS and Windows run the same tests, except the ones for parts that only Linux has. We have not measured their speed or how many sites they read. Two things differ there:
+
+- There is no shared background Chrome, so every command that needs a browser starts its own.
+- `--tier headed` runs Chrome in its headless mode with the GPU on, so that no window opens on your screen.
+
+On Windows, `--token-file` cannot check that only you can read the file.
 
 **Outside services.** Some readers depend on services that Zrawl does not control. When one fails, Zrawl tries the next step or returns a typed failure.
 

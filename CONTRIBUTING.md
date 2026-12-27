@@ -6,7 +6,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md). Re
 
 ## Set up
 
-[README.md](README.md#quick-start) lists the tools you need. Zrawl builds on Linux x86_64 only.
+[README.md](README.md#quick-start) lists the tools you need. Zrawl builds on Linux, macOS and Windows, and CI tests all of them.
 
 ```sh
 ./scripts/fetch-zig-deps.sh --build-no-idn2
@@ -38,6 +38,7 @@ python3 tests/container_smoke.py    # add --engine podman for Podman
 
 - Keep one subject per pull request, and add a regression test for a bug fix.
 - Tests must not leak memory and must not contact outside sites. Use a server on localhost.
+- On macOS, run `sudo ifconfig lo0 alias 127.0.0.2` once before the tests. Two of them need a second loopback address.
 - Return a typed failure when something cannot be read. Never report it as a success.
 - Update the documents in the same change. [docs/README.md](docs/README.md) says which document covers what.
 - Avoid new dependencies. When one is needed, pin its version and hash in `scripts/fetch-zig-deps.sh`, and record it in `NOTICE`, `licenses/` and `scripts/sbom.py`. GPL and LGPL code must not enter the binary.

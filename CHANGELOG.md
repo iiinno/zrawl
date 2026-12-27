@@ -2,7 +2,7 @@
 
 All notable changes to Zrawl. The reasons for them are in `docs/DECISIONS.md`.
 
-## 0.1.0 (not released yet)
+## 0.1.0 (2026-12-28)
 
 The first version of Zrawl, written from scratch in Zig. The measured results
 are in `docs/STATUS.md`, and the known limits are in `README.md`.
@@ -94,5 +94,8 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
   stopped, because the browser is thrown away after the page.
 
 ### Distribution
-- The release binary runs on Linux x86_64 with glibc 2.17 or later. SQLite is
-  compiled in, and no GPL or LGPL code is linked.
+- There are binaries for Linux x86_64 (glibc 2.17 or later), macOS 13 or later
+  (Apple silicon and Intel) and Windows x86_64. SQLite is compiled in, and no
+  GPL or LGPL code is linked.
+- On macOS and Windows there is no shared background Chrome, and the headed step
+  uses the headless mode of Chrome with the GPU on.

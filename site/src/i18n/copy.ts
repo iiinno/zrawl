@@ -110,14 +110,12 @@ function f1(lang: Lang): Copy['results']['f1'] {
 const kindsJa = { blocked: '確認画面などで断られた', thin: '本文がほとんどなかった' };
 const kindsEn = { blocked: 'Refused, for example by a challenge page', thin: 'Almost no text on the page' };
 
-const build = (repoUrl: string, repo: string) => ({
-  get: `git clone ${repoUrl}\ncd ${repo}`,
-  libs: './scripts/fetch-zig-deps.sh --build-no-idn2',
-  build: './scripts/zig-safe build -Doptimize=ReleaseFast',
-  run: './zig-out/bin/zrawl auto https://example.com/',
+const archive = 'zrawl-v0.1.0-linux-x86_64';
+const install = (repoUrl: string) => ({
+  get: `curl -LO ${repoUrl}/releases/download/v0.1.0/${archive}.tar.gz`,
+  unpack: `tar xzf ${archive}.tar.gz\ncd ${archive}`,
+  run: './zrawl auto https://example.com/',
 });
-
-const tools = '`git`, `curl`, `cmake`, `make`, `cc`, `ninja`, `perl`, `patch`, `unzip`, `bzip2`, `openssl`, `flock`, `nm`, `objcopy`';
 
 /** 英数字と、すぐ後ろの助詞や助数詞を離さない（「1」と「つ」、「Zrawl」と「は」が別の行にならない） */
 const tie = (text: string) => text.replace(/(\d) (?=[^\x00-\x7f])|([A-Za-z_)`]) (?=[ぁ-ん])/g, '$1$2\u00a0');
@@ -129,13 +127,13 @@ const tieAll = <T,>(value: T): T => {
 };
 
 export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
-  const cmd = build(repoUrl, repo);
+  const cmd = install(repoUrl);
   if (lang === 'ja') {
     return tieAll<Copy>({
       meta: {
         title: 'Zrawl: URL を Markdown にするコマンド',
         description:
-          'Web ページ、PDF、Office のファイル、X や Reddit の投稿を、Markdown、テキスト、JSON にする Linux 用のコマンド。ログインも API キーもいりません。',
+          'Web ページ、PDF、Office のファイル、X や Reddit の投稿を、Markdown、テキスト、JSON にするコマンド。ログインも API キーもいりません。',
         ogAlt: 'URL を渡すと本文だけ返ってくる。Zrawl',
       },
       nav: { label: 'メイン', skip: '本文へ移動', other: 'English', home: 'Zrawl の最初の画面' },
@@ -217,20 +215,18 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
         texts: 'Zrawl が読んだページ',
       },
       start: {
-        title: '実行ファイル /1 つで動く',
-        text: 'Zig 0.17.1 で書いた、Linux x86_64 用の実行ファイル 1 つです。配布用の実行ファイルはまだないので、手元でビルドしてください。',
+        title: '落として/すぐ使える',
+        text: 'Zig で書いた実行ファイルを配っています。右は Linux の例です。macOS と Windows の手順は README にあります。',
         needs: {
           title: '用意するもの',
           items: [
-            'Zig 0.17.1。`~/.local/bin/zig` に置くか、`ZIG_BIN` で場所を渡す',
-            tools,
-            'ブラウザが必要なページのために、Chrome、Chromium、Brave のどれか',
+            'Linux x86_64、macOS 13 以降、Windows 10 以降のどれか',
+            'ブラウザが必要なページのために、Chrome、Chromium、Brave、Edge のどれか',
           ],
         },
         steps: [
-          { title: '手元に持ってくる', code: cmd.get },
-          { title: 'C のライブラリを作る', code: cmd.libs },
-          { title: 'ビルドする', code: cmd.build },
+          { title: '落とす', code: cmd.get },
+          { title: '展開する', code: cmd.unpack },
           { title: '読む', code: cmd.run },
         ],
         copy: 'コピー',
@@ -256,7 +252,7 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
     meta: {
       title: 'Zrawl: turn a URL into Markdown',
       description:
-        'A Linux command that turns web pages, PDFs, Office files and posts on X or Reddit into Markdown, text or JSON. No login, no API key.',
+        'A command that turns web pages, PDFs, Office files and posts on X or Reddit into Markdown, text or JSON. No login, no API key.',
       ogAlt: 'Give it a URL, get the text back. Zrawl',
     },
     nav: { label: 'Main', skip: 'Skip to content', other: '日本語', home: 'Zrawl, top of page' },
@@ -338,20 +334,18 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       texts: 'Pages that Zrawl read',
     },
     start: {
-      title: 'One binary, nothing else to run',
-      text: 'Zrawl is a single Linux x86_64 binary written in Zig 0.17.1. There is no prebuilt binary yet, so build it from source.',
+      title: 'Download it and run it',
+      text: 'Zrawl comes as a binary written in Zig. These are the commands for Linux. The README has the steps for macOS and Windows.',
       needs: {
         title: 'What you need',
         items: [
-          'Zig 0.17.1 at `~/.local/bin/zig`, or its path in `ZIG_BIN`',
-          tools,
-          'Chrome, Chromium or Brave, for the pages that need a browser',
+          'Linux x86_64, macOS 13 or later, or Windows 10 or later',
+          'Chrome, Chromium, Brave or Edge, for the pages that need a browser',
         ],
       },
       steps: [
-        { title: 'Get the source', code: cmd.get },
-        { title: 'Prepare the C libraries', code: cmd.libs },
-        { title: 'Build', code: cmd.build },
+        { title: 'Download', code: cmd.get },
+        { title: 'Unpack', code: cmd.unpack },
         { title: 'Read a page', code: cmd.run },
       ],
       copy: 'Copy',

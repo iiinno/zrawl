@@ -9,9 +9,8 @@
 //!
 //! 接続ごとに 1 スレッドを使う。スレッドはヒープを使わず、`stop` を読める状態にすると終わる。
 const std = @import("std");
-const c = std.c;
-const linux = std.os.linux;
 const proxy_url = @import("proxy.zig");
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 
 /// 要求行とヘッダの上限。
@@ -56,9 +55,9 @@ pub const OptionsError = StartError || proxy_url.ParseError || error{
 
 pub const Proxy = struct {
     gpa: Allocator,
-    listener: c.fd_t,
+    listener: sys.Socket,
     /// 停止の合図。書き込むと、待っているスレッドがすべて起きる。
-    stop: c.fd_t,
+    stop: sys.Socket,
     port: u16,
     route: Route,
     acceptor: std.Thread,
@@ -99,26 +98,19 @@ pub const Proxy = struct {
     };
 
     fn startWith(gpa: Allocator, route: Route) StartError!*Proxy {
-        const listener = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
-        if (listener < 0) return error.ProxyStartFailed;
-        errdefer _ = c.close(listener);
-        var address: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-        if (c.bind(listener, @ptrCast(&address), len) != 0 or
-            c.listen(listener, 128) != 0 or
-            c.getsockname(listener, @ptrCast(&address), &len) != 0) return error.ProxyStartFailed;
-
-        const stop = c.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (stop < 0) return error.ProxyStartFailed;
-        errdefer _ = c.close(stop);
+        const listener = sys.listenLoopback(128, .nonblocking) catch return error.ProxyStartFailed;
+        errdefer sys.close(listener.socket);
+        const stop = sys.openSignal();
+        if (stop == sys.no_socket) return error.ProxyStartFailed;
+        errdefer sys.close(stop);
 
         const p = try gpa.create(Proxy);
         errdefer gpa.destroy(p);
         p.* = .{
             .gpa = gpa,
-            .listener = listener,
+            .listener = listener.socket,
             .stop = stop,
-            .port = std.mem.bigToNative(u16, address.port),
+            .port = listener.port,
             .route = route,
             .acceptor = undefined,
         };
@@ -128,13 +120,13 @@ pub const Proxy = struct {
 
     /// 中継中の接続も切る。
     pub fn deinit(p: *Proxy) void {
-        _ = c.write(p.stop, std.mem.asBytes(&@as(u64, 1)), 8);
+        sys.raise(p.stop);
         p.acceptor.join();
-        _ = c.close(p.listener);
+        sys.close(p.listener);
         // 名前解決は途中で止められない。待ち続けず、残ったスレッドに後始末を任せる。
         for (0..100) |_| {
             if (p.refs.load(.acquire) == 1) break;
-            pause(2);
+            sys.sleepMs(2);
         }
         p.release();
     }
@@ -178,7 +170,7 @@ pub const Proxy = struct {
 
     fn release(p: *Proxy) void {
         if (p.refs.fetchSub(1, .acq_rel) != 1) return;
-        _ = c.close(p.stop);
+        sys.close(p.stop);
         switch (p.route) {
             .direct => {},
             .upstream => |upstream| freeSecret(p.gpa, upstream.url),
@@ -190,11 +182,11 @@ pub const Proxy = struct {
     const stack_size = 1024 * 1024;
 
     fn accept(p: *Proxy) void {
-        while (wait(p.listener, c.POLL.IN, p.stop, -1)) {
-            const fd = c.accept4(p.listener, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK);
-            if (fd < 0) {
+        while (wait(p.listener, sys.POLL.IN, p.stop, -1)) {
+            const fd = sys.accept(p.listener, .nonblocking);
+            if (fd == sys.no_socket) {
                 // 記述子が足りないと、待たずに失敗し続ける。
-                if (c.errno(fd) != .AGAIN) pause(20);
+                if (sys.lastError() != .would_block) sys.sleepMs(20);
                 continue;
             }
             if (p.refs.fetchAdd(1, .acq_rel) <= max_connections) {
@@ -203,15 +195,15 @@ pub const Proxy = struct {
                     continue;
                 } else |_| {}
             }
-            _ = c.close(fd);
+            sys.close(fd);
             p.release();
         }
     }
 
-    fn serve(p: *Proxy, client: c.fd_t) void {
+    fn serve(p: *Proxy, client: sys.Socket) void {
         defer p.release();
-        defer _ = c.close(client);
-        setNoDelay(client);
+        defer sys.close(client);
+        sys.setNoDelay(client);
         var head: Head = .{};
         while (head.read(client, p.stop)) |found| {
             const bytes = found orelse return reply(client, "400 Bad Request");
@@ -230,7 +222,7 @@ pub const Proxy = struct {
                 error.Unreachable, error.TimedOut => reply(client, "502 Bad Gateway"),
                 error.TooLong => reply(client, "400 Bad Request"),
             };
-            defer _ = c.close(upstream);
+            defer sys.close(upstream);
 
             if (rest.len > up.buf.len - up.end) return reply(client, "400 Bad Request");
             up.append(rest);
@@ -243,11 +235,11 @@ pub const Proxy = struct {
 
     /// 要求の行き先へつなぐ。平文の要求なら、先に送る要求行とヘッダを `up` に置く。
     /// 上流プロキシから先に届いたデータは `down` に足す。
-    fn open(p: *Proxy, request: Request, up: *Pipe, down: *Pipe) (DialError || error{TooLong})!c.fd_t {
+    fn open(p: *Proxy, request: Request, up: *Pipe, down: *Pipe) (DialError || error{TooLong})!sys.Socket {
         switch (p.route) {
             .direct => |permits| {
                 if (request.forward) |forward| if (!forward.write(up, null)) return error.TooLong;
-                return p.dial(request.host, request.port, permits, nowMs() + connect_timeout_ms);
+                return p.dial(request.host, request.port, permits, sys.monotonicMs() + connect_timeout_ms);
             },
             .upstream => |upstream| return p.openUpstream(upstream, request, up, down) catch |err| {
                 p.noteUpstreamFailure(switch (err) {
@@ -263,18 +255,18 @@ pub const Proxy = struct {
         }
     }
 
-    fn openUpstream(p: *Proxy, upstream: Upstream, request: Request, up: *Pipe, down: *Pipe) (Handshake.Error || error{ ConnectFailed, TooLong })!c.fd_t {
+    fn openUpstream(p: *Proxy, upstream: Upstream, request: Request, up: *Pipe, down: *Pipe) (Handshake.Error || error{ ConnectFailed, TooLong })!sys.Socket {
         const server = proxy_url.parse(upstream.url) catch unreachable; // `startWithOptions` が検査している。
         var secret: [2 * proxy_url.max_credential]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret);
         const credentials = server.credentials(&secret);
 
-        const deadline = nowMs() + upstream.timeout_ms;
-        const fd = p.dial(server.host, server.port, isAny, @min(deadline, nowMs() + connect_timeout_ms)) catch |err| return switch (err) {
+        const deadline = sys.monotonicMs() + upstream.timeout_ms;
+        const fd = p.dial(server.host, server.port, isAny, @min(deadline, sys.monotonicMs() + connect_timeout_ms)) catch |err| return switch (err) {
             error.TimedOut => error.UpstreamTimeout,
             error.Refused, error.Unreachable => error.ConnectFailed,
         };
-        errdefer _ = c.close(fd);
+        errdefer sys.close(fd);
         const peer: Handshake = .{ .fd = fd, .stop = p.stop, .deadline = deadline };
         switch (server.scheme) {
             .https => unreachable, // `startWithOptions` が断っている。
@@ -297,7 +289,7 @@ pub const Proxy = struct {
     }
 
     /// 解決した結果は使い回さない。1 つでも許されないアドレスが混じる名前は、全体を断る。
-    fn dial(p: *Proxy, host: []const u8, port: u16, permits: *const fn (Address) bool, deadline: i64) DialError!c.fd_t {
+    fn dial(p: *Proxy, host: []const u8, port: u16, permits: *const fn (Address) bool, deadline: i64) DialError!sys.Socket {
         var host_z: [256]u8 = undefined;
         if (host.len >= host_z.len) return error.Unreachable;
         @memcpy(host_z[0..host.len], host);
@@ -305,23 +297,12 @@ pub const Proxy = struct {
         var port_z: [6]u8 = undefined;
         const port_text = std.mem.printSentinel(&port_z, "{d}", .{port}, 0) catch unreachable;
 
-        const hints: c.addrinfo = .{
-            .flags = .{ .NUMERICSERV = true },
-            .family = c.AF.UNSPEC,
-            .socktype = c.SOCK.STREAM,
-            .protocol = c.IPPROTO.TCP,
-            .addrlen = 0,
-            .addr = null,
-            .canonname = null,
-            .next = null,
-        };
-        var list: ?*c.addrinfo = null;
-        if (c.getaddrinfo(host_z[0..host.len :0], port_text, &hints, &list) != @as(c.EAI, @fromBackingInt(0))) return error.Unreachable;
-        defer if (list) |l| c.freeaddrinfo(l);
+        const list = sys.lookup(host_z[0..host.len :0], port_text, false) orelse return error.Unreachable;
+        defer sys.freeAddresses(list);
 
         var addresses: [max_addresses]Address = undefined;
         var count: usize = 0;
-        var it = list;
+        var it: ?*sys.addrinfo = list;
         while (it) |info| : (it = info.next) {
             const address = Address.from(info.addr orelse continue) orelse return error.Refused;
             if (!permits(address)) return error.Refused;
@@ -329,7 +310,7 @@ pub const Proxy = struct {
             addresses[count] = address;
             count += 1;
         }
-        return connectAny(addresses[0..count], p.stop, deadline) orelse if (nowMs() >= deadline) error.TimedOut else error.Unreachable;
+        return connectAny(addresses[0..count], p.stop, deadline) orelse if (sys.monotonicMs() >= deadline) error.TimedOut else error.Unreachable;
     }
 };
 
@@ -358,8 +339,8 @@ fn basicAuth(buf: *[max_basic_auth]u8, credentials: ?proxy_url.Credentials) []co
 
 /// つないだばかりの上流プロキシに、宛先までのトンネルを頼む。
 const Handshake = struct {
-    fd: c.fd_t,
-    stop: c.fd_t,
+    fd: sys.Socket,
+    stop: sys.Socket,
     deadline: i64,
 
     const Error = error{
@@ -470,9 +451,9 @@ const Handshake = struct {
     fn send(h: Handshake, bytes: []const u8) Error!void {
         var sent: usize = 0;
         while (sent < bytes.len) {
-            try h.ready(c.POLL.OUT);
-            const n = c.send(h.fd, bytes[sent..].ptr, bytes.len - sent, c.MSG.NOSIGNAL);
-            if (n < 0 and wouldBlock(n)) continue;
+            try h.ready(sys.POLL.OUT);
+            const n = sys.send(h.fd, bytes[sent..]);
+            if (n < 0 and sys.wouldBlock()) continue;
             if (n <= 0) return error.HandshakeFailed;
             sent += @intCast(n);
         }
@@ -480,9 +461,9 @@ const Handshake = struct {
 
     fn receive(h: Handshake, buf: []u8) Error!usize {
         while (true) {
-            try h.ready(c.POLL.IN);
-            const n = c.recv(h.fd, buf.ptr, buf.len, 0);
-            if (n < 0 and wouldBlock(n)) continue;
+            try h.ready(sys.POLL.IN);
+            const n = sys.recv(h.fd, buf);
+            if (n < 0 and sys.wouldBlock()) continue;
             return if (n > 0) @intCast(n) else error.HandshakeFailed;
         }
     }
@@ -499,7 +480,7 @@ const Handshake = struct {
     }
 
     fn ready(h: Handshake, want: i16) Error!void {
-        const left = h.deadline - nowMs();
+        const left = h.deadline - sys.monotonicMs();
         if (left <= 0 or !wait(h.fd, want, h.stop, @intCast(left))) return error.UpstreamTimeout;
     }
 };
@@ -517,21 +498,21 @@ const Authority = struct {
 // アドレス
 
 pub const Address = union(enum) {
-    ip4: c.sockaddr.in,
-    ip6: c.sockaddr.in6,
+    ip4: sys.sockaddr.in,
+    ip6: sys.sockaddr.in6,
 
-    fn from(any: *const c.sockaddr) ?Address {
+    fn from(any: *const sys.sockaddr) ?Address {
         return switch (any.family) {
-            c.AF.INET => .{ .ip4 = @as(*const c.sockaddr.in, @ptrCast(@alignCast(any))).* },
-            c.AF.INET6 => .{ .ip6 = @as(*const c.sockaddr.in6, @ptrCast(@alignCast(any))).* },
+            sys.AF.INET => .{ .ip4 = @as(*const sys.sockaddr.in, @ptrCast(@alignCast(any))).* },
+            sys.AF.INET6 => .{ .ip6 = @as(*const sys.sockaddr.in6, @ptrCast(@alignCast(any))).* },
             else => null,
         };
     }
 
-    fn connect(address: *const Address, fd: c.fd_t) c_int {
+    fn connect(address: *const Address, fd: sys.Socket) c_int {
         return switch (address.*) {
-            .ip4 => |*a| c.connect(fd, @ptrCast(a), @sizeOf(c.sockaddr.in)),
-            .ip6 => |*a| c.connect(fd, @ptrCast(a), @sizeOf(c.sockaddr.in6)),
+            .ip4 => |*a| sys.connect(fd, @ptrCast(a), @sizeOf(sys.sockaddr.in)),
+            .ip6 => |*a| sys.connect(fd, @ptrCast(a), @sizeOf(sys.sockaddr.in6)),
         };
     }
 };
@@ -558,16 +539,43 @@ pub fn isInternalHost(host: []const u8) bool {
 
 /// ホストが IP アドレスそのものなら返す。名前解決はしない。
 fn literalAddress(host: []const u8) ?Address {
+    if (parseIp4(host)) |ip| return .{ .ip4 = .{ .port = 0, .addr = @bitCast(ip) } };
     var host_z: [256]u8 = undefined;
     const text = std.mem.printSentinel(&host_z, "{s}", .{host}, 0) catch return null;
-    var hints = std.mem.zeroes(c.addrinfo);
-    hints.flags = .{ .NUMERICHOST = true };
-    hints.socktype = c.SOCK.STREAM;
-    var list: ?*c.addrinfo = null;
-    if (c.getaddrinfo(text, null, &hints, &list) != @as(c.EAI, @fromBackingInt(0))) return null;
-    const found = list orelse return null;
-    defer c.freeaddrinfo(found);
+    const found = sys.lookup(text, null, true) orelse return null;
+    defer sys.freeAddresses(found);
     return Address.from(found.addr orelse return null);
+}
+
+/// ブラウザと同じ読み方で IPv4 を読む。`0x` は 16 進、頭の 0 は 8 進、最後の数は残りのバイトを埋める。
+/// OS に任せると、macOS だけが `0177.0.0.1` を `177.0.0.1` と読み、内部のアドレスを見逃す。
+fn parseIp4(host: []const u8) ?[4]u8 {
+    var parts = std.mem.splitScalar(u8, if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host, '.');
+    var address: u32 = 0;
+    var index: u5 = 0;
+    while (parts.next()) |part| : (index += 1) {
+        if (index == 4 or part.len == 0 or !std.ascii.isDigit(part[0])) return null;
+        const hex = std.ascii.startsWithIgnoreCase(part, "0x");
+        const digits = if (hex) part[2..] else part;
+        for (digits) |ch| if (!std.ascii.isHex(ch)) return null;
+        const value = if (digits.len == 0) 0 else std.fmt.parseInt(u32, digits, if (hex) 16 else if (part[0] == '0') 8 else 10) catch return null;
+        const last = parts.peek() == null;
+        const width = if (last) 32 - @as(u6, index) * 8 else 8;
+        if (value >= @as(u64, 1) << width) return null;
+        address |= if (last) value else value << (24 - index * 8);
+    }
+    return @bitCast(std.mem.nativeToBig(u32, address));
+}
+
+test "IPv4 の数の書き方を、どの OS でもブラウザと同じに読む" {
+    inline for (.{
+        .{ "127.0.0.1", .{ 127, 0, 0, 1 } },             .{ "0177.0.0.1", .{ 127, 0, 0, 1 } }, .{ "0x7f.1", .{ 127, 0, 0, 1 } },
+        .{ "2130706433", .{ 127, 0, 0, 1 } },            .{ "10.258.", .{ 10, 0, 1, 2 } },     .{ "192.168.257", .{ 192, 168, 1, 1 } },
+        .{ "255.255.255.255", .{ 255, 255, 255, 255 } },
+    }) |case| try testing.expectEqual(@as([4]u8, case[1]), parseIp4(case[0]).?);
+    for ([_][]const u8{ "", "1.2.3.4.5", "256.1.1.1", "1.2.3.256", "4294967296", "1..2", "1.2..", ".", "08.1.1.1", "example.com", "1a.com", "::1", "1_0.1" }) |bad| {
+        try testing.expectEqual(null, parseIp4(bad));
+    }
 }
 
 pub fn isPublicIp4(ip: [4]u8) bool {
@@ -605,13 +613,13 @@ fn hashHost(host: []const u8) u64 {
 }
 
 /// 前の IP の失敗を待ち切らずに次を試し、最初につながったものを返す。
-fn connectAny(addresses: []const Address, stop: c.fd_t, deadline: i64) ?c.fd_t {
-    var polls: [max_addresses + 1]c.pollfd = undefined;
-    polls[0] = .{ .fd = stop, .events = c.POLL.IN, .revents = 0 };
+fn connectAny(addresses: []const Address, stop: sys.Socket, deadline: i64) ?sys.Socket {
+    var polls: [max_addresses + 1]sys.pollfd = undefined;
+    polls[0] = .{ .fd = stop, .events = sys.POLL.IN, .revents = 0 };
     var pending: usize = 0;
-    var winner: ?c.fd_t = null;
+    var winner: ?sys.Socket = null;
     defer for (polls[1..][0..pending]) |p| {
-        if (p.fd != winner) _ = c.close(p.fd);
+        if (p.fd != winner) sys.close(p.fd);
     };
 
     var next: usize = 0;
@@ -620,28 +628,28 @@ fn connectAny(addresses: []const Address, stop: c.fd_t, deadline: i64) ?c.fd_t {
         while (next < addresses.len and (start_next or pending == 0)) {
             const address = &addresses[next];
             next += 1;
-            const family: c_uint = switch (address.*) {
-                .ip4 => c.AF.INET,
-                .ip6 => c.AF.INET6,
+            const family: c_int = switch (address.*) {
+                .ip4 => sys.AF.INET,
+                .ip6 => sys.AF.INET6,
             };
-            const fd = c.socket(family, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
-            if (fd < 0) continue;
-            const rc = address.connect(fd);
-            if (rc != 0 and c.errno(rc) != .INPROGRESS) {
-                _ = c.close(fd);
+            const fd = sys.openSocket(family, sys.STREAM, 0, .nonblocking);
+            if (fd == sys.no_socket) continue;
+            // Windows は、つなぎ始めたことを「今はできない」で知らせる。
+            if (address.connect(fd) != 0 and sys.lastError() != .in_progress and !(sys.os == .windows and sys.wouldBlock())) {
+                sys.close(fd);
                 continue;
             }
             pending += 1;
-            polls[pending] = .{ .fd = fd, .events = c.POLL.OUT, .revents = 0 };
+            polls[pending] = .{ .fd = fd, .events = sys.POLL.OUT, .revents = 0 };
             start_next = false;
         }
         if (pending == 0) return null;
 
-        const left = deadline - nowMs();
+        const left = deadline - sys.monotonicMs();
         if (left <= 0) return null;
         const timeout = if (next < addresses.len) @min(left, connect_stagger_ms) else left;
-        const ready = c.poll(&polls, pending + 1, @intCast(timeout));
-        if (ready < 0 and c.errno(ready) != .INTR) return null;
+        const ready = sys.poll(polls[0 .. pending + 1], @intCast(timeout));
+        if (ready < 0 and sys.lastError() != .interrupted) return null;
         if (ready == 0) start_next = true;
         if (ready <= 0) continue;
         if (polls[0].revents != 0) return null;
@@ -652,14 +660,12 @@ fn connectAny(addresses: []const Address, stop: c.fd_t, deadline: i64) ?c.fd_t {
                 i += 1;
                 continue;
             }
-            var failure: c_int = 0;
-            var len: c.socklen_t = @sizeOf(c_int);
-            if (c.getsockopt(polls[i].fd, c.SOL.SOCKET, c.SO.ERROR, &failure, &len) == 0 and failure == 0) {
+            if (sys.isConnected(polls[i].fd)) {
                 winner = polls[i].fd;
-                setNoDelay(winner.?);
+                sys.setNoDelay(winner.?);
                 return winner;
             }
-            _ = c.close(polls[i].fd);
+            sys.close(polls[i].fd);
             polls[i] = polls[pending];
             pending -= 1;
             start_next = true;
@@ -675,13 +681,13 @@ const Head = struct {
     len: usize = 0,
 
     /// 空行までを返す。中の null は長すぎる要求、外の null は接続の終わり。
-    fn read(h: *Head, client: c.fd_t, stop: c.fd_t) ??[]const u8 {
+    fn read(h: *Head, client: sys.Socket, stop: sys.Socket) ??[]const u8 {
         while (true) {
             if (std.mem.find(u8, h.buf[0..h.len], "\r\n\r\n")) |end| return h.buf[0 .. end + 4];
             if (h.len == h.buf.len) return @as(?[]const u8, null);
-            if (!wait(client, c.POLL.IN, stop, idle_timeout_ms)) return null;
-            const n = c.recv(client, h.buf[h.len..].ptr, h.buf.len - h.len, 0);
-            if (n < 0 and wouldBlock(n)) continue;
+            if (!wait(client, sys.POLL.IN, stop, idle_timeout_ms)) return null;
+            const n = sys.recv(client, h.buf[h.len..]);
+            if (n < 0 and sys.wouldBlock()) continue;
             if (n <= 0) return null;
             h.len += @intCast(n);
         }
@@ -783,9 +789,9 @@ fn splitAuthority(text: []const u8) ?struct { []const u8, ?u16 } {
     return .{ host, std.fmt.parseInt(u16, after[1..], 10) catch return null };
 }
 
-fn reply(client: c.fd_t, comptime status: []const u8) void {
+fn reply(client: sys.Socket, comptime status: []const u8) void {
     const text = "HTTP/1.1 " ++ status ++ "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    _ = c.send(client, text, text.len, c.MSG.NOSIGNAL);
+    _ = sys.send(client, text);
 }
 
 // 中継
@@ -809,20 +815,20 @@ const Pipe = struct {
     }
 
     /// 相手が閉じていれば null。
-    fn fill(p: *Pipe, fd: c.fd_t, limit: u64) ?usize {
+    fn fill(p: *Pipe, fd: sys.Socket, limit: u64) ?usize {
         const space = p.buf[p.end..];
-        const n = c.recv(fd, space.ptr, @intCast(@min(space.len, limit)), 0);
-        if (n < 0 and wouldBlock(n)) return 0;
+        const n = sys.recv(fd, space[0..@intCast(@min(space.len, limit))]);
+        if (n < 0 and sys.wouldBlock()) return 0;
         if (n <= 0) return null;
         p.end += @intCast(n);
         return @intCast(n);
     }
 
     /// 送れるだけ送る。相手が閉じていれば false。
-    fn flush(p: *Pipe, fd: c.fd_t) bool {
+    fn flush(p: *Pipe, fd: sys.Socket) bool {
         while (!p.isEmpty()) {
-            const n = c.send(fd, p.buf[p.start..].ptr, p.end - p.start, c.MSG.NOSIGNAL);
-            if (n < 0) return wouldBlock(n);
+            const n = sys.send(fd, p.buf[p.start..p.end]);
+            if (n < 0) return sys.wouldBlock();
             p.start += @intCast(n);
         }
         p.start = 0;
@@ -833,7 +839,7 @@ const Pipe = struct {
 
 /// どちらかが閉じるまで中継する。`request_left` バイトを送り終えた後にクライアントから届くのは
 /// 次の要求で、行き先が違うことがあるので、中継せずに `.next_request` を返す。
-fn relay(stop: c.fd_t, client: c.fd_t, upstream: c.fd_t, up: *Pipe, down: *Pipe, request_len: u64) enum { closed, next_request } {
+fn relay(stop: sys.Socket, client: sys.Socket, upstream: sys.Socket, up: *Pipe, down: *Pipe, request_len: u64) enum { closed, next_request } {
     var request_left = request_len;
     var upstream_open = true;
     while (true) {
@@ -846,21 +852,21 @@ fn relay(stop: c.fd_t, client: c.fd_t, upstream: c.fd_t, up: *Pipe, down: *Pipe,
         const read_upstream = upstream_open and down.hasSpace();
         const client_events = events(read_client, !down.isEmpty());
         const upstream_events = events(read_upstream, !up.isEmpty());
-        var polls = [_]c.pollfd{
-            .{ .fd = stop, .events = c.POLL.IN, .revents = 0 },
+        var polls = [_]sys.pollfd{
+            .{ .fd = stop, .events = sys.POLL.IN, .revents = 0 },
             // 待つものがない記述子を外さないと、切断の通知で空回りする。
-            .{ .fd = if (client_events != 0) client else -1, .events = client_events, .revents = 0 },
-            .{ .fd = if (upstream_events != 0) upstream else -1, .events = upstream_events, .revents = 0 },
+            .{ .fd = if (client_events != 0) client else sys.no_socket, .events = client_events, .revents = 0 },
+            .{ .fd = if (upstream_events != 0) upstream else sys.no_socket, .events = upstream_events, .revents = 0 },
         };
-        const ready = c.poll(&polls, polls.len, idle_timeout_ms);
-        if (ready < 0 and c.errno(ready) == .INTR) continue;
+        const ready = sys.poll(&polls, idle_timeout_ms);
+        if (ready < 0 and sys.lastError() == .interrupted) continue;
         if (ready <= 0 or polls[0].revents != 0) return .closed;
 
-        const readable = c.POLL.IN | c.POLL.HUP | c.POLL.ERR;
+        const readable = sys.POLL.IN | sys.POLL.HUP | sys.POLL.ERR;
         if (read_client and polls[1].revents & readable != 0) {
             if (request_left == 0) {
                 var byte: [1]u8 = undefined;
-                return if (c.recv(client, &byte, 1, c.MSG.PEEK) > 0) .next_request else .closed;
+                return if (sys.peek(client, &byte) > 0) .next_request else .closed;
             }
             request_left -= up.fill(client, request_left) orelse return .closed;
         }
@@ -871,46 +877,22 @@ fn relay(stop: c.fd_t, client: c.fd_t, upstream: c.fd_t, up: *Pipe, down: *Pipe,
 }
 
 fn events(read: bool, write: bool) i16 {
-    return (if (read) @as(i16, c.POLL.IN) else 0) | (if (write) @as(i16, c.POLL.OUT) else 0);
+    return (if (read) @as(i16, sys.POLL.IN) else 0) | (if (write) @as(i16, sys.POLL.OUT) else 0);
 }
 
 // 記述子
 
 /// `fd` が使えるまで待つ。停止の合図か時間切れなら false。
-fn wait(fd: c.fd_t, want: i16, stop: c.fd_t, timeout_ms: c_int) bool {
-    var polls = [_]c.pollfd{
-        .{ .fd = stop, .events = c.POLL.IN, .revents = 0 },
+fn wait(fd: sys.Socket, want: i16, stop: sys.Socket, timeout_ms: c_int) bool {
+    var polls = [_]sys.pollfd{
+        .{ .fd = stop, .events = sys.POLL.IN, .revents = 0 },
         .{ .fd = fd, .events = want, .revents = 0 },
     };
     while (true) {
-        const ready = c.poll(&polls, polls.len, timeout_ms);
-        if (ready < 0 and c.errno(ready) == .INTR) continue;
+        const ready = sys.poll(&polls, timeout_ms);
+        if (ready < 0 and sys.lastError() == .interrupted) continue;
         return ready > 0 and polls[0].revents == 0;
     }
-}
-
-fn wouldBlock(rc: isize) bool {
-    return switch (c.errno(rc)) {
-        .AGAIN, .INTR => true,
-        else => false,
-    };
-}
-
-/// 小さな TLS レコードをためずに送る。
-fn setNoDelay(fd: c.fd_t) void {
-    const on: c_int = 1;
-    _ = c.setsockopt(fd, c.IPPROTO.TCP, linux.TCP.NODELAY, &on, @sizeOf(c_int));
-}
-
-fn nowMs() i64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * std.time.ms_per_s + @divTrunc(@as(i64, ts.nsec), std.time.ns_per_ms);
-}
-
-fn pause(ms: isize) void {
-    const ts: c.timespec = .{ .sec = 0, .nsec = ms * std.time.ns_per_ms };
-    _ = c.nanosleep(&ts, null);
 }
 
 // テスト
@@ -958,7 +940,7 @@ test "要求の行き先と本文の長さを読む" {
 
 /// テスト用の上流。1 接続ごとに要求を 1 つ読み、決まった応答を返して閉じる。
 const TestUpstream = struct {
-    listener: c.fd_t,
+    listener: sys.Socket,
     port: u16,
     thread: std.Thread,
     connections: usize,
@@ -967,34 +949,30 @@ const TestUpstream = struct {
     received_len: usize = 0,
 
     fn start(u: *TestUpstream, connections: usize, keep_open: bool) !void {
-        var address: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-        const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
-        try testing.expect(c.bind(fd, @ptrCast(&address), len) == 0 and c.listen(fd, 8) == 0);
-        try testing.expect(c.getsockname(fd, @ptrCast(&address), &len) == 0);
-        u.* = .{ .listener = fd, .port = std.mem.bigToNative(u16, address.port), .thread = undefined, .connections = connections, .keep_open = keep_open };
+        const listener = try sys.listenLoopback(8, .blocking);
+        u.* = .{ .listener = listener.socket, .port = listener.port, .thread = undefined, .connections = connections, .keep_open = keep_open };
         if (connections > 0) u.thread = try .spawn(.{}, run, .{u});
     }
 
     fn run(u: *TestUpstream) void {
-        var open: [4]c.fd_t = undefined;
+        var open: [4]sys.Socket = undefined;
         for (0..u.connections) |i| {
-            const fd = c.accept(u.listener, null, null);
+            const fd = sys.accept(u.listener, .blocking);
             open[i] = fd;
             const from = u.received_len;
             while (std.mem.find(u8, u.received[from..u.received_len], "\r\n\r\n") == null) {
-                const n = c.recv(fd, u.received[u.received_len..].ptr, u.received.len - u.received_len, 0);
+                const n = sys.recv(fd, u.received[u.received_len..]);
                 if (n <= 0) break;
                 u.received_len += @intCast(n);
             }
             const text = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-            _ = c.send(fd, text, text.len, c.MSG.NOSIGNAL);
-            if (!u.keep_open) _ = c.close(fd);
+            _ = sys.send(fd, text);
+            if (!u.keep_open) sys.close(fd);
         }
         if (u.keep_open) for (open[0..u.connections]) |fd| {
             var byte: [1]u8 = undefined;
-            _ = c.recv(fd, &byte, 1, 0);
-            _ = c.close(fd);
+            _ = sys.recv(fd, &byte);
+            sys.close(fd);
         };
     }
 
@@ -1005,39 +983,38 @@ const TestUpstream = struct {
 
     fn deinit(u: *TestUpstream) void {
         u.join();
-        _ = c.close(u.listener);
+        sys.close(u.listener);
     }
 
     /// 誰も接続していないこと。
     fn untouched(u: *const TestUpstream) bool {
-        var polls = [_]c.pollfd{.{ .fd = u.listener, .events = c.POLL.IN, .revents = 0 }};
-        return c.poll(&polls, 1, 50) == 0;
+        var polls = [_]sys.pollfd{.{ .fd = u.listener, .events = sys.POLL.IN, .revents = 0 }};
+        return sys.poll(&polls, 50) == 0;
     }
 };
 
 const TestClient = struct {
-    fd: c.fd_t,
+    fd: sys.Socket,
     buf: [4096]u8 = undefined,
 
     fn connect(port: u16) !TestClient {
-        const address: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-        const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
-        const limit: c.timeval = .{ .sec = 5, .usec = 0 };
-        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &limit, @sizeOf(c.timeval));
-        try testing.expect(c.connect(fd, @ptrCast(&address), @sizeOf(c.sockaddr.in)) == 0);
+        const address = sys.loopback(port);
+        const fd = sys.openSocket(sys.AF.INET, sys.STREAM, 0, .blocking);
+        sys.setReceiveTimeout(fd, 5_000);
+        try testing.expect(sys.connect(fd, @ptrCast(&address), @sizeOf(sys.sockaddr.in)) == 0);
         return .{ .fd = fd };
     }
 
     fn close(t: *TestClient) void {
-        _ = c.close(t.fd);
+        sys.close(t.fd);
     }
 
     /// `end` で終わるまで読む。
     fn ask(t: *TestClient, request: []const u8, end: []const u8) ![]const u8 {
-        try testing.expectEqual(@as(isize, @intCast(request.len)), c.send(t.fd, request.ptr, request.len, c.MSG.NOSIGNAL));
+        try testing.expectEqual(@as(isize, @intCast(request.len)), sys.send(t.fd, request));
         var len: usize = 0;
         while (!std.mem.endsWith(u8, t.buf[0..len], end)) {
-            const n = c.recv(t.fd, t.buf[len..].ptr, t.buf.len - len, 0);
+            const n = sys.recv(t.fd, t.buf[len..]);
             if (n <= 0) return error.ConnectionClosed;
             len += @intCast(n);
         }
@@ -1135,9 +1112,9 @@ test "中継の途中でも、すぐに止まって後始末する" {
     var buf: [64]u8 = undefined;
     _ = try client.ask(try std.mem.print(&buf, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\n\r\n", .{upstream.port}), "\r\n\r\n");
     _ = try client.ask("x\r\n\r\n", "ok");
-    const started = nowMs();
+    const started = sys.monotonicMs();
     proxy.deinit();
-    try testing.expect(nowMs() - started < 150);
+    try testing.expect(sys.monotonicMs() - started < 150);
     upstream.deinit();
 }
 
@@ -1152,7 +1129,7 @@ test "名前解決をせずに内部のホストを見分ける" {
 
 /// 決まったやり取りをする上流プロキシ。届いたバイトが違えば、そこで接続を閉じる。
 const TestScript = struct {
-    listener: c.fd_t,
+    listener: sys.Socket,
     port: u16,
     steps: []const Step,
     thread: std.Thread,
@@ -1162,41 +1139,35 @@ const TestScript = struct {
     const Step = struct { expect: []const u8, send: []const u8 };
 
     fn start(t: *TestScript, steps: []const Step) !void {
-        var address: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-        const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
-        const limit: c.timeval = .{ .sec = 5, .usec = 0 };
-        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, &limit, @sizeOf(c.timeval));
-        try testing.expect(c.bind(fd, @ptrCast(&address), len) == 0 and c.listen(fd, 8) == 0);
-        try testing.expect(c.getsockname(fd, @ptrCast(&address), &len) == 0);
-        t.* = .{ .listener = fd, .port = std.mem.bigToNative(u16, address.port), .steps = steps, .thread = undefined };
+        const listener = try sys.listenLoopback(8, .blocking);
+        t.* = .{ .listener = listener.socket, .port = listener.port, .steps = steps, .thread = undefined };
         t.thread = try .spawn(.{}, run, .{t});
     }
 
     fn run(t: *TestScript) void {
-        const fd = c.accept(t.listener, null, null);
-        if (fd < 0) return;
-        defer _ = c.close(fd);
+        const fd = sys.acceptWithin(t.listener, 5_000);
+        if (fd == sys.no_socket) return;
+        defer sys.close(fd);
         var buf: [1024]u8 = undefined;
         for (t.steps) |step| {
             var len: usize = 0;
             while (len < step.expect.len) {
-                const n = c.recv(fd, buf[len..].ptr, step.expect.len - len, 0);
+                const n = sys.recv(fd, buf[len..step.expect.len]);
                 if (n <= 0) return;
                 len += @intCast(n);
             }
             if (!std.mem.eql(u8, step.expect, buf[0..len])) return;
             t.matched += 1;
-            _ = c.send(fd, step.send.ptr, step.send.len, c.MSG.NOSIGNAL);
+            _ = sys.send(fd, step.send);
         }
         // 読み残したまま閉じると RST になり、送った返事が相手に届く前に消えることがある。
-        _ = c.shutdown(fd, c.SHUT.WR);
-        while (c.recv(fd, &buf, buf.len, 0) > 0) {}
+        sys.shutdownSend(fd);
+        while (sys.recv(fd, &buf) > 0) {}
     }
 
     fn finish(t: *TestScript) usize {
         t.thread.join();
-        _ = c.close(t.listener);
+        sys.close(t.listener);
         return t.matched;
     }
 };
@@ -1311,9 +1282,9 @@ fn failureThrough(comptime scheme: []const u8, request: []const u8, answer: ?[]c
     defer proxy.deinit();
     var client: TestClient = try .connect(proxy.port);
     defer client.close();
-    const started = nowMs();
+    const started = sys.monotonicMs();
     try testing.expectEqualStrings(bad_gateway, try client.ask(request, "\r\n\r\n"));
-    try testing.expect(nowMs() - started < 1_000);
+    try testing.expect(sys.monotonicMs() - started < 1_000);
     const failed = proxy.upstreamFailed();
     const failure = proxy.takeUpstreamFailure();
     try testing.expectEqual(failed, failure != null);
@@ -1368,11 +1339,11 @@ test "上流プロキシの返事を待っていても、すぐに止まる" {
     var client: TestClient = try .connect(proxy.port);
     defer client.close();
     const request = "CONNECT site.invalid:443 HTTP/1.1\r\n\r\n";
-    _ = c.send(client.fd, request, request.len, c.MSG.NOSIGNAL);
+    _ = sys.send(client.fd, request);
     try testing.expect(!upstream.untouched());
-    const started = nowMs();
+    const started = sys.monotonicMs();
     proxy.deinit();
-    try testing.expect(nowMs() - started < 150);
+    try testing.expect(sys.monotonicMs() - started < 150);
 }
 
 test "上流プロキシがなければ `start` と同じく検査し、使えない URL は断る" {

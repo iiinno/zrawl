@@ -4,6 +4,7 @@
 const std = @import("std");
 const hostOf = @import("url.zig").hostOf;
 const isWithin = @import("url.zig").isWithin;
+const sys = @import("sys.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -308,17 +309,23 @@ pub fn freeSecret(gpa: Allocator, secret: []u8) void {
     gpa.free(secret);
 }
 
+/// シンボリックリンクをたどらずに開く。
+fn openPlain(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
+    if (comptime sys.os == .windows) return dir.openFile(io, path, .{ .follow_symlinks = false });
+    // NONBLOCK がないと、相手のいない FIFO を開いたところで止まる。
+    const fd = try std.posix.openat(dir.handle, path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
 /// 期限切れの Cookie を除いて読む。1 つでも読めない Cookie があれば、全体を失敗にする。
 pub fn loadCookies(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, now: i64) LoadError!State {
-    // NONBLOCK がないと、相手のいない FIFO を開いたところで止まる。
-    const fd = std.posix.openat(dir.handle, path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0) catch |err| return switch (err) {
+    const file = openPlain(io, dir, path) catch |err| return switch (err) {
         error.FileNotFound => error.FileNotFound,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
         error.SymLinkLoop => error.SymlinkRefused,
-        error.NoDevice => error.NotRegularFile,
+        error.NoDevice, error.IsDir => error.NotRegularFile,
         else => error.ReadFailed,
     };
-    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
     const stat = file.stat(io) catch return error.ReadFailed;
     if (stat.kind != .file) return error.NotRegularFile;
@@ -383,7 +390,7 @@ pub fn saveCookies(state: State, gpa: Allocator, io: Io, dir: Io.Dir, path: []co
     var suffix: [8]u8 = undefined;
     io.random(&suffix);
     const tmp_path = try std.fmt.allocPrint(arena, "{s}.{x}.tmp", .{ path, &suffix });
-    const private: Io.File.Permissions = .fromMode(0o600);
+    const private = sys.private_file;
     // `exclusive` は O_EXCL なので、先に置かれたリンクやファイルには書かない。
     const file = dir.createFile(io, tmp_path, .{ .exclusive = true, .permissions = private }) catch |err| return saveError(err);
     errdefer dir.deleteFile(io, tmp_path) catch {};
@@ -522,6 +529,7 @@ test "Playwright のファイルを読み、同じ内容を書き戻す" {
 }
 
 test "0600 の新しいファイルに置き換え、一時ファイルを残さない" {
+    if (comptime sys.os == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.json", .data = "old", .flags = .{ .permissions = .fromMode(0o644) } });
@@ -544,6 +552,7 @@ test "0600 の新しいファイルに置き換え、一時ファイルを残さ
 }
 
 test "リンク、通常ファイルでないもの、大きすぎるファイルは読まない" {
+    if (comptime sys.os != .linux) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
