@@ -33,6 +33,8 @@ pub const SourceKind = enum {
     jma_amedas,
     jma_forecast,
     nhk_top,
+    egov_law,
+    npm_package,
 };
 
 /// 応答の読み方。同じサイトでも API ごとに形が違う。
@@ -64,6 +66,12 @@ pub const Format = enum {
     jma_overview,
     nhk_settings,
     nhk_news,
+    egov_law,
+    npm_manifest,
+    /// JSON ではなく、パッケージの中の README.md そのもの。
+    npm_readme,
+    /// 全部の版が入った JSON。README だけを読む。
+    npm_document,
 };
 
 pub const Endpoint = struct {
@@ -144,7 +152,7 @@ pub fn route(arena: Allocator, url: []const u8) Allocator.Error!Route {
 // ---------------------------------------------------------------------------
 // URL
 
-const Site = enum { youtube, youtu_be, x, bluesky, reddit, redd_it, jma, nhk };
+const Site = enum { youtube, youtu_be, x, bluesky, reddit, redd_it, jma, nhk, egov, npm };
 
 const Address = struct {
     host: []const u8,
@@ -163,7 +171,8 @@ const Address = struct {
         .{ "bsky.app", .bluesky },      .{ "reddit.com", .reddit },
         .{ "old.reddit.com", .reddit }, .{ "new.reddit.com", .reddit },
         .{ "redd.it", .redd_it },       .{ "jma.go.jp", .jma },
-        .{ "nhk.or.jp", .nhk },
+        .{ "nhk.or.jp", .nhk },         .{ "npmjs.com", .npm },
+        .{ "laws.e-gov.go.jp", .egov }, .{ "elaws.e-gov.go.jp", .egov },
     };
 
     fn parse(url: []const u8) ?Address {
@@ -220,6 +229,10 @@ const Target = union(SourceKind) {
     /// 府県予報区の番号。全国なら null。
     jma_forecast: ?[]const u8,
     nhk_top,
+    /// 法令 ID。改正の時点を指した URL なら `revision` もある。
+    egov_law: struct { id: []const u8, revision: ?[]const u8 },
+    /// `version` は、URL になければ `latest`。
+    npm_package: struct { name: []const u8, version: []const u8 },
 
     fn parse(url: []const u8) Target {
         const address = Address.parse(url) orelse return .none;
@@ -234,7 +247,51 @@ const Target = union(SourceKind) {
             .redd_it => if (segments.len == 1 and isId(segments[0], max_reddit_id)) .{ .reddit_post = .{ .id = segments[0], .comment = null, .query = "" } } else .none,
             .jma => jma(segments, address.fragment),
             .nhk => if (segments.len == 0) .nhk_top else .none,
+            .egov => egovLaw(segments, address.query),
+            .npm => npmPackage(segments, address.query),
         };
+    }
+
+    /// `/law/<法令 ID>`、`/law/<法令 ID>/<改正>`、`/document?lawid=<法令 ID>`。
+    fn egovLaw(segments: []const []const u8, query: []const u8) Target {
+        if (segments.len == 1 and std.mem.eql(u8, segments[0], "document")) {
+            var params = std.mem.tokenizeScalar(u8, query, '&');
+            while (params.next()) |param| if (std.mem.cutPrefix(u8, param, "lawid=")) |id| {
+                const law, const revision = std.mem.cutScalar(u8, id, '_') orelse .{ id, null };
+                return lawId(law, revision);
+            };
+            return .none;
+        }
+        if (segments.len < 2 or segments.len > 3 or !std.mem.eql(u8, segments[0], "law")) return .none;
+        return lawId(segments[1], if (segments.len == 3) segments[2] else null);
+    }
+
+    fn lawId(id: []const u8, revision: ?[]const u8) Target {
+        if (id.len != 15 or !isId(id, 15)) return .none;
+        if (revision) |r| if (!isId(r, 40)) return .none;
+        return .{ .egov_law = .{ .id = id, .revision = revision } };
+    }
+
+    /// `/package/<名前>`、`/package/@<組織>/<名前>`、その後ろの `/v/<版>`。ほかのタブは別の中身なので扱わない。
+    fn npmPackage(segments: []const []const u8, query: []const u8) Target {
+        if (segments.len < 2 or !std.mem.eql(u8, segments[0], "package")) return .none;
+        if (std.mem.find(u8, query, "activeTab=") != null and std.mem.find(u8, query, "activeTab=readme") == null) return .none;
+        const is_scoped = segments[1][0] == '@';
+        const end: usize = if (is_scoped) 3 else 2;
+        if (segments.len < end) return .none;
+        for (segments[1..], 1..) |part, i| {
+            const text = if (i == 1 and is_scoped) part[1..] else part;
+            if (text.len == 0 or text.len > 214 or isOneOf(text, &.{ ".", ".." })) return .none;
+            for (text) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._~+", c) == null) return .none;
+        }
+        const version = switch (segments.len - end) {
+            0 => "latest",
+            2 => if (std.mem.eql(u8, segments[end], "v")) segments[end + 1] else return .none,
+            else => return .none,
+        };
+        const start = segments[1].ptr;
+        const last = segments[end - 1];
+        return .{ .npm_package = .{ .name = start[0 .. @intFromPtr(last.ptr) - @intFromPtr(start) + last.len], .version = version } };
     }
 
     fn youtube(segments: []const []const u8, query: []const u8) Target {
@@ -440,6 +497,10 @@ const Target = union(SourceKind) {
                 try out.append(arena, .{ .format = .nhk_settings, .url = "https://www.nhk.or.jp/assets/settings/noltopv2.json" });
                 try out.append(arena, .{ .format = .nhk_news, .url = "https://api.nhk.jp/r8/l/newsarticle/pl/news-nwa-main-nationwide.json?size=7" });
             },
+            .egov_law => |law| try out.append(arena, .{ .format = .egov_law, .url = try std.fmt.allocPrint(arena, "https://laws.e-gov.go.jp/api/2/law_data/{s}{s}{s}", .{
+                law.id, if (law.revision != null) "_" else "", law.revision orelse "",
+            }) }),
+            .npm_package => |p| try out.append(arena, .{ .format = .npm_manifest, .url = try std.fmt.allocPrint(arena, "https://registry.npmjs.org/{s}/{s}", .{ p.name, p.version }) }),
         }
         return out;
     }
@@ -564,6 +625,7 @@ pub const Job = struct {
     /// Stack Exchange の回答。
     answers: []const Value = &.{},
     overview: Value = .null,
+    readme: []const u8 = "",
     nhk: Nhk = .{},
     video: Video = .{},
     /// `requests` が渡した要求のうち、応答をまだ受け取っていない数。
@@ -621,7 +683,7 @@ pub const Job = struct {
         if (self.isContinuation(endpoint.format)) switch (step) {
             .missing, .gone, .absent, .failed => {
                 self.stop = if (response != null and response.?.status == 429) .rate_limited else .refused;
-                step = self.proceed();
+                step = if (endpoint.format == .npm_readme) .part else self.proceed();
             },
             .done, .follow, .part => {},
         };
@@ -659,7 +721,7 @@ pub const Job = struct {
     /// 本文になるものはもう取れていて、足りない分を取っている要求か。
     fn isContinuation(self: *const Job, format: Format) bool {
         return switch (format) {
-            .x_conversation, .reddit_branch, .reddit_more, .stackexchange_answers => true,
+            .x_conversation, .reddit_branch, .reddit_more, .stackexchange_answers, .npm_readme, .npm_document => true,
             .x_profile, .x_user => self.x.posts.count() > 0,
             .reddit_listing => self.target == .reddit_user and self.redditHasNoPosts(),
             else => false,
@@ -720,6 +782,7 @@ pub const Job = struct {
                 for (answers) |answer| try writeAnswer(&doc, answer, q.host);
                 try self.cover(&doc, "回答", answers.len, reported);
             },
+            .npm_package => try writePackage(&doc, self.held, self.readme),
             else => return null,
         }
         return doc;
@@ -775,6 +838,10 @@ pub const Job = struct {
 
         // JSON を頼んで HTML が返るのは、エラーの画面かログイン画面のとき。中身が何に見えても読まない。
         if (isHtml(response.content_type)) return .{ .failed = .blocked };
+        if (endpoint.format == .npm_readme) {
+            self.readme = try arena.dupe(u8, std.mem.trim(u8, body, " \t\r\n"));
+            return if (self.readme.len > 0) self.proceed() else .part;
+        }
 
         const json = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -884,7 +951,24 @@ pub const Job = struct {
             .jma_map => try writeAmedas(&doc, json, endpoint.url),
             .nhk_settings => return if (try self.nhk.addSettings(arena, json)) .part else mismatch(body),
             .nhk_news => return if (try self.nhk.addNews(arena, json)) .part else mismatch(body),
-            .jma_latest_time, .youtube_html, .youtube_captions => unreachable,
+            .egov_law => try writeLaw(&doc, json, self.target.egov_law.revision != null),
+            .npm_manifest => {
+                const name = string(json, "name");
+                const version = string(json, "version");
+                if (name.len == 0 or version.len == 0) return mismatch(body);
+                self.held = json;
+                _ = try self.then(.{ .format = .npm_readme, .url = try std.fmt.allocPrint(arena, "https://unpkg.com/{s}@{s}/README.md", .{ name, version }) });
+                // README.md という名前でなければ、登録簿が持っているものを読む。最新の版のものしかない。
+                if (std.mem.eql(u8, self.target.npm_package.version, "latest"))
+                    try self.queue.append(arena, .{ .format = .npm_document, .url = try std.fmt.allocPrint(arena, "https://registry.npmjs.org/{s}", .{name}) });
+                return .part;
+            },
+            .npm_document => {
+                const readme = string(json, "readme");
+                if (!std.mem.startsWith(u8, readme, "ERROR: No README")) self.readme = readme;
+                return self.proceed();
+            },
+            .jma_latest_time, .youtube_html, .youtube_captions, .npm_readme => unreachable,
         };
         return switch (reason) {
             .none => .{ .done = try doc.finish(gpa) },
@@ -3141,6 +3225,231 @@ const Nhk = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// e-Gov 法令検索。本文は、法令標準 XML を `tag`、`attr`、`children` の JSON にしたもの。
+
+fn writeLaw(doc: *Doc, json: Value, is_revision: bool) Allocator.Error!FailKind {
+    const text = field(json, "law_full_text") orelse return .empty;
+    const revision = field(json, "revision_info") orelse return .empty;
+    doc.title = string(revision, "law_title");
+    if (doc.title.len == 0) return .empty;
+    try doc.heading(1, doc.title);
+    try doc.item("法令番号", string(field(json, "law_info") orelse .null, "law_num"));
+    try doc.item("改正", string(revision, "amendment_law_num"));
+    try doc.item("施行日", string(revision, "amendment_enforcement_date"));
+    const status = string(revision, "current_revision_status");
+    if (is_revision or !std.mem.eql(u8, status, "CurrentEnforced")) try doc.item("版", if (std.mem.eql(u8, status, "CurrentEnforced")) "現行" else if (std.mem.eql(u8, status, "UnEnforced")) "未施行" else "現行ではない版");
+    const repealed = string(revision, "repeal_date");
+    try doc.item("廃止", repealed);
+    const before = doc.out.items.len;
+    try writeLawNode(doc, text, 2, 0);
+    return if (doc.out.items.len == before) .empty else .none;
+}
+
+const LawTag = enum {
+    Part,
+    Chapter,
+    Section,
+    Subsection,
+    Division,
+    SupplProvision,
+    Article,
+    Paragraph,
+    Item,
+    Subitem1,
+    Subitem2,
+    Subitem3,
+    Subitem4,
+    Subitem5,
+    Subitem6,
+    Subitem7,
+    Subitem8,
+    Subitem9,
+    Subitem10,
+    Table,
+    /// 見出しと同じものなので載せない。
+    TOC,
+    LawNum,
+    LawTitle,
+    /// 親が書く。
+    PartTitle,
+    ChapterTitle,
+    SectionTitle,
+    SubsectionTitle,
+    DivisionTitle,
+    SupplProvisionLabel,
+    ArticleCaption,
+    ArticleTitle,
+    ParagraphNum,
+    ItemTitle,
+
+    fn of(node: Value) ?LawTag {
+        return std.meta.stringToEnum(LawTag, string(node, "tag"));
+    }
+};
+
+fn lawChild(node: Value, tag: []const u8) Value {
+    for (list(node, "children")) |child| if (std.mem.eql(u8, string(child, "tag"), tag)) return child;
+    return .null;
+}
+
+/// `level` は次の見出しの深さ、`depth` は号の入れ子の深さ。
+fn writeLawNode(doc: *Doc, node: Value, level: usize, depth: usize) Allocator.Error!void {
+    const arena = doc.arena;
+    const tag = LawTag.of(node) orelse {
+        const name = string(node, "tag");
+        // 中に条や項や表を持つ入れ物と、文だけのものがある。
+        const is_container = for (list(node, "children")) |child| {
+            if (child != .object) break false;
+        } else !std.mem.endsWith(u8, name, "Sentence") and !std.mem.eql(u8, name, "Column");
+        if (is_container) {
+            for (list(node, "children")) |child| try writeLawNode(doc, child, level, depth);
+            return;
+        }
+        const text = try lawText(arena, node);
+        if (text.len == 0) return;
+        // 別表、別記、様式の題。
+        if (std.mem.startsWith(u8, name, "Appdx") or std.mem.startsWith(u8, name, "SupplProvisionAppdx")) return lawHeading(doc, 2, text);
+        return doc.paragraph(text);
+    };
+    switch (tag) {
+        .TOC, .LawNum, .LawTitle, .PartTitle, .ChapterTitle, .SectionTitle, .SubsectionTitle, .DivisionTitle, .SupplProvisionLabel, .ArticleCaption, .ArticleTitle, .ParagraphNum, .ItemTitle => return,
+        .Part, .Chapter, .Section, .Subsection, .Division => {
+            const title = try lawText(arena, lawChild(node, try std.fmt.allocPrint(arena, "{t}Title", .{tag})));
+            try lawHeading(doc, level, title);
+            for (list(node, "children")) |child| try writeLawNode(doc, child, @min(level + 1, 6), 0);
+        },
+        .SupplProvision => {
+            const amended = string(field(node, "attr") orelse .null, "AmendLawNum");
+            try lawHeading(doc, 2, if (amended.len > 0) try std.fmt.allocPrint(arena, "附則({s})", .{amended}) else "附則");
+            for (list(node, "children")) |child| try writeLawNode(doc, child, 3, 0);
+        },
+        .Article => {
+            try lawHeading(doc, level, try std.fmt.allocPrint(arena, "{s}{s}", .{ try lawText(arena, lawChild(node, "ArticleTitle")), try lawText(arena, lawChild(node, "ArticleCaption")) }));
+            for (list(node, "children")) |child| try writeLawNode(doc, child, @min(level + 1, 6), 0);
+        },
+        .Paragraph => {
+            if (lawChild(node, "ParagraphCaption") != .null) try doc.paragraph(try lawText(arena, lawChild(node, "ParagraphCaption")));
+            const number_text = try lawText(arena, lawChild(node, "ParagraphNum"));
+            const text = try lawText(arena, lawChild(node, "ParagraphSentence"));
+            try doc.paragraph(try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ number_text, if (number_text.len > 0 and text.len > 0) "　" else "", text }));
+            for (list(node, "children")) |child| {
+                const name = string(child, "tag");
+                if (std.mem.eql(u8, name, "ParagraphCaption") or std.mem.eql(u8, name, "ParagraphSentence")) continue;
+                try writeLawNode(doc, child, level, 0);
+            }
+        },
+        .Item, .Subitem1, .Subitem2, .Subitem3, .Subitem4, .Subitem5, .Subitem6, .Subitem7, .Subitem8, .Subitem9, .Subitem10 => {
+            const title_tag = try std.fmt.allocPrint(arena, "{t}Title", .{tag});
+            const sentence_tag = try std.fmt.allocPrint(arena, "{t}Sentence", .{tag});
+            const mark = try lawText(arena, lawChild(node, title_tag));
+            const text = try lawText(arena, lawChild(node, sentence_tag));
+            if (std.mem.endsWith(u8, doc.out.items, "\n") and depth == 0 and !lawInList(doc.out.items)) try doc.print("\n", .{});
+            try doc.out.appendNTimes(arena, ' ', depth * 2);
+            try doc.print("- {s}{s}{s}\n", .{ mark, if (mark.len > 0 and text.len > 0) "　" else "", text });
+            for (list(node, "children")) |child| {
+                const name = string(child, "tag");
+                if (std.mem.eql(u8, name, title_tag) or std.mem.eql(u8, name, sentence_tag)) continue;
+                try writeLawNode(doc, child, level, depth + 1);
+            }
+        },
+        .Table => try writeLawTable(doc, node),
+    }
+}
+
+/// 直前の行が箇条書きか。
+fn lawInList(text: []const u8) bool {
+    const body = std.mem.trimEnd(u8, text, "\n");
+    if (text.len != body.len + 1) return false;
+    const line = body[if (std.mem.findScalarLast(u8, body, '\n')) |i| i + 1 else 0..];
+    return std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "- ");
+}
+
+fn lawHeading(doc: *Doc, level: usize, text: []const u8) Allocator.Error!void {
+    if (text.len == 0) return;
+    try doc.print("\n{s} {s}\n", .{ "######"[0..level], text });
+    doc.headings += 1;
+}
+
+fn writeLawTable(doc: *Doc, table: Value) Allocator.Error!void {
+    const arena = doc.arena;
+    var is_first = true;
+    for (list(table, "children")) |row| {
+        const cells = list(row, "children");
+        if (cells.len == 0) continue;
+        try doc.print("{s}|", .{if (is_first) "\n" else ""});
+        var width: usize = 0;
+        for (cells) |cell| {
+            try doc.print(" {s} |", .{try std.mem.replaceOwned(u8, arena, try lawText(arena, cell), "|", "\\|")});
+            width += 1;
+            const span = @min(int(field(cell, "attr") orelse .null, "colspan") orelse 1, 100);
+            var extra: i64 = 1;
+            while (extra < span) : (extra += 1) {
+                try doc.print("  |", .{});
+                width += 1;
+            }
+        }
+        try doc.print("\n", .{});
+        if (is_first) {
+            try doc.print("|", .{});
+            for (0..width) |_| try doc.print(" --- |", .{});
+            try doc.print("\n", .{});
+        }
+        is_first = false;
+    }
+}
+
+/// 中の文をつないだ 1 行。欄と号の間だけを空ける。ルビの読みは除く。
+fn lawText(arena: Allocator, node: Value) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try addLawText(arena, &out, node);
+    return std.mem.trim(u8, out.items, " \n");
+}
+
+fn addLawText(arena: Allocator, out: *std.ArrayList(u8), node: Value) Allocator.Error!void {
+    if (node == .string) {
+        for (node.string) |c| try out.append(arena, if (c == '\n' or c == '\r') ' ' else c);
+        return;
+    }
+    const tag = string(node, "tag");
+    if (std.mem.eql(u8, tag, "Rt")) return;
+    if (std.mem.eql(u8, tag, "Fig")) return out.appendSlice(arena, "(図)");
+    // 文字と、文と、文の中の飾りは続けて書く。
+    const is_inline = for ([_][]const u8{ "Sentence", "Ruby", "Sup", "Sub", "Line", "QuoteStruct", "ArithFormula" }) |name| {
+        if (std.mem.eql(u8, tag, name)) break true;
+    } else false;
+    if (!is_inline and out.items.len > 0 and out.items[out.items.len - 1] != ' ') try out.append(arena, ' ');
+    for (list(node, "children")) |child| try addLawText(arena, out, child);
+}
+
+// ---------------------------------------------------------------------------
+// npm
+
+fn writePackage(doc: *Doc, manifest: Value, readme: []const u8) Allocator.Error!void {
+    const arena = doc.arena;
+    const name = string(manifest, "name");
+    doc.title = name;
+    try doc.heading(1, name);
+    try doc.item("説明", try oneLine(arena, string(manifest, "description"), 1000));
+    try doc.item("版", string(manifest, "version"));
+    try doc.item("非推奨", try oneLine(arena, string(manifest, "deprecated"), 1000));
+    try doc.item("ライセンス", string(manifest, "license"));
+    try doc.item("ホームページ", string(manifest, "homepage"));
+    const repository = field(manifest, "repository") orelse .null;
+    const source = if (repository == .string) repository.string else string(repository, "url");
+    try doc.item("リポジトリ", std.mem.cutPrefix(u8, source, "git+") orelse source);
+    for ([_][2][]const u8{ .{ "動作環境", "engines" }, .{ "依存", "dependencies" }, .{ "利用側に要る依存", "peerDependencies" } }) |entry| {
+        const table = field(manifest, entry[1]) orelse continue;
+        if (table != .object) continue;
+        var out: std.ArrayList(u8) = .empty;
+        var it = table.object.iterator();
+        while (it.next()) |pair| if (pair.value_ptr.* == .string)
+            try out.print(arena, "{s}{s} {s}", .{ if (out.items.len > 0) ", " else "", pair.key_ptr.*, pair.value_ptr.string });
+        try doc.item(entry[0], out.items);
+    }
+    try doc.paragraph(if (readme.len > 0) readme else "(README は載っていないか、取得できませんでした)");
+}
+
 // テスト。応答は実物から要る項目だけを残したもの。
 
 const testing = std.testing;
@@ -3218,6 +3527,100 @@ test "URL から取得元と候補を決める" {
     });
 }
 
+test "法令とパッケージの URL" {
+    const law = "https://laws.e-gov.go.jp/api/2/law_data/415AC0000000057";
+    for ([_][]const u8{ "https://laws.e-gov.go.jp/law/415AC0000000057#Mp-At_1", "https://elaws.e-gov.go.jp/document?lawid=415AC0000000057" }) |url|
+        try expectRoute(url, .egov_law, &.{law});
+    for ([_][]const u8{ "https://laws.e-gov.go.jp/law/415AC0000000057/20260401_505AC0000000047", "https://laws.e-gov.go.jp/document?lawid=415AC0000000057_20260401_505AC0000000047" }) |url|
+        try expectRoute(url, .egov_law, &.{law ++ "_20260401_505AC0000000047"});
+    for ([_][2][]const u8{
+        .{ "https://www.npmjs.com/package/express", "express/latest" },
+        .{ "https://www.npmjs.com/package/@types/node?activeTab=readme", "@types/node/latest" },
+        .{ "https://npmjs.com/package/@types/node/v/20.1.0", "@types/node/20.1.0" },
+    }) |case| {
+        const url = try std.mem.concat(testing.allocator, u8, &.{ "https://registry.npmjs.org/", case[1] });
+        defer testing.allocator.free(url);
+        try expectRoute(case[0], .npm_package, &.{url});
+    }
+}
+
+test "法令は、章・条・項・号・表・附則の形を残して読む" {
+    const url = "https://laws.e-gov.go.jp/law/415AC0000000057";
+    try expectPlay(url, &.{.{ 200,
+        \\{"law_info":{"law_num":"平成十五年法律第五十七号"},"revision_info":{"law_title":"見本法","amendment_law_num":"令和五年法律第四十七号","amendment_enforcement_date":"2026-04-01","repeal_date":null,"current_revision_status":"CurrentEnforced"},"law_full_text":{"tag":"Law","attr":{},"children":[
+        \\{"tag":"LawNum","attr":{},"children":["平成十五年法律第五十七号"]},{"tag":"LawBody","attr":{},"children":[{"tag":"LawTitle","attr":{},"children":["見本法"]},
+        \\{"tag":"TOC","attr":{},"children":[{"tag":"TOCLabel","attr":{},"children":["目次"]}]},
+        \\{"tag":"MainProvision","attr":{},"children":[{"tag":"Chapter","attr":{"Num":"1"},"children":[{"tag":"ChapterTitle","attr":{},"children":["第一章　総則"]},
+        \\{"tag":"Article","attr":{"Num":"1"},"children":[{"tag":"ArticleCaption","attr":{},"children":["（定義）"]},{"tag":"ArticleTitle","attr":{},"children":["第一条"]},
+        \\{"tag":"Paragraph","attr":{"Num":"1"},"children":[{"tag":"ParagraphNum","attr":{},"children":[]},{"tag":"ParagraphSentence","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["次の失",{"tag":"Ruby","attr":{},"children":["踪",{"tag":"Rt","attr":{},"children":["そう"]}]},"をいう。"]},{"tag":"Sentence","attr":{},"children":["ただし、除く。"]}]},
+        \\{"tag":"Item","attr":{},"children":[{"tag":"ItemTitle","attr":{},"children":["一"]},{"tag":"ItemSentence","attr":{},"children":[{"tag":"Column","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["土地"]}]},{"tag":"Column","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["五年"]}]}]},
+        \\{"tag":"Subitem1","attr":{},"children":[{"tag":"Subitem1Title","attr":{},"children":["イ"]},{"tag":"Subitem1Sentence","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["山林"]}]}]}]},
+        \\{"tag":"Item","attr":{},"children":[{"tag":"ItemTitle","attr":{},"children":["二"]},{"tag":"ItemSentence","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["建物"]}]}]}]},
+        \\{"tag":"Paragraph","attr":{"Num":"2"},"children":[{"tag":"ParagraphNum","attr":{},"children":["２"]},{"tag":"ParagraphSentence","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["前項の表"]}]},
+        \\{"tag":"TableStruct","attr":{},"children":[{"tag":"Table","attr":{},"children":[{"tag":"TableRow","attr":{},"children":[{"tag":"TableColumn","attr":{"colspan":"2"},"children":[{"tag":"Sentence","attr":{},"children":["甲"]}]}]},{"tag":"TableRow","attr":{},"children":[{"tag":"TableColumn","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["乙"]}]},{"tag":"TableColumn","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["丙"]}]}]}]}]}]}]}]}]},
+        \\{"tag":"SupplProvision","attr":{"AmendLawNum":"令和五年法律第一号"},"children":[{"tag":"SupplProvisionLabel","attr":{},"children":["附　則"]},{"tag":"Paragraph","attr":{},"children":[{"tag":"ParagraphNum","attr":{},"children":[]},{"tag":"ParagraphSentence","attr":{},"children":[{"tag":"Sentence","attr":{},"children":["公布の日から施行する。"]}]}]}]},
+        \\{"tag":"AppdxTable","attr":{},"children":[{"tag":"AppdxTableTitle","attr":{},"children":["別表第一"]}]}]}]}}
+    }}, "見本法",
+        \\# 見本法
+        \\
+        \\- 法令番号: 平成十五年法律第五十七号
+        \\- 改正: 令和五年法律第四十七号
+        \\- 施行日: 2026-04-01
+        \\
+        \\## 第一章　総則
+        \\
+        \\### 第一条（定義）
+        \\
+        \\次の失踪をいう。ただし、除く。
+        \\
+        \\- 一　土地 五年
+        \\  - イ　山林
+        \\- 二　建物
+        \\
+        \\２　前項の表
+        \\
+        \\| 甲 |  |
+        \\| --- | --- |
+        \\| 乙 | 丙 |
+        \\
+        \\## 附則(令和五年法律第一号)
+        \\
+        \\公布の日から施行する。
+        \\
+        \\## 別表第一
+        \\
+    );
+    // 本文のない応答と、無い法令を、成功にしない。
+    try expectFailure(url, &.{.{ 200, "{\"law_info\":{},\"revision_info\":{\"law_title\":\"見本法\"},\"law_full_text\":{\"tag\":\"Law\",\"children\":[]}}" }}, .empty);
+    try expectFailure(url, &.{.{ 404, "{\"code\":\"404004\",\"message\":\"存在しません。\"}" }}, .http_error);
+}
+
+test "npm のパッケージは、版の情報と README を合わせて読む" {
+    const url = "https://www.npmjs.com/package/express";
+    const manifest =
+        \\{"name":"express","version":"5.3.0","description":"Fast web framework","license":"MIT","deprecated":"使わないでください","repository":{"type":"git","url":"git+https://github.com/expressjs/express.git"},"engines":{"node":">= 18"},"dependencies":{"qs":"^6.16.0","etag":"^1.8.1"}}
+    ;
+    const facts =
+        \\# express
+        \\
+        \\- 説明: Fast web framework
+        \\- 版: 5.3.0
+        \\- 非推奨: 使わないでください
+        \\- ライセンス: MIT
+        \\- リポジトリ: https://github.com/expressjs/express.git
+        \\- 動作環境: node >= 18
+        \\- 依存: qs ^6.16.0, etag ^1.8.1
+        \\
+        \\
+    ;
+    try expectPlay(url, &.{ .{ 200, manifest }, .{ 200, "## Install\n\nnpm install express\n" } }, "express", facts ++ "## Install\n\nnpm install express\n");
+    try expectPlay(url, &.{ .{ 200, manifest }, .{ 404, "" }, .{ 200, "{\"readme\":\"登録簿の README\"}" } }, "express", facts ++ "登録簿の README\n");
+    for ([_]?Reply{ .{ 200, "{\"readme\":\"ERROR: No README data found!\"}" }, null }) |last|
+        try expectPlay(url, &.{ .{ 200, manifest }, null, last }, "express", facts ++ "(README は載っていないか、取得できませんでした)\n");
+    try expectPlay(url ++ "/v/5.3.0", &.{ .{ 200, manifest }, .{ 404, "" } }, "express", facts ++ "(README は載っていないか、取得できませんでした)\n");
+    try expectFailure(url, &.{.{ 404, "{\"error\":\"Not found\"}" }}, .http_error);
+}
+
 test "ポートや認証情報が付いた URL も同じ取得元と読む" {
     for ([_]struct { []const u8, SourceKind }{
         .{ "https://www.youtube.com:443/watch?v=dQw4w9WgXcQ", .youtube_watch },
@@ -3275,7 +3678,10 @@ test "手順のない URL は通常の取得に任せる" {
         "https://www.reddit.com/r/zig/comments/",                                   "https://www.nhk.or.jp/kouhaku/",                                           "https://www.jma.go.jp/bosai/amedas/#amdno=44132",
         "https://www.jma.go.jp/bosai/amedas/#area_type=offices&area_code=1",        "https://www.jma.go.jp/bosai/forecast/#lang=en",                            "https://www.jma.go.jp/bosai/forecast/#area_type=class20s&area_code=1310100",
         "https://www.jma.go.jp/bosai/forecast/#area_type=offices&area_code=014030", "https://www.jma.go.jp/bosai/forecast/#area_type=offices&area_code=13000/", "https://bsky.app/profile/",
-        "https://bsky.app/profile/a&b",
+        "https://bsky.app/profile/a&b",                                             "https://laws.e-gov.go.jp/",                                                "https://laws.e-gov.go.jp/law/415AC0000000057/a/b",
+        "https://laws.e-gov.go.jp/law/..%2f..%2fapi00",                             "https://www.npmjs.com/search?q=express",                                   "https://www.npmjs.com/package/express?activeTab=versions",
+        "https://www.npmjs.com/package/@types",                                     "https://www.npmjs.com/package/express/v",                                  "https://www.npmjs.com/package/a%2fb",
+        "https://www.npmjs.com/package/..",
     }) |url| {
         if (std.mem.endsWith(u8, url, "?x")) continue;
         try expectRoute(url, .none, &.{});
