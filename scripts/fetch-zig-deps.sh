@@ -199,8 +199,9 @@ build_curl() {
     archives+=("$deps/lib$lib.a")
   done
   "$CXX" '-###' -shared -o "$work/probe.so" "${archives[0]}" > "$work/link.txt" 2>&1
+  # Zig のキャッシュが今のフォルダの中にあると、Zig はここからの相対パスを表示する。
   for lib in 'libc\+\+' 'libc\+\+abi' libunwind; do
-    runtime+=("$(grep -oE "/[^[:space:]\"]+/$lib\.a" "$work/link.txt" | sed -n 1p)")
+    runtime+=("$(grep -oE "[^[:space:]\"]+/$lib\.a" "$work/link.txt" | sed -n 1p)")
     [ -f "${runtime[-1]}" ] || die "zig の C++ の実行時ライブラリ($lib)が見つからない"
   done
   limited "$CC" -r -o "$work/libcurl-impersonate.full.o" \
