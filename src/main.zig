@@ -902,8 +902,8 @@ fn readLocal(arena: Allocator, gpa: Allocator, io: Io, opts: cli.AutoOptions) !c
 fn localType(path: []const u8, body: []const u8) []const u8 {
     const extension = std.fs.path.extension(path);
     for ([_][2][]const u8{
-        .{ ".html", "text/html" },      .{ ".htm", "text/html" },   .{ ".xhtml", "application/xhtml+xml" },
-        .{ ".md", "text/markdown" },    .{ ".txt", "text/plain" },  .{ ".markdown", "text/markdown" },
+        .{ ".html", "text/html" },        .{ ".htm", "text/html" },  .{ ".xhtml", "application/xhtml+xml" },
+        .{ ".md", "text/markdown" },      .{ ".txt", "text/plain" }, .{ ".markdown", "text/markdown" },
         .{ ".json", "application/json" }, .{ ".csv", "text/csv" },
     }) |known| if (std.ascii.eqlIgnoreCase(extension, known[0])) return known[1];
     const head = std.mem.trimStart(u8, body[0..@min(body.len, 1024)], " \t\r\n\u{FEFF}");

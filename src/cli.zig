@@ -1208,13 +1208,13 @@ pub fn writeMapReport(stdout: *Writer, stderr: *Writer, format: types.OutputForm
 
 /// `writeJsonLine` が書く項目。並びは出力と同じ。項目は後ろに足し、並びと意味は変えない。
 pub const json_fields = [_][]const u8{
-    "ok",             "url",           "final_url",    "source",      "tier",
-    "status",         "elapsed_ms",    "title",        "markdown",    "negotiated_markdown",
-    "truncated",      "query_matched", "attempts",     "error_kind",  "error_message",
-    "waf_vendor",     "description",   "author",       "published_at", "modified_at",
-    "canonical_url",  "language",      "site_name",    "page_type",   "links_count",
-    "links",          "retryable",     "body_excerpt", "tables",
-    "archived_at",    "archive_url",
+    "ok",            "url",           "final_url",    "source",       "tier",
+    "status",        "elapsed_ms",    "title",        "markdown",     "negotiated_markdown",
+    "truncated",     "query_matched", "attempts",     "error_kind",   "error_message",
+    "waf_vendor",    "description",   "author",       "published_at", "modified_at",
+    "canonical_url", "language",      "site_name",    "page_type",    "links_count",
+    "links",         "retryable",     "body_excerpt", "tables",       "archived_at",
+    "archive_url",
 };
 
 /// `--fields` で選んだ項目だけを書く。

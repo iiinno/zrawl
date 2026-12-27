@@ -17,7 +17,7 @@
 #
 # 環境変数: DEPS_DIR, JOBS(既定 2), MEM_MAX(既定 4G), ZIG_BIN(--build-no-idn2 だけで使う)
 # 必要なもの: curl openssl unzip。--sqlite-only のほかでは git cmake make cc も、
-# --build-no-idn2 ではさらに ninja perl patch bzip2 nm も要る。
+# --build-no-idn2 ではさらに ninja perl patch bzip2 nm objcopy も要る。
 set -euo pipefail
 
 # ハッシュは https://sqlite.org/download.html に載っている SHA3-256。
@@ -206,10 +206,14 @@ build_curl() {
   limited "$CC" -r -o "$work/libcurl-impersonate.full.o" \
     -Wl,--whole-archive "${archives[@]}" -Wl,--no-whole-archive \
     -Wl,--start-group "${runtime[@]}" -Wl,--end-group
+  # Zig のキャッシュが空だと C++ の実行時ライブラリをここで作るので、そのデバッグ情報に作業場所のパスが入る。
+  # 上流の install-strip は .so のデバッグ情報を落とさない。
+  objcopy --strip-debug "$work/libcurl-impersonate.full.o"
+  objcopy --strip-debug "$(readlink -f "$out/libcurl-impersonate.so")"
   "$AR" rcs "$out/libcurl-impersonate.a" "$work/libcurl-impersonate.full.o"
 
   check_no_idn2 "$out"
-  if grep -aqF "$work" "$out/libcurl-impersonate.a" "$out/libcurl-impersonate.so"; then
+  if grep -aqF "$DEPS_DIR/.work." "$out/libcurl-impersonate.a" "$out/libcurl-impersonate.so"; then
     die "手元の絶対パスがライブラリに残っている"
   fi
   check_curl_licenses "$out"
@@ -233,7 +237,7 @@ check_no_idn2() {
 
 need curl openssl unzip flock
 [ "$sqlite_only" = 1 ] || need git cmake make cc sha256sum
-[ "$no_idn2" = 0 ] || need ninja perl patch bzip2 nm
+[ "$no_idn2" = 0 ] || need ninja perl patch bzip2 nm objcopy
 
 mkdir -p "$DEPS_DIR"
 exec 9>"$DEPS_DIR/.lock"

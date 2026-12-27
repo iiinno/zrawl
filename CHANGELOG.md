@@ -35,6 +35,8 @@ are in `docs/STATUS.md`, and the known limits are in `README.md`.
 - Login pages, consent walls and congestion notices are typed failures, and the
   exit code tells them apart.
 - `--token-file` sends an API token to one host without showing it.
+- A site that says programs need its permission is not asked again with a
+  browser. A refused PDF is reported as `blocked`.
 
 ### Output
 - The files and cited works listed at the end of an article stay in the body.

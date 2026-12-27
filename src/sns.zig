@@ -3546,7 +3546,8 @@ test "法令とパッケージの URL" {
 
 test "法令は、章・条・項・号・表・附則の形を残して読む" {
     const url = "https://laws.e-gov.go.jp/law/415AC0000000057";
-    try expectPlay(url, &.{.{ 200,
+    try expectPlay(url, &.{.{
+        200,
         \\{"law_info":{"law_num":"平成十五年法律第五十七号"},"revision_info":{"law_title":"見本法","amendment_law_num":"令和五年法律第四十七号","amendment_enforcement_date":"2026-04-01","repeal_date":null,"current_revision_status":"CurrentEnforced"},"law_full_text":{"tag":"Law","attr":{},"children":[
         \\{"tag":"LawNum","attr":{},"children":["平成十五年法律第五十七号"]},{"tag":"LawBody","attr":{},"children":[{"tag":"LawTitle","attr":{},"children":["見本法"]},
         \\{"tag":"TOC","attr":{},"children":[{"tag":"TOCLabel","attr":{},"children":["目次"]}]},

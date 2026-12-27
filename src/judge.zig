@@ -213,6 +213,9 @@ fn assess(in: Input) Finding {
                     return .{ .kind = shell.defect, .vendor = shell.waf_vendor };
             }
             std.debug.assert(f.kind != .none);
+            // A browser cannot read a PDF at all. That says less than the refusal which led to the browser.
+            if (f.kind == .unsupported_type) for (in.attempts) |a| if (a.tier == .http and a.defect == .blocked)
+                return .{ .kind = .blocked, .vendor = a.waf_vendor, .retry = false };
             return .{
                 .kind = f.kind,
                 .retry = switch (f.kind) {
@@ -246,7 +249,7 @@ fn assess(in: Input) Finding {
         // Some sites refuse robots with a 503 that names no vendor.
         503 => return .{ .kind = .http_error },
         404, 410, 500...502, 504...599 => return .{ .kind = .http_error, .retry = false },
-        400, 402, 403, 405, 406, 408, 409, 411...428, 430...450, 452...499, 999 => return .{ .kind = .blocked },
+        400, 402, 403, 405, 406, 408, 409, 411...428, 430...450, 452...499, 999 => return .{ .kind = .blocked, .retry = !forbidsAutomation(page.extract.markdown) },
         else => {},
     }
     // No stronger tier has an account, or may agree in the reader's place.
@@ -295,6 +298,19 @@ fn assess(in: Input) Finding {
             else => true,
         },
     };
+}
+
+/// Whether a refusal says that programs may read the site only with permission. That is the owner's
+/// decision and not a check that a browser could pass, so no other tier asks again.
+fn forbidsAutomation(refused: []const u8) bool {
+    const text = refused[0..@min(refused.len, 4 * max_notice_chars)];
+    const about_programs = for ([_][]const u8{ "automated", "automatisiert", "自動化された", "自動的な", "自動取得", "自動アクセス" }) |word| {
+        if (std.ascii.findIgnoreCase(text, word) != null) break true;
+    } else false;
+    if (!about_programs) return false;
+    return for ([_][]const u8{ "permission", "consent", "authorization", "authorisation", "zustimmung", "erlaubnis", "genehmigung", "許可", "許諾", "同意" }) |word| {
+        if (std.ascii.findIgnoreCase(text, word) != null) break true;
+    } else false;
 }
 
 pub const Gate = enum { login, consent };
@@ -1333,4 +1349,28 @@ test "a page that only says the site is busy is not the page" {
     var outcome = shortOutcome("法令検索", "現在アクセスが集中しています。しばらく待ってから、もう一度アクセスしてください。法令検索のトップページへ戻るには、下のリンクを使ってください。");
     outcome.page.extract.defect = .none;
     try testing.expect(decide(.{ .tier = .js, .outcome = outcome, .remaining_ms = 30_000 }).action != .accept);
+}
+
+test "a site that forbids programs is asked only once" {
+    const cases = [_]struct { []const u8, Action }{
+        .{ "# Ihre Anfrage wurde blockiert.\n\nDie Inhalte dürfen ohne vorherige Zustimmung nicht automatisiert abgerufen werden.", .{ .fail = .{ .kind = .blocked } } },
+        .{ "Automated access to this site requires our prior written permission.", .{ .fail = .{ .kind = .blocked } } },
+        .{ "許可のない自動取得はお断りしています。", .{ .fail = .{ .kind = .blocked } } },
+        // Only a suspicion. A browser is often let in.
+        .{ "Our systems have detected automated traffic from your network.", .escalate_browser },
+        .{ "You don't have permission to access this page.", .escalate_browser },
+    };
+    for (cases) |case| {
+        var outcome = pageOutcome(403, "", .none);
+        outcome.page.extract.markdown = case[0];
+        try testing.expectEqual(case[1], decide(.{ .tier = .http, .outcome = outcome, .remaining_ms = 30_000 }).action);
+    }
+}
+
+test "a refused PDF is a refusal, not an unreadable file" {
+    const failed: Outcome = .{ .failed = .{ .kind = .unsupported_type, .elapsed_ms = 1 } };
+    const refused = decide(.{ .tier = .browser, .outcome = failed, .attempts = &.{refusal(.http, 403, .none)}, .remaining_ms = 30_000 });
+    try testing.expectEqual(Action{ .fail = .{ .kind = .blocked } }, refused.action);
+    const unread = decide(.{ .tier = .browser, .outcome = failed, .remaining_ms = 30_000 });
+    try testing.expectEqual(Action{ .fail = .{ .kind = .unsupported_type } }, unread.action);
 }
