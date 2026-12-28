@@ -695,7 +695,7 @@ const HeaderLines = struct {
     const type_name = "Content-Type: ";
     const accept_name = "Accept: ";
     /// `js_dom.zig` の `navigator` と `chrome.zig` の起動フラグも、同じ言語を名乗る。
-    const accept_language = "Accept-Language: ja,en-US;q=0.9";
+    const accept_language = "Accept-Language: en-US,en;q=0.9,ja;q=0.8";
 
     fn init(gpa: std.mem.Allocator, extra: []const []const u8, accept: ?[]const u8, hints: ?ClientHints, post: ?Post) Error!HeaderLines {
         var text_len = type_name.len + (if (post) |p| p.content_type.len else 0) + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1 + accept_language.len + 1;
@@ -1454,7 +1454,7 @@ test "言語を指定しなければ、既定の Accept-Language を 1 回だけ
     defer client.deinit();
     var buffer: [64]u8 = undefined;
     freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), .{}));
-    try expectSent(server.request, "Accept-Language: ja,en-US;q=0.9\r\n");
+    try expectSent(server.request, "Accept-Language: en-US,en;q=0.9,ja;q=0.8\r\n");
     try testing.expectEqual(1, headerCount(server.request, "Accept-Language"));
 }
 
