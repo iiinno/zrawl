@@ -971,6 +971,7 @@ const archive_reserve_ms = 8_000;
 
 /// 選ぶ要素、リンク、HTML は、頼まれたページそのもののものを返す。段を固定した取得は、その段の結果を確かめるためのもの。
 fn mayUseAlternate(opts: cli.AutoOptions) bool {
+    if (!opts.alternate) return false;
     return opts.tier == null and opts.post == null and opts.select == null and opts.wait_for == null and opts.view != .links and opts.format != .html;
 }
 
@@ -3028,7 +3029,7 @@ test "薄いか断られたページは、代替表現を 1 回だけ試し、�
         f.engine.alternate = case[1];
         f.engine.alternate_moved_to = case[2];
         f.engine.browser = full;
-        const report = try f.run(.{ .url = test_url });
+        const report = try f.run(.{ .url = test_url, .alternate = true });
         try testing.expect(report.ok());
         try testing.expectEqual(case[5], f.engine.alternate_calls);
         try testing.expectEqualStrings(case[3], f.engine.alternate_url.?);
@@ -3072,7 +3073,7 @@ test "代替表現の URL を実際に取りに行き、別のホストには利
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const url = try web.url(arena.allocator(), "/a");
-    const report = try runAuto(arena.allocator(), testing.allocator, testing.io, null, null, &engine, .{ .url = url, .headers = engine.opts.headers });
+    const report = try runAuto(arena.allocator(), testing.allocator, testing.io, null, null, &engine, .{ .url = url, .headers = engine.opts.headers, .alternate = true });
     try testing.expect(report.ok());
     try testing.expectEqualStrings(try web.url(arena.allocator(), "/amp/a"), report.final_url.?);
     try testing.expectEqual(2, report.attempts.len);

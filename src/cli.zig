@@ -75,6 +75,7 @@ pub const usage =
     \\                         先に公開版の全文を探す。URL を archive.org、openalex.org、crossref.org に送る。
     \\                         写しの日付か、読んだ場所を必ず付ける
     \\  --by-hand              Chrome の窓を開き、本人が確認画面を済ませるのを待ってから読む(既定で 180 秒まで)。
+    \\  --alternate            断られたら、amp・印刷用・翻訳・アーカイブの写しも試す(1 回だけ)
     \\                         通った証しは残るので、同じサイトの次の取得は窓を開かずに済む
     \\  --no-js                ページのスクリプトを、ブラウザを使わずに実行する段を飛ばす
     \\  --no-daemon            常駐している Chrome を使わず、取得のたびに起動する
@@ -163,6 +164,8 @@ pub const AutoOptions = struct {
     archive_fallback: bool = false,
     /// 窓を開き、利用者が確認画面を済ませるのを待つ。
     by_hand: bool = false,
+    /// 断られたページで、同じ内容の軽い表現や写しも試す。
+    alternate: bool = false,
     wait_for: ?[]const u8 = null,
     no_daemon: bool = false,
     /// 取得した HTML から、この CSS セレクタに合う要素だけを本文にする。空白だけではない。
@@ -281,6 +284,7 @@ const Flag = enum {
     @"--token-file",
     @"--archive-fallback",
     @"--by-hand",
+    @"--alternate",
 
     /// 値を誤りの報告に載せてはいけないか。
     fn isSecret(flag: Flag) bool {
@@ -366,7 +370,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
             after_secret = true;
         }
         switch (flag) {
-            .@"--by-hand", .@"--archive-fallback", .@"--tables", .@"--wrap-untrusted", .@"--md", .@"--json", .@"--text", .@"--no-cache", .@"--public-only", .@"--allow-private", .@"--no-daemon", .@"--stdin", .@"--outline", .@"--prefer-markdown", .@"--links", .@"--keep-title", .@"--no-js" => {
+            .@"--by-hand", .@"--alternate", .@"--archive-fallback", .@"--tables", .@"--wrap-untrusted", .@"--md", .@"--json", .@"--text", .@"--no-cache", .@"--public-only", .@"--allow-private", .@"--no-daemon", .@"--stdin", .@"--outline", .@"--prefer-markdown", .@"--links", .@"--keep-title", .@"--no-js" => {
                 if (inline_value != null) return error.InvalidValue;
                 switch (flag) {
                     .@"--md" => format = .md,
@@ -381,6 +385,7 @@ pub fn parseCommand(arena: Allocator, args: []const [:0]const u8, env_proxies: ?
                     .@"--tables" => try setView(&opts, .tables),
                     .@"--archive-fallback" => opts.archive_fallback = true,
                     .@"--by-hand" => opts.by_hand = true,
+                    .@"--alternate" => opts.alternate = true,
                     .@"--wrap-untrusted" => opts.wrap_untrusted = true,
                     .@"--prefer-markdown" => opts.prefer_markdown = true,
                     .@"--links" => {
