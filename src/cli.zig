@@ -782,6 +782,8 @@ pub const Report = struct {
     archive_url: ?[]const u8 = null,
     /// `--stdin` に検索結果の JSONL を渡したときだけ入る、検索元の順位や抜粋。
     search: ?SearchMeta = null,
+    /// JSON-LD に、無料では読めないと書いてある。本文を得られなかったときは、頼まれたページのもの。
+    paywalled: bool = false,
 
     pub fn ok(report: Report) bool {
         return report.source != null;
@@ -1305,7 +1307,7 @@ pub const json_fields = [_][]const u8{
     "waf_vendor",    "description",   "author",       "published_at", "modified_at",
     "canonical_url", "language",      "site_name",    "page_type",    "links_count",
     "links",         "retryable",     "body_excerpt", "tables",       "archived_at",
-    "archive_url",   "search",
+    "archive_url",   "search",        "paywalled",
 };
 
 /// `--fields` で選んだ項目だけを書く。
@@ -1440,6 +1442,7 @@ pub fn writeJsonLine(out: *Writer, style: Style, report: Report) Writer.Error!vo
         try stringField(&js, "published_at", search.published_at);
         try js.endObject();
     } else try js.write(null);
+    try f.value("paywalled", report.paywalled);
     try js.endObject();
     try out.writeByte('\n');
 }
@@ -2179,7 +2182,7 @@ test "成功の JSON" {
     defer output.deinit();
     try testing.expectEqualStrings("", output.err.written());
     try testing.expectEqualStrings(
-        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","identity":null,"status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","identity":null,"status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null}
+        \\{"ok":true,"url":"https://example.com/","final_url":"https://example.com/b","source":"live","tier":"browser","status":200,"elapsed_ms":1234,"title":"引用\"符","markdown":"# a\n\t\\ \u0001 日本語","negotiated_markdown":false,"truncated":false,"query_matched":null,"attempts":[{"tier":"http","identity":null,"status":403,"elapsed_ms":80,"error_kind":"blocked","waf_vendor":"datadome"},{"tier":"browser","identity":null,"status":200,"elapsed_ms":1100,"error_kind":null,"waf_vendor":null}],"error_kind":null,"error_message":null,"waf_vendor":null,"description":null,"author":null,"published_at":null,"modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":null,"links_count":null,"links":null,"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null,"paywalled":false}
         \\
     , output.out.written());
 }
@@ -2193,7 +2196,7 @@ test "メタデータとリンクの JSON" {
     });
     defer output.deinit();
     try testing.expect(std.mem.endsWith(u8, output.out.written(),
-        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null}
+        \\"description":"a�","author":"山田","published_at":"2026-12-26","modified_at":null,"canonical_url":null,"language":null,"site_name":null,"page_type":"article","links_count":2,"links":[{"url":"https://a.test/","text":"引用\"符"},{"url":"https://b.test/","text":""}],"retryable":false,"body_excerpt":null,"tables":null,"archived_at":null,"archive_url":null,"search":null,"paywalled":false}
         \\
     ));
 }

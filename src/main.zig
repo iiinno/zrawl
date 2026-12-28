@@ -683,6 +683,8 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     // 失敗したときに、サイトが何と答えたかを伝える。
     var excerpt: ?[]const u8 = null;
     var rate_limited = false;
+    // 上の段が断られても、前の段で読めた印を失わない。
+    var paywalled = false;
     // 制限時間を数え始める時刻。ほかのページが Chrome を使い終わるのを待った分だけ、後ろへずらす。
     var live_since = started;
     var place: Place = .{ .places = engine.places };
@@ -773,6 +775,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         if (decision.action != .accept and fetched == .page) if (try excerptOf(arena, fetched.page.extract)) |text| {
             excerpt = text;
         };
+        if (fetched == .page and fetched.page.extract.paywalled) paywalled = true;
         // スクリプトを動かせば足りるかもしれないので、Cookie が役に立ったかはまだ決めない。
         if (replayed and decision.action != .escalate_js) recordReplay(store.?, site.?, decision.attempt, now);
 
@@ -843,6 +846,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                     .attempts = attempts.items,
                     .error_kind = .select_no_match,
                     .error_message = try std.fmt.allocPrint(arena, "--select に合う要素がありません: {s}", .{opts.select.?}),
+                    .paywalled = page.extract.paywalled,
                 };
                 const links = if (opts.view == .links or page.frames.len > 0) try linksOf(arena, page) else null;
                 const facts: cli.Metadata = if (store != null or opts.format == .json or opts.format == .text) try factsOf(arena, page, links) else .{};
@@ -960,6 +964,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     if (!report.ok()) {
         report.rate_limited = rate_limited;
         report.body_excerpt = excerpt;
+        report.paywalled = paywalled;
     }
     return report;
 }
@@ -1136,7 +1141,7 @@ fn readLocal(arena: Allocator, gpa: Allocator, io: Io, opts: cli.AutoOptions) !c
         if (page.meta) |m| m.deinit();
         gpa.free(page.author);
     }
-    var report: cli.Report = .{ .url = opts.url, .title = try arena.dupe(u8, page.extract.title), .elapsed_ms = elapsedSince(io, started) };
+    var report: cli.Report = .{ .url = opts.url, .title = try arena.dupe(u8, page.extract.title), .elapsed_ms = elapsedSince(io, started), .paywalled = page.extract.paywalled };
     const defect = page.extract.defect;
     if (page.extract.markdown.len == 0 or defect == .unsupported_type) {
         const kind: types.FailKind = if (defect == .none) .empty else defect;
@@ -1181,6 +1186,9 @@ fn localType(path: []const u8, body: []const u8) []const u8 {
     return if (std.unicode.utf8ValidateSlice(body)) "text/plain" else "application/octet-stream";
 }
 
+/// `cache.PageData.metadata` に `cli.Metadata` の項目と並べて保存するもの。
+const Marks = struct { paywalled: bool = false };
+
 fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata, reach: cache.Reach, now: i64) Allocator.Error!cache.PageData {
     return .{
         .title = try arena.dupe(u8, page.extract.title),
@@ -1190,7 +1198,21 @@ fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata,
         .tier = tier,
         .fetched_at = now,
         .reach = reach,
-        .metadata = try std.json.Stringify.valueAlloc(arena, facts, .{}),
+        .metadata = try savedFacts(arena, facts, .{ .paywalled = page.extract.paywalled }),
+    };
+}
+
+fn savedFacts(arena: Allocator, facts: cli.Metadata, marks: Marks) Allocator.Error![]const u8 {
+    const head = try std.json.Stringify.valueAlloc(arena, facts, .{});
+    const tail = try std.json.Stringify.valueAlloc(arena, marks, .{});
+    return std.mem.concat(arena, u8, &.{ head[0 .. head.len - 1], ",", tail[1..] });
+}
+
+/// 保存した JSON から `T` の項目だけを読む。読めなければ、何も分からないものとする。
+fn readSaved(comptime T: type, arena: Allocator, json: []const u8) Allocator.Error!T {
+    return std.json.parseFromSliceLeaky(T, arena, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{},
     };
 }
 
@@ -1289,10 +1311,6 @@ fn budgetMs(tier: types.Tier, remaining_ms: u64, may_escalate: bool) u32 {
 }
 
 fn cachedReport(arena: Allocator, url: []const u8, source: types.CacheSource, data: cache.PageData, elapsed_ms: u64) Allocator.Error!cli.Report {
-    const facts: cli.Metadata = std.json.parseFromSliceLeaky(cli.Metadata, arena, data.metadata, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => .{},
-    };
     return .{
         .url = url,
         .final_url = data.final_url,
@@ -1302,7 +1320,8 @@ fn cachedReport(arena: Allocator, url: []const u8, source: types.CacheSource, da
         .elapsed_ms = elapsed_ms,
         .title = data.title,
         .markdown = data.markdown,
-        .metadata = facts,
+        .metadata = try readSaved(cli.Metadata, arena, data.metadata),
+        .paywalled = (try readSaved(Marks, arena, data.metadata)).paywalled,
     };
 }
 
@@ -1844,6 +1863,8 @@ const Engine = struct {
             error.ParseFailed => return,
         };
         if (found.text_len > page.extract.text_len) {
+            // データには JSON-LD がない。
+            found.paywalled = page.extract.paywalled;
             // 題名は、ページ自身のものがあればそれを使う。
             if (page.extract.title.len > 0) std.mem.swap([]const u8, &found.title, &page.extract.title);
             std.mem.swap(types.ExtractResult, &found, &page.extract);
@@ -1902,6 +1923,7 @@ const Engine = struct {
             try markdown.appendSlice(arena, part.result.markdown);
             joined.text_len += part.result.text_len;
             joined.heading_count += part.result.heading_count;
+            if (part.result.paywalled) joined.paywalled = true;
             if (joined.defect != .none) joined.defect = part.result.defect;
         }
         if (joined.defect != .none) return;
@@ -3547,6 +3569,50 @@ test "失敗したら、サイトが返した文章の先頭と、やり直す�
     const locked = try f.call(null, .{ .url = "https://b.example/" });
     try testing.expectEqual(5, locked.exitCode());
     try testing.expectEqual(1, locked.attempts.len);
+}
+
+test "JSON-LD の有料の印は、成功でも失敗でも JSON に出て、代わりに読んだページではそのページのものになる" {
+    const mark = "<link rel=amphtml href=/amp/a><script type='application/ld+json'>{\"@type\":\"NewsArticle\",\"isAccessibleForFree\":false}</script>";
+    const Reply = FakeEngine.Reply;
+    const free: Reply = .{ .page = .{ .body = article } };
+    const paid: Reply = .{ .page = .{ .body = mark ++ article } };
+    const teaser: Reply = .{ .page = .{ .body = mark ++ "<p>短い</p>" } };
+    const denied: Reply = .{ .page = .{ .status = 403, .body = "denied" } };
+    // HTTP の段、それより上の段、代替表現、写し。
+    for ([_]struct { Reply, Reply, ?Reply, ?[]const u8, ?types.CacheSource, bool }{
+        .{ paid, denied, null, null, .live, true },
+        .{ free, denied, null, null, .live, false },
+        // 上の段が断られても、HTTP の段で見つけた印を伝える。
+        .{ teaser, denied, null, null, null, true },
+        .{ denied, denied, null, null, null, false },
+        .{ teaser, denied, free, null, .live, false },
+        .{ teaser, denied, paid, null, .live, true },
+        .{ teaser, denied, null, article, .archive, false },
+        .{ denied, denied, null, mark ++ article, .archive, true },
+    }) |case| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        f.engine = .{ .http = case[0], .js = case[1], .browser = case[1], .headed = case[1], .alternate = case[2], .archived = case[3] };
+        const opts: cli.AutoOptions = .{ .url = test_url, .format = .json, .alternate = case[2] != null, .archive_fallback = case[3] != null };
+        const first = try f.run(opts);
+        try testing.expectEqual(case[4], first.source);
+        try expectPaywalled(case[5], first);
+        // キャッシュから返すときも同じ。
+        if (first.source == .live) {
+            const second = try f.run(opts);
+            try testing.expectEqual(types.CacheSource.cached, second.source.?);
+            try expectPaywalled(case[5], second);
+        }
+    }
+}
+
+fn expectPaywalled(expected: bool, report: cli.Report) !void {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cli.writeJsonLine(&out.writer, .{ .format = .json }, report);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(expected, parsed.value.object.get("paywalled").?.bool);
 }
 
 test "--archive-fallback は、消えたページの写しを日付付きで返し、保存しない" {
