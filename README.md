@@ -51,16 +51,16 @@ Download the archive for your system from the [releases page](https://github.com
 
 | System | Archive |
 |---|---|
-| Linux x86_64, glibc 2.17 or later | `zrawl-v0.1.0-linux-x86_64.tar.gz` |
-| macOS 13 or later, Apple silicon | `zrawl-v0.1.0-macos-arm64.tar.gz` |
-| macOS 13 or later, Intel | `zrawl-v0.1.0-macos-x86_64.tar.gz` |
-| Windows 10 or later, x86_64 | `zrawl-v0.1.0-windows-x86_64.zip` |
+| Linux x86_64, glibc 2.17 or later | `zrawl-v0.1.1-linux-x86_64.tar.gz` |
+| macOS 13 or later, Apple silicon | `zrawl-v0.1.1-macos-arm64.tar.gz` |
+| macOS 13 or later, Intel | `zrawl-v0.1.1-macos-x86_64.tar.gz` |
+| Windows 10 or later, x86_64 | `zrawl-v0.1.1-windows-x86_64.zip` |
 
 On Linux and macOS:
 
 ```sh
-tar xzf zrawl-v0.1.0-linux-x86_64.tar.gz
-./zrawl-v0.1.0-linux-x86_64/zrawl auto https://example.com/
+tar xzf zrawl-v0.1.1-linux-x86_64.tar.gz
+./zrawl-v0.1.1-linux-x86_64/zrawl auto https://example.com/
 ```
 
 On Windows, unpack the zip and keep `zrawl.exe` and `libcurl-impersonate.dll` in the same folder. `SHA256SUMS` on the releases page holds the checksums.
@@ -161,6 +161,7 @@ zigxng search "sqlite wal checkpoint" --max-results 4 --urls-only \
 | `--token-file HOST=PATH` | Send the token in this file to this host only, as `Authorization: Bearer`. A file with `Name: value` sends that header instead |
 | `--method POST`, `--data BODY\|@PATH` | Send a POST request. JSON is recognised, anything else goes as a form |
 | `--archive-fallback` | If the page is gone, cannot be reached or refuses, read the last copy in the Wayback Machine. For a paper, look for the open full text first. `source` is `archive` or `open_copy`, and the output names the date or the place. This sends the URL to archive.org, and for a paper its identifier to openalex.org and crossref.org |
+| `--alternate` | Off by default. If the page refuses all three user agents, asks for a login or answers with an HTTP error, try up to two other versions of it: its AMP page, the copy in archive.ph, the page through Google Translate, then its print view. A page with too little text is tried only if it names an AMP page. `final_url` shows which address was read. This sends the URL to archive.ph and Google Translate, but only if you use neither `--header` nor `--cookie`, and the host is a name with a dot and no port, not an IP address. An internal name such as `wiki.corp.example` passes that check, and `--state-file` and `--public-only` do not stop it. It does nothing with `--tier`, `--select`, `--links`, `--wait-for`, `--format html` or POST |
 | `--by-hand` | Open a Chrome window and wait, up to 180 seconds, while you pass the check yourself. Then read the page. It needs a desktop and one URL |
 | `--state-file PATH` | Read cookies from this file and write them back after each page. The format is Playwright's `storageState`. It turns the cache off and cannot be combined with `--cookie` |
 | `--no-js` | Skip the step that runs page scripts without a browser |
@@ -169,7 +170,7 @@ zigxng search "sqlite wal checkpoint" --max-results 4 --urls-only \
 
 `zrawl auto --help` prints the full list, in Japanese. `zrawl map` collects URLs from the links on the page and from the sitemaps of the site. It never starts a browser.
 
-`--json` also reports the description, author, dates, canonical URL, language, site name and page type when the page states them. A failure has its type in `error_kind`.
+`--json` also reports the description, author, dates, canonical URL, language, site name and page type when the page states them. `paywalled` is `true` when the JSON-LD of the page says that it is not free to read (`isAccessibleForFree: false`). `false` means only that the page does not say so. A failure has its type in `error_kind`.
 
 ## Safety
 
@@ -209,7 +210,7 @@ On Windows, `--token-file` cannot check that only you can read the file.
 
 These readers do not receive your `--header`, `--cookie` and `--state-file` values. Add `--tier browser` to open the page itself with them.
 
-**Bot checks.** When a site refuses, Zrawl asks again as Firefox and as Safari on an iPhone, and then opens the page in Chrome. It does not solve CAPTCHAs or click interactive challenges for you. A page that still refuses fails with `blocked`. Then `--archive-fallback` reads a public copy, and `--by-hand` lets you pass the check yourself. Checks by DataDome pass on some runs and not on others.
+**Bot checks.** When a site refuses, Zrawl asks again as Firefox and as Safari on an iPhone, and then opens the page in Chrome. It does not solve CAPTCHAs or click interactive challenges for you. A page that still refuses fails with `blocked`. Then `--archive-fallback` reads a public copy, and `--by-hand` lets you pass the check yourself. `--alternate` also tries up to two other versions of the page, such as its AMP page or a copy in archive.ph, before Chrome starts. Checks by DataDome pass on some runs and not on others.
 
 **Missed goals.** Version 0.1.0 does not meet three of its own goals:
 
