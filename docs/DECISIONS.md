@@ -1332,10 +1332,12 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   2. JavaScript の段の `navigator` に、PDF のプラグイン 5 つ、MIME タイプ 2 つ、16 コア、8 GB を入れる。
   3. JavaScript の段の WebGL は、開発に使う PC の GPU の名前を固定で答える。描画はしない。2d のコンテキストは null を返す。
   4. 画面は 2560×1440、ウィンドウは 1920×1080、`devicePixelRatio` は 1 に固定する。ブラウザの段と JavaScript の段で同じ値にする。
-- まだそろっていないもの: HTTP の段の UA と `sec-ch-ua-platform` は macOS のままで、JavaScript の段の `navigator.userAgent` も同じ UA を返す。一方で `navigator.platform` は `Linux x86_64` である。画面なしの Chrome の WebGL も SwiftShader のままである。どちらも直す変更は枝 `exp/anti-bot-2026-12-28` にあり、`main` には入れていない。
+  5. HTTP の段の UA は実行環境の Linux を名乗り、`sec-ch-ua-platform` も `Linux` にする。ブラウザの段は実際の Chrome の UA を返すので、これで三つの層が同じ OS になる。
+  6. 画面なしの Chrome は、`/dev/dri/renderD128` を読み書きできるときだけ `--use-angle=gl-egl` と `--ignore-gpu-blocklist` を付ける。GPU が無ければ今までどおり SwiftShader が残る。
+- まだそろっていないもの: 2d の canvas は null を返すので、2d で描くページは JavaScript の段で白紙になる。Brave は `navigator.languages` を 1 つに削るため、ヘッダと完全には一致しない。
 - 採らなかった案: 日本語を先に名乗る方法。Udemy の一覧は、日本語を先にすると 1,774 字、英語を先にすると 6,722 字だった。2 つ目の値は 0.1.0 と同じで、この決定で本文が増えたわけではない。
 - 根拠: 110 サイトを 1 回ずつ取ると、取れた件数は変更前の 97 件に対して 96 件だった。どちらの版でも取れた 94 件の本文の長さは、比の中央値が 1.00 だった。取得率が上がった証拠はない（[STATUS.md](STATUS.md)）。
-- 戻し方: 言語は `src/http.zig` の `accept_language`、`src/chrome.zig` の `accept_language_cdp` と `--lang`、`--accept-lang`、`src/js_dom.zig` の `navigator` を一緒に戻す。画面は `src/chrome.zig` の `device_metrics` と `src/js_dom.zig` の `screen` を一緒に戻す。WebGL は `src/js_dom.zig` の `getContext` を外す。
+- 戻し方: 言語は `src/http.zig` の `accept_language`、`src/chrome.zig` の `accept_language_cdp` と `--lang`、`--accept-lang`、`src/js_dom.zig` の `navigator` を一緒に戻す。画面は `src/chrome.zig` の `device_metrics` と `src/js_dom.zig` の `screen` を一緒に戻す。WebGL は `src/js_dom.zig` の `getContext` を外す。UA は `src/http.zig` の `default_user_agent` と `userAgentOf`、GPU は `src/chrome.zig` の `hasRenderNode` と起動フラグを戻す。
 
 ## D-100 軽い表現と写しは `--alternate` を付けたときだけ試す（2026-12-28、`main`）
 

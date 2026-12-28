@@ -5,6 +5,10 @@ All notable changes to Zrawl. The reasons for them are in `docs/DECISIONS.md`.
 ## 0.1.1 (2026-12-28)
 
 ### Fetching
+- HTTP requests name the Linux machine they run on, not macOS, and their Client
+  Hints say `Linux` too, so HTTP, Chrome and the script step agree.
+- A headless Chrome draws WebGL on the real GPU when `/dev/dri` is available,
+  and keeps SwiftShader when it is not.
 - HTTP requests, Chrome and the page scripts that run without a browser now ask
   for the same languages: `en-US,en;q=0.9,ja;q=0.8`. Before, the script step
   said Japanese first while HTTP said English. An `Accept-Language` that you pass
