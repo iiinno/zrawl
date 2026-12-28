@@ -694,13 +694,15 @@ const HeaderLines = struct {
 
     const type_name = "Content-Type: ";
     const accept_name = "Accept: ";
+    /// `js_dom.zig` の `navigator` と `chrome.zig` の起動フラグも、同じ言語を名乗る。
+    const accept_language = "Accept-Language: ja,en-US;q=0.9";
 
     fn init(gpa: std.mem.Allocator, extra: []const []const u8, accept: ?[]const u8, hints: ?ClientHints, post: ?Post) Error!HeaderLines {
-        var text_len = type_name.len + (if (post) |p| p.content_type.len else 0) + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1;
+        var text_len = type_name.len + (if (post) |p| p.content_type.len else 0) + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1 + accept_language.len + 1;
         for (extra) |line| text_len += line.len + 1;
         const hint_lines: []const []const u8 = if (hints) |*found| &found.lines else &.{};
         for (hint_lines) |line| text_len += line.len + 1;
-        const nodes = try gpa.alloc(HeaderList, extra.len + hint_lines.len + 2);
+        const nodes = try gpa.alloc(HeaderList, extra.len + hint_lines.len + 3);
         errdefer gpa.free(nodes);
         var lines: HeaderLines = .{ .nodes = nodes, .text = try gpa.alloc(u8, text_len) };
         var w: std.Io.Writer = .fixed(lines.text);
@@ -714,6 +716,7 @@ const HeaderLines = struct {
         for (hint_lines) |line| lines.add(&w, &.{line}, "");
         if (post) |p| if (findHeader(extra, "Content-Type") == null) lines.add(&w, &.{ type_name, p.content_type }, "");
         if (accept) |value| if (findHeader(extra, "Accept") == null) lines.add(&w, &.{ accept_name, value }, "");
+        if (findHeader(extra, "Accept-Language") == null) lines.add(&w, &.{accept_language}, "");
         return lines;
     }
 
@@ -1441,6 +1444,30 @@ fn expectSent(request: []const u8, line: []const u8) !void {
 
 fn expectNotSent(request: []const u8, text: []const u8) !void {
     try testing.expect(std.mem.find(u8, request, text) == null);
+}
+
+test "言語を指定しなければ、既定の Accept-Language を 1 回だけ送る" {
+    var server: TestServer = undefined;
+    try server.start(&.{ok_response});
+    defer server.stop();
+    var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    var buffer: [64]u8 = undefined;
+    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), .{}));
+    try expectSent(server.request, "Accept-Language: ja,en-US;q=0.9\r\n");
+    try testing.expectEqual(1, headerCount(server.request, "Accept-Language"));
+}
+
+test "利用者が Accept-Language を渡すと、その値だけを送る" {
+    var server: TestServer = undefined;
+    try server.start(&.{ok_response});
+    defer server.stop();
+    var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    var buffer: [64]u8 = undefined;
+    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), .{ .extra_headers = &.{"accept-language: fr"} }));
+    try expectSent(server.request, "accept-language: fr\r\n");
+    try testing.expectEqual(1, headerCount(server.request, "Accept-Language"));
 }
 
 test "追加ヘッダと Cookie を送り、同じ名前なら利用者の指定を使い、次の fetch には持ち越さない" {

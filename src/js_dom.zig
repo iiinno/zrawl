@@ -2437,7 +2437,7 @@ const prelude: [:0]const u8 =
     \\define(window, {
     \\  window, self: window, top: window, parent: window, frames: window, frameElement: null, opener: null, closed: false, name: '', length: 0,
     \\  document, history, navigator: { userAgent: N.userAgent, appName: 'Netscape', appVersion: N.userAgent.replace(/^Mozilla\//, ''), product: 'Gecko', vendor: 'Google Inc.',
-    \\    platform: 'Linux x86_64', language: 'ja', languages: ['ja', 'en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, maxTouchPoints: 0, plugins: [], mimeTypes: [],
+    \\    platform: 'Linux x86_64', language: 'ja', languages: ['ja', 'en-US'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, maxTouchPoints: 0, plugins: [], mimeTypes: [],
     \\    sendBeacon: () => true, javaEnabled: () => false },
     \\  console: Object.fromEntries(['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'table', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'assert', 'count', 'clear'].map(k => [k, noop])),
     \\  localStorage: new Storage(), sessionStorage: new Storage(),
@@ -2992,6 +2992,12 @@ test "selectors" {
         \\SyntaxError
         \\SyntaxError
         \\1,23,4
+    );
+}
+
+test "navigator languages match the Accept-Language header" {
+    try expectOutput("", "out(navigator.language, JSON.stringify(navigator.languages));",
+        \\ja ["ja","en-US"]
     );
 }
 
