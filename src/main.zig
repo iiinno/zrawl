@@ -782,8 +782,9 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             const page = &fetched.page;
             const html = if (page.is_html) try utf8Html(arena, page.response) else "";
             // 薄いだけのときは、ページが自分で軽い表現を指しているときだけ試す。推測で 2 秒使わない。
-            if (decision.attempt.defect != .blocked and try ampUrl(arena, html, page.response.final_url) == null) break :alternate;
-            const candidates = try alternateUrls(arena, url, page.response.final_url, html, opts);
+            const refused = decision.attempt.defect != .thin and decision.attempt.defect != .empty;
+            if (!refused and try ampUrl(arena, html, page.response.final_url) == null) break :alternate;
+            const candidates = try alternateUrls(arena, url, page.response.final_url, html, opts, refused);
             if (candidates.len == 0) break :alternate;
             const regained = place.take(io);
             started += regained;
@@ -791,8 +792,9 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             if (turns) |s| engine.pause(try waitForTurn(s, io, site.?, opts, tiers_ms -| elapsedSince(io, live_since)) orelse break :alternate);
             const asked = nowMs(io);
             const time_ms = @min(budgetMs(.http, tiers_ms -| elapsedSince(io, live_since), true), max_endpoint_ms);
-            // 候補は 2 つまで。断られて先へ進めないときは、軽い表現を試す値がある。
-            for (candidates[0..@min(candidates.len, 2)]) |candidate| {
+            // 断られたときは写しまで、薄いだけなら 2 つまで。
+            const limit: usize = if (decision.attempt.defect == .blocked) 3 else 2;
+            for (candidates[0..@min(candidates.len, limit)]) |candidate| {
                 var found = try engine.fetchAlternate(url, candidate, time_ms, as) orelse continue;
                 defer if (found == .page) found.page.deinit(gpa);
                 const alternate_ms = elapsedSince(io, asked);
@@ -811,7 +813,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                 if (judged.action != .accept) continue;
                 const moved_to = found.page.response.final_url;
                 // `/print/` を知らないサイトは、トップページへ移すことがある。
-                if (!sameUrl(moved_to, candidate) and !sameUrl(moved_to, url)) continue;
+                if (!sameDocument(candidate, moved_to) and !sameUrl(moved_to, url)) continue;
                 if (decision.attempt.defect != .blocked and found.page.extract.text_len <= page.extract.text_len) continue;
                 if (store) |s| if (try lostContent(s, arena, url, found.page.extract.markdown)) continue;
                 std.mem.swap(Page, page, &found.page);
@@ -972,26 +974,32 @@ fn mayUseAlternate(opts: cli.AutoOptions) bool {
 fn wantsAlternate(decision: judge.Decision) bool {
     if (decision.action == .accept or decision.action == .change_identity or decision.rate_limit != null) return false;
     return switch (decision.attempt.defect) {
-        .thin, .empty, .blocked => true,
+        .thin, .empty, .blocked, .needs_login, .http_error => true,
         else => false,
     };
 }
 
 /// 同じ内容の軽い表現がありそうな URL を、確かな順に並べる。`url` 自身と重複は除く。`page_url` は `html` が届いた URL。
-fn alternateUrls(arena: Allocator, url: []const u8, page_url: []const u8, html: []const u8, opts: cli.AutoOptions) Allocator.Error![]const []const u8 {
+/// `wants_outside` は、手元の控えより外部の写しを先に並べるか。断られたときは、同じホストの推測より写しが当たる。
+fn alternateUrls(arena: Allocator, url: []const u8, page_url: []const u8, html: []const u8, opts: cli.AutoOptions, wants_outside: bool) Allocator.Error![]const []const u8 {
     const page = std.mem.sliceTo(url, '#');
     const path_end = std.mem.findScalar(u8, page, '?') orelse page.len;
     const query_part = page[path_end..];
     const joint: []const u8 = if (query_part.len == 0) "?" else if (query_part.len == 1 or std.mem.endsWith(u8, query_part, "&")) "" else "&";
     const slash: []const u8 = if (std.mem.endsWith(u8, page[0..path_end], "/")) "" else "/";
     const amp = try ampUrl(arena, html, page_url);
-    const all = [_]?[]const u8{
-        // 利用者のヘッダと Cookie がなければ読めないページは、それを送れるオリジンでしか読めない。
-        if (amp != null and (http.keepsSecrets(url, amp.?) or (opts.headers.len == 0 and opts.cookie == null and isWithin(hostOf(amp.?).?, siteOf(url))))) amp else null,
-        try std.mem.concat(arena, u8, &.{ page, joint, "output=1" }),
-        try std.mem.concat(arena, u8, &.{ page, joint, "print=1" }),
-        try std.mem.concat(arena, u8, &.{ page[0..path_end], slash, "print/", query_part }),
-    };
+    const outside = mayAskOutside(page, opts);
+    const amp_only: ?[]const u8 = if (amp != null and (http.keepsSecrets(url, amp.?) or (opts.headers.len == 0 and opts.cookie == null and isWithin(hostOf(amp.?).?, siteOf(url))))) amp else null;
+    const output = try std.mem.concat(arena, u8, &.{ page, joint, "output=1" });
+    const print_query = try std.mem.concat(arena, u8, &.{ page, joint, "print=1" });
+    const print_path = try std.mem.concat(arena, u8, &.{ page[0..path_end], slash, "print/", query_part });
+    const translated: ?[]const u8 = if (outside) try translateUrl(arena, page) else null;
+    const archived: ?[]const u8 = if (outside) try std.mem.concat(arena, u8, &.{ "https://archive.ph/newest/", page }) else null;
+    const all: []const ?[]const u8 = if (wants_outside)
+        &[_]?[]const u8{ amp_only, translated, archived, output, print_query, print_path }
+    else
+        &[_]?[]const u8{ amp_only, output, print_query, print_path };
+
     var urls: std.ArrayList([]const u8) = .empty;
     next: for (all) |candidate| {
         const found = candidate orelse continue;
@@ -1000,6 +1008,29 @@ fn alternateUrls(arena: Allocator, url: []const u8, page_url: []const u8, html: 
         try urls.append(arena, found);
     }
     return urls.items;
+}
+
+/// 外部の写しへ URL を渡してよいか。利用者のヘッダと Cookie が要るページと、手元のネットワークのホストは渡さない。
+fn mayAskOutside(url: []const u8, opts: cli.AutoOptions) bool {
+    if (opts.headers.len > 0 or opts.cookie != null) return false;
+    const host = hostOf(url) orelse return false;
+    const start = (scan.find(url, "://") orelse return false) + "://".len;
+    const end = std.mem.findAnyPos(u8, url, start, "/?") orelse url.len;
+    // ポートとユーザー情報は、翻訳プロキシのホスト名に写せない。
+    if (!std.ascii.eqlIgnoreCase(url[start..end], host)) return false;
+    const dot = std.mem.findScalarLast(u8, host, '.') orelse return false;
+    return dot + 1 < host.len and !std.ascii.isDigit(host[dot + 1]);
+}
+
+/// Google 翻訳のプロキシでの URL。ホストの `.` を `-` に、もとからある `-` を `--` に替える。`url` にフラグメントはない。
+fn translateUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
+    const host = hostOf(url).?;
+    const dashed = try std.mem.replaceOwned(u8, arena, host, "-", "--");
+    std.mem.replaceScalar(u8, dashed, '.', '-');
+    const rest = url[scan.find(url, "://").? + "://".len + host.len ..];
+    const path, const query_part = std.mem.cutScalar(u8, rest, '?') orelse .{ rest, "" };
+    const joint = if (query_part.len == 0 or std.mem.endsWith(u8, query_part, "&")) "" else "&";
+    return arena.print("https://{s}.translate.goog{s}?{s}{s}_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", .{ dashed, if (path.len == 0) "/" else path, query_part, joint });
 }
 
 /// `<link rel="amphtml">` が指す、http か https の絶対 URL。
@@ -1020,10 +1051,27 @@ fn ampUrl(arena: Allocator, html: []const u8, page_url: []const u8) Allocator.Er
     return if (hostOf(found) != null) found else null;
 }
 
+/// 写しのページが、頼んだ候補そのものか。アーカイブは日時つきの別ホストへ移すので、そこも同じとみなす。
+fn sameDocument(candidate: []const u8, moved_to: []const u8) bool {
+    if (sameUrl(candidate, moved_to)) return true;
+    const from = hostOf(candidate) orelse return false;
+    const to = hostOf(moved_to) orelse return false;
+    return isArchiveHost(from) and isArchiveHost(to);
+}
+
+/// アーカイブのホストか。同じ写しが複数の名前を持つ。
+fn isArchiveHost(host: []const u8) bool {
+    for ([_][]const u8{ "archive.ph", "archive.today", "archive.is", "archive.li", "archive.md", "archive.vn" }) |name| {
+        if (std.ascii.eqlIgnoreCase(host, name) or (host.len > name.len and std.ascii.endsWithIgnoreCase(host, name) and host[host.len - name.len - 1] == '.')) return true;
+    }
+    return false;
+}
+
 /// すでに代替表現を指している URL か。
 fn isAlternateUrl(url: []const u8) bool {
     const page = std.mem.sliceTo(url, '#');
-    if (std.ascii.startsWithIgnoreCase(hostOf(page) orelse return false, "amp.")) return true;
+    const host = hostOf(page) orelse return false;
+    if (std.ascii.startsWithIgnoreCase(host, "amp.") or isWithin(host, "translate.goog") or isArchiveHost(host)) return true;
     const path, const query_part = std.mem.cutScalar(u8, page, '?') orelse .{ page, "" };
     if (std.mem.endsWith(u8, std.mem.trimEnd(u8, path, "/"), "/print")) return true;
     const stem = std.mem.cutSuffix(u8, path, ".html") orelse path;
@@ -2905,35 +2953,51 @@ test "空の HTTP 応答はブラウザ段へ上がり、次は最初からブ�
     try testing.expectEqual(types.Tier.browser, second.attempts[0].tier);
 }
 
-test "代替表現の候補は、amphtml、output、print、/print/ の順に並び、重複しない" {
+test "代替表現の候補は、amphtml、output、print、/print/、翻訳、アーカイブの順に並び、重複しない" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const opts: cli.AutoOptions = .{ .url = "" };
+    const test_translated = "https://example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja";
+    const test_archived = "https://archive.ph/newest/" ++ test_url;
     const Case = struct { []const u8, []const u8, []const []const u8 };
     for ([_]Case{
-        .{ "https://www.example.com/a", "<link rel=\"AMPHTML\" href=\"/amp/a?x=1&amp;y=2\">", &.{ "https://www.example.com/amp/a?x=1&y=2", "https://www.example.com/a?output=1", "https://www.example.com/a?print=1", "https://www.example.com/a/print/" } },
-        .{ "https://www.example.com/a", "<link rel=amphtml href=//amp.example.com/a>", &.{ "https://amp.example.com/a", "https://www.example.com/a?output=1", "https://www.example.com/a?print=1", "https://www.example.com/a/print/" } },
-        .{ "https://example.com/a/?q=1#top", "", &.{ "https://example.com/a/?q=1&output=1", "https://example.com/a/?q=1&print=1", "https://example.com/a/print/?q=1" } },
-        .{ "https://example.com", "", &.{ "https://example.com?output=1", "https://example.com?print=1", "https://example.com/print/" } },
+        .{ "https://www.example.com/a", "<link rel=\"AMPHTML\" href=\"/amp/a?x=1&amp;y=2\">", &.{ "https://www.example.com/amp/a?x=1&y=2", "https://www-example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://archive.ph/newest/https://www.example.com/a", "https://www.example.com/a?output=1", "https://www.example.com/a?print=1", "https://www.example.com/a/print/" } },
+        .{ "https://www.example.com/a", "<link rel=amphtml href=//amp.example.com/a>", &.{ "https://amp.example.com/a", "https://www-example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://archive.ph/newest/https://www.example.com/a", "https://www.example.com/a?output=1", "https://www.example.com/a?print=1", "https://www.example.com/a/print/" } },
+        .{ "https://example.com/a/?q=1#top", "", &.{ "https://example-com.translate.goog/a/?q=1&_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://archive.ph/newest/https://example.com/a/?q=1", "https://example.com/a/?q=1&output=1", "https://example.com/a/?q=1&print=1", "https://example.com/a/print/?q=1" } },
+        .{ "https://example.com", "", &.{ "https://example-com.translate.goog/?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://archive.ph/newest/https://example.com", "https://example.com?output=1", "https://example.com?print=1", "https://example.com/print/" } },
         // 自分自身、ほかの候補と同じもの、ほかのサイト、開けないもの。
-        .{ test_url, "<link rel=amphtml href=/a>", &.{ test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
-        .{ test_url, "<link rel=amphtml href='/a?print=1'>", &.{ test_url ++ "?print=1", test_url ++ "?output=1", test_url ++ "/print/" } },
-        .{ test_url, "<link rel=amphtml href=https://other.test/a>", &.{ test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
-        .{ test_url, "<link rel=amphtml href=javascript:x>", &.{ test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
+        .{ test_url, "<link rel=amphtml href=/a>", &.{ test_translated, test_archived, test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
+        // amp の URL が `?print=1` そのものなので、あとの `?print=1` は重複で消える。
+        .{ test_url, "<link rel=amphtml href='/a?print=1'>", &.{ test_url ++ "?print=1", test_translated, test_archived, test_url ++ "?output=1", test_url ++ "/print/" } },
+        .{ test_url, "<link rel=amphtml href=https://other.test/a>", &.{ test_translated, test_archived, test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
+        .{ test_url, "<link rel=amphtml href=javascript:x>", &.{ test_translated, test_archived, test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
     }) |case| {
-        const urls = try alternateUrls(arena, case[0], case[0], case[1], opts);
+        const urls = try alternateUrls(arena, case[0], case[0], case[1], opts, true);
         try testing.expectEqual(case[2].len, urls.len);
         for (case[2], urls) |expected, url| try testing.expectEqualStrings(expected, url);
     }
     // 利用者の Cookie は、別のホストへ送れない。
     var private = opts;
     private.cookie = "a=1";
-    try testing.expectEqual(3, (try alternateUrls(arena, test_url, test_url, "<link rel=amphtml href=https://amp.example.com/a>", private)).len);
+    try testing.expectEqual(3, (try alternateUrls(arena, test_url, test_url, "<link rel=amphtml href=https://amp.example.com/a>", private, false)).len);
 
-    for ([_][]const u8{ "https://a.test/x?output=1", "https://a.test/x?q=1&print=1", "https://a.test/x/print/", "https://a.test/x/print?q", "https://a.test/amp/x", "https://amp.a.test/x", "https://a.test/x-amp.html", "https://a.test/x?outputType=amp" }) |url|
+    // 断られたときは、同じホストの推測より写しを先に置く。
+    const blocked_order = try alternateUrls(arena, "https://www.example.com/a", "https://www.example.com/a", "<link rel=amphtml href=/amp/a>", opts, true);
+    try testing.expectEqualStrings("https://www.example.com/amp/a", blocked_order[0]);
+    try testing.expectEqualStrings("https://www-example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", blocked_order[1]);
+    try testing.expect(std.ascii.startsWithIgnoreCase(blocked_order[2], "https://archive.ph/newest/"));
+    try testing.expectEqualStrings("https://www.example.com/a?output=1", blocked_order[3]);
+
+    // もとの `-` は `--` にして、`.` から替えたものと区別する。
+    try testing.expectEqualStrings("https://my--news-example-com.translate.goog/a?q=1&_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", try translateUrl(arena, "https://my-news.example.com/a?q=1"));
+    // 手元のネットワークのホストと、ポートかユーザー情報の付いた URL は、外部へ渡さない。
+    for ([_][]const u8{ "http://localhost/a", "http://192.168.0.1/a", "http://[::1]/a", "https://example.com:8443/a", "https://u:p@example.com/a" }) |url|
+        try testing.expect(!mayAskOutside(url, opts));
+
+    for ([_][]const u8{ "https://a.test/x?output=1", "https://a.test/x?q=1&print=1", "https://a.test/x/print/", "https://a.test/x/print?q", "https://a.test/amp/x", "https://amp.a.test/x", "https://a.test/x-amp.html", "https://a.test/x?outputType=amp", test_translated, test_archived }) |url|
         try testing.expect(isAlternateUrl(url));
-    for ([_][]const u8{ test_url, "https://a.test/blueprint/", "https://a.test/lamp?print=10", "https://camp.test/" }) |url|
+    for ([_][]const u8{ test_url, "https://a.test/blueprint/", "https://a.test/lamp?print=10", "https://camp.test/", "https://translate.goog.test/a", "https://myarchive.ph/a" }) |url|
         try testing.expect(!isAlternateUrl(url));
 }
 
@@ -2947,7 +3011,7 @@ test "薄いか断られたページは、代替表現を 1 回だけ試し、�
     for ([_]struct { Reply, Reply, ?[]const u8, []const u8, bool, usize }{
         .{ thin, full, null, amp_url, true, 1 },
         // 断られたときは、用意した候補を順に試し、通った所で止める。
-        .{ denied, full, null, test_url ++ "?output=1", true, 1 },
+        .{ denied, full, null, "https://example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", true, 1 },
         // 増えないもの、断られたもの、届かないもの、別のページへ移ったもの。
         .{ thin, thin, null, test_url ++ "?output=1", false, 2 },
         .{ thin, denied, null, test_url ++ "?output=1", false, 2 },
