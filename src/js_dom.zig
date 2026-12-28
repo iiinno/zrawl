@@ -2434,15 +2434,24 @@ const prelude: [:0]const u8 =
     \\
     \\class Window extends EventTarget {}
     \\Object.setPrototypeOf(window, Window.prototype);
+    \\const pdf = 'Portable Document Format';
+    \\const plugins = [
+    \\  ['PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['Chrome PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['Chromium PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['Microsoft Edge PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['WebKit built-in PDF', 'internal-pdf-viewer', pdf],
+    \\].map(([name, filename, description]) => ({ name, filename, description, length: 2 }));
+    \\const mimeTypes = ['application/pdf', 'text/pdf'].map(type => ({ type, suffixes: 'pdf', description: pdf, enabledPlugin: plugins[0] }));
     \\define(window, {
     \\  window, self: window, top: window, parent: window, frames: window, frameElement: null, opener: null, closed: false, name: '', length: 0,
     \\  document, history, navigator: { userAgent: N.userAgent, appName: 'Netscape', appVersion: N.userAgent.replace(/^Mozilla\//, ''), product: 'Gecko', vendor: 'Google Inc.',
-    \\    platform: 'Linux x86_64', language: 'en-US', languages: ['en-US', 'en', 'ja'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, maxTouchPoints: 0, plugins: [], mimeTypes: [],
+    \\    platform: 'Linux x86_64', language: 'en-US', languages: ['en-US', 'en', 'ja'], onLine: true, cookieEnabled: true, hardwareConcurrency: 16, deviceMemory: 8, maxTouchPoints: 0, plugins, mimeTypes,
     \\    sendBeacon: () => true, javaEnabled: () => false },
     \\  console: Object.fromEntries(['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'table', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'assert', 'count', 'clear'].map(k => [k, noop])),
     \\  localStorage: new Storage(), sessionStorage: new Storage(),
-    \\  innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 720, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0,
-    \\  screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0 } },
+    \\  innerWidth: 1920, innerHeight: 1080, outerWidth: 1920, outerHeight: 1080, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0,
+    \\  screen: { width: 2560, height: 1440, availWidth: 2560, availHeight: 1440, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0 } },
     \\  scroll: noop, scrollTo: noop, scrollBy: noop, alert: noop, confirm: () => false, prompt: () => null, open: () => null, close: noop, print: noop, stop: noop, focus: noop, blur: noop, getSelection: () => null,
     \\  postMessage: data => { setTimeout(() => fire(window, 'message', { data, origin: page.origin, source: window }), 0); },
     \\  matchMedia: media => ({ media, matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
@@ -2998,6 +3007,23 @@ test "selectors" {
 test "navigator languages match the Accept-Language header" {
     try expectOutput("", "out(navigator.language, JSON.stringify(navigator.languages));",
         \\en-US ["en-US","en","ja"]
+    );
+}
+
+test "navigator reports the plugins and hardware of desktop Chrome" {
+    try expectOutput("",
+        \\out(navigator.plugins.length, navigator.mimeTypes.length, navigator.hardwareConcurrency, navigator.deviceMemory, navigator.maxTouchPoints);
+        \\for (const p of navigator.plugins) out([p.name, p.filename, p.description, p.length].join('|'));
+        \\for (const m of navigator.mimeTypes) out([m.type, m.suffixes, m.description, m.enabledPlugin === navigator.plugins[0]].join('|'));
+    ,
+        \\5 2 16 8 0
+        \\PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\Chrome PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\Chromium PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\Microsoft Edge PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\WebKit built-in PDF|internal-pdf-viewer|Portable Document Format|2
+        \\application/pdf|pdf|Portable Document Format|true
+        \\text/pdf|pdf|Portable Document Format|true
     );
 }
 
