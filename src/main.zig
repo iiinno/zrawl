@@ -1205,6 +1205,8 @@ fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata,
 fn savedFacts(arena: Allocator, facts: cli.Metadata, marks: Marks) Allocator.Error![]const u8 {
     const head = try std.json.Stringify.valueAlloc(arena, facts, .{});
     const tail = try std.json.Stringify.valueAlloc(arena, marks, .{});
+    // 項目が 1 つも無いと `{}` になる。そのまま繋ぐと先頭に `,` が残る。
+    if (std.mem.eql(u8, head, "{}")) return std.mem.concat(arena, u8, &.{ "{", tail[1..] });
     return std.mem.concat(arena, u8, &.{ head[0 .. head.len - 1], ",", tail[1..] });
 }
 
