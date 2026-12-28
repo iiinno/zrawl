@@ -208,7 +208,7 @@ pub const Browser = struct {
         errdefer profile.delete(gpa, io);
 
         var child_env = try childEnv(arena, env, profile.path, options.screen);
-        const argv = try launchArgs(arena, exe, profile.path, options.screen, if (proxy) |p| p.port else null);
+        const argv = try launchArgs(arena, exe, profile.path, options.screen, hasRenderNode(io), if (proxy) |p| p.port else null);
         var process = Process.spawn(arena, io, argv, &child_env) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
@@ -675,7 +675,14 @@ fn isHeadless(screen: Screen) bool {
     return screen == .headless or (screen == .unseen and sys.os != .linux);
 }
 
-fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen: Screen, proxy_port: ?u16) Allocator.Error![]const []const u8 {
+/// 画面なしの Linux で、GPU に描かせられるか。
+fn hasRenderNode(io: Io) bool {
+    if (sys.os != .linux) return false;
+    Io.Dir.cwd().access(io, "/dev/dri/renderD128", .{ .read = true, .write = true }) catch return false;
+    return true;
+}
+
+fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen: Screen, render_node: bool, proxy_port: ?u16) Allocator.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, &.{
         exe,
@@ -690,6 +697,12 @@ fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen
         .unseen => if (sys.os == .linux) &.{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" } else &.{"--headless=new"},
         .window => if (sys.os == .linux) &.{"--ozone-platform-hint=auto"} else &.{},
     });
+    // 既定の `gl` は X を要し、SwiftShader に落ちる。`gl-egl` は画面がなくても GPU で描く。
+    // GPU がないときに付けると、Mesa のソフトウェア描画になり、Chrome がそれを断って WebGL がなくなる。
+    // ノードがあっても同じことが起きうるので、断らせない。
+    if (sys.os == .linux and screen == .unseen and render_node) {
+        try args.appendSlice(arena, &.{ "--use-angle=gl-egl", "--ignore-gpu-blocklist" });
+    }
     if (proxy_port) |port| {
         try args.append(arena, try std.fmt.allocPrint(arena, "--proxy-server=http://127.0.0.1:{d}", .{port}));
         try args.appendSlice(arena, &proxy_flags);
@@ -2364,14 +2377,14 @@ test "プロキシを使うときだけ、迂回を塞ぐフラグを付ける" 
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const guarded = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, 4321));
+    const guarded = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, true, 4321));
     for ([_][]const u8{
         "--proxy-server=http://127.0.0.1:4321",                "--proxy-bypass-list=<-loopback>",
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     }) |flag| try testing.expect(std.mem.find(u8, guarded, flag) != null);
     // 名前解決を止めるフラグは、プロキシと併用すると何も開けなくなる。
     try testing.expect(std.mem.find(u8, guarded, "--host-resolver-rules") == null);
-    const direct = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, null));
+    const direct = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, true, null));
     try testing.expect(std.mem.find(u8, direct, "proxy") == null);
     // 取得ごとの上流プロキシを、WebRTC が迂回しない。
     try testing.expect(std.mem.find(u8, direct, "--webrtc-ip-handling-policy=disable_non_proxied_udp") != null);
@@ -2381,11 +2394,30 @@ test "headed 段は窓を出さず、WebGL を失わない" {
     if (comptime sys.os != .linux) return error.SkipZigTest;
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
-    const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", .unseen, null));
+    const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", .unseen, false, null));
     for ([_][]const u8{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" }) |flag| {
         try testing.expect(std.mem.find(u8, headed, flag) != null);
     }
     try testing.expect(std.mem.find(u8, headed, "--headless") == null);
+}
+
+test "GPU で描くのは、画面を出さない headed 段で描画ノードがあるときだけ" {
+    if (comptime sys.os != .linux) return error.SkipZigTest;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    for ([_]struct { Screen, bool, bool }{
+        .{ .unseen, true, true },
+        .{ .unseen, false, false },
+        .{ .window, true, false },
+        .{ .headless, true, false },
+    }) |case| {
+        const screen, const render_node, const want = case;
+        const args = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", screen, render_node, null));
+        for ([_][]const u8{ "--use-angle=gl-egl", "--ignore-gpu-blocklist" }) |flag| {
+            try testing.expectEqual(want, std.mem.find(u8, args, flag) != null);
+        }
+    }
 }
 
 test "Chrome は明示・環境変数・PATH の順に探し、明示が無効なら失敗する" {
