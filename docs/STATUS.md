@@ -6,7 +6,7 @@
 
 - 製品のコードは `src/` だけです。Rust の旧版は 2026-12-25 に引退しました（D-079）。旧版の文書、道具、計測、試験の資料、ロゴの画像も取り除き、[retired.toml](retired.toml) の `legacy` は空（`legacy = []`）です。
 - リポジトリは 2026-12-28 に公開しました（D-097）。最初の版は 0.1.0 です。既知の制約は [README.md](../README.md) の「Known limits」にまとめました（D-085）。
-- ビルドと試験の手順は [README.md](../README.md) にあります。対応する環境は Linux x86_64、macOS 13 以降（arm64 と x86_64）、Windows x86_64 です。測ったのは Linux だけです（D-098）。
+- ビルドと試験の手順は [README.md](../README.md) にあります。対応する環境は Linux（x86_64 と arm64）、macOS 13 以降（arm64 と x86_64）、Windows x86_64 です。測ったのは Linux だけです（D-098）。
 
 ## 構成
 
