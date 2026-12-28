@@ -51,16 +51,16 @@ WCXB の rs-trafilatura の値は、データの README にあるものです。
 
 | OS | ファイル |
 |---|---|
-| Linux x86_64、glibc 2.17 以降 | `zrawl-v0.1.0-linux-x86_64.tar.gz` |
-| macOS 13 以降、Apple シリコン | `zrawl-v0.1.0-macos-arm64.tar.gz` |
-| macOS 13 以降、Intel | `zrawl-v0.1.0-macos-x86_64.tar.gz` |
-| Windows 10 以降、x86_64 | `zrawl-v0.1.0-windows-x86_64.zip` |
+| Linux x86_64、glibc 2.17 以降 | `zrawl-v0.1.1-linux-x86_64.tar.gz` |
+| macOS 13 以降、Apple シリコン | `zrawl-v0.1.1-macos-arm64.tar.gz` |
+| macOS 13 以降、Intel | `zrawl-v0.1.1-macos-x86_64.tar.gz` |
+| Windows 10 以降、x86_64 | `zrawl-v0.1.1-windows-x86_64.zip` |
 
 Linux と macOS では、次のように使います。
 
 ```sh
-tar xzf zrawl-v0.1.0-linux-x86_64.tar.gz
-./zrawl-v0.1.0-linux-x86_64/zrawl auto https://example.com/
+tar xzf zrawl-v0.1.1-linux-x86_64.tar.gz
+./zrawl-v0.1.1-linux-x86_64/zrawl auto https://example.com/
 ```
 
 Windows では zip を展開し、`zrawl.exe` と `libcurl-impersonate.dll` を同じフォルダに置いたまま使います。ファイルのハッシュは、リリースのページの `SHA256SUMS` にあります。
@@ -124,7 +124,7 @@ zigxng search "確定申告 医療費控除" --max-results 4 --urls-only \
 
 ## 知っておいてほしいこと
 
-- **読めないページがあります。** 断られたら、Firefox と iPhone の Safari の名乗りで聞き直し、それでも駄目なら Chrome で開きます。CAPTCHA を機械で解くことはしません。残ったページは `blocked` になります。`--archive-fallback` を付けると公開されている写しを読み、`--by-hand` を付けると窓が開いて、確認画面を自分で通せます。
+- **読めないページがあります。** 断られたら、Firefox と iPhone の Safari の名乗りで聞き直し、それでも駄目なら Chrome で開きます。CAPTCHA を機械で解くことはしません。残ったページは `blocked` になります。`--archive-fallback` を付けると公開されている写しを読み、`--by-hand` を付けると窓が開いて、確認画面を自分で通せます。`--alternate` を付けると、Chrome を起動する前に、AMP のページや archive.ph の写しなどを 2 つまで試します。このとき URL を archive.ph と Google 翻訳に送ることがあります。
 - **X と Reddit は外のサービスに頼っています。** X は第三者の中継 API、Reddit はリンクのプレビュー用の応答から読みます。相手が変わると読めなくなります。X の検索と Reddit の検索は、ログインが要るので読めません。
 - **長いスレッドは途中までです。** 返信やコメントを全部載せていないときは、載せた件数を本文の終わりに書きます。
 - **重いページは Chrome のメモリを多く使います。** 1 ページで 512 MiB を超えることがあります。

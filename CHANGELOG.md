@@ -2,6 +2,33 @@
 
 All notable changes to Zrawl. The reasons for them are in `docs/DECISIONS.md`.
 
+## 0.1.1 (2026-12-28)
+
+### Fetching
+- HTTP requests name the Linux machine they run on, not macOS, and their Client
+  Hints say `Linux` too, so HTTP, Chrome and the script step agree.
+- A headless Chrome draws WebGL on the real GPU when `/dev/dri` is available,
+  and keeps SwiftShader when it is not.
+- HTTP requests, Chrome and the page scripts that run without a browser now ask
+  for the same languages: `en-US,en;q=0.9,ja;q=0.8`. Before, the script step
+  said Japanese first while HTTP said English. An `Accept-Language` that you pass
+  with `--header` still replaces the one that HTTP sends.
+- The script step now shows pages the values of a desktop Chrome: its PDF
+  plugins and MIME types, 16 cores, 8 GB of memory, and a WebGL context that
+  names a GPU. It cannot draw, and a 2D canvas context is `null`.
+- Chrome and the script step report the same screen on every machine: a
+  2560x1440 screen, a 1920x1080 window and a device pixel ratio of 1.
+- `--alternate` tries up to two other versions of a page that refuses, asks for a
+  login or answers with an HTTP error: its AMP page, a copy in archive.ph or
+  Google Translate, or its print view. A page with too little text is tried only
+  if it names an AMP page. It is off by default. For public host names it sends
+  the URL to archive.ph and Google Translate, unless you use `--header` or
+  `--cookie`.
+
+### Output
+- `--json` and `--fields` have `paywalled`. It is `true` when the JSON-LD of the
+  page says `isAccessibleForFree: false`, also when the fetch fails.
+
 ## 0.1.0 (2026-12-28)
 
 The first version of Zrawl, written from scratch in Zig. The measured results

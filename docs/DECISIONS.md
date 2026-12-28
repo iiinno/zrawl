@@ -1323,3 +1323,42 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   5. macOS と Windows では、上流の libcurl-impersonate の配布物を使う。どちらも libidn2 を含まない。Windows の静的ライブラリは Visual Studio の C++ の実行時ライブラリを要るので、DLL を添える。
 - 配り方: タグ `v*` を打つと、CI が 4 種類の実機で試験し、組んだ実行ファイルを動かしてから、下書きのリリースを作る。
 - 測っていないこと: macOS と Windows での取得率、速さ、メモリ。
+
+## D-099 名乗る言語と画面を段の間でそろえ、JavaScript の段を実機の Chrome に近づける（2026-12-28、`main`）
+
+- 問題: 同じ取得の中で、段ごとに違う環境を名乗っていた。OS は、HTTP の段が macOS、ブラウザの段が Linux だった。言語は、HTTP の段が英語、JavaScript の段が日本語を先にしていた。JavaScript の段には、プラグインも WebGL もなかった。画面なしの Chrome は、WebGL を SwiftShader で描く。
+- 決定:
+  1. 言語は `en-US,en;q=0.9,ja;q=0.8` にする。HTTP の既定のヘッダ、Chrome の起動フラグと CDP、JavaScript の段の `navigator` に同じ順で入れる。利用者が `--header` で渡した `Accept-Language` は、HTTP の段でそのまま使う。
+  2. JavaScript の段の `navigator` に、PDF のプラグイン 5 つ、MIME タイプ 2 つ、16 コア、8 GB を入れる。
+  3. JavaScript の段の WebGL は、開発に使う PC の GPU の名前を固定で答える。描画はしない。2d のコンテキストは null を返す。
+  4. 画面は 2560×1440、ウィンドウは 1920×1080、`devicePixelRatio` は 1 に固定する。ブラウザの段と JavaScript の段で同じ値にする。
+  5. HTTP の段の UA は実行環境の Linux を名乗り、`sec-ch-ua-platform` も `Linux` にする。ブラウザの段は実際の Chrome の UA を返すので、これで三つの層が同じ OS になる。
+  6. 画面なしの Chrome は、`/dev/dri/renderD128` を読み書きできるときだけ `--use-angle=gl-egl` と `--ignore-gpu-blocklist` を付ける。GPU が無ければ今までどおり SwiftShader が残る。
+- まだそろっていないもの: 2d の canvas は null を返すので、2d で描くページは JavaScript の段で白紙になる。Brave は `navigator.languages` を 1 つに削るため、ヘッダと完全には一致しない。
+- 採らなかった案: 日本語を先に名乗る方法。Udemy の一覧は、日本語を先にすると 1,774 字、英語を先にすると 6,722 字だった。2 つ目の値は 0.1.0 と同じで、この決定で本文が増えたわけではない。
+- 根拠: 110 サイトを 1 回ずつ取ると、取れた件数は変更前の 97 件に対して 96 件だった。どちらの版でも取れた 94 件の本文の長さは、比の中央値が 1.00 だった。取得率が上がった証拠はない（[STATUS.md](STATUS.md)）。
+- 戻し方: 言語は `src/http.zig` の `accept_language`、`src/chrome.zig` の `accept_language_cdp` と `--lang`、`--accept-lang`、`src/js_dom.zig` の `navigator` を一緒に戻す。画面は `src/chrome.zig` の `device_metrics` と `src/js_dom.zig` の `screen` を一緒に戻す。WebGL は `src/js_dom.zig` の `getContext` を外す。UA は `src/http.zig` の `default_user_agent` と `userAgentOf`、GPU は `src/chrome.zig` の `hasRenderNode` と起動フラグを戻す。
+
+## D-100 軽い表現と写しは `--alternate` を付けたときだけ試す（2026-12-28、`main`）
+
+- 問題: 断られたページでも、AMP、印刷用のページ、Google 翻訳、archive.ph の写しなら読めることがある。最初の版はこれを既定で試したが、110 サイトで 220 回試して 1 件も読めず、試行の回数が 45% 増えた。
+- 決定:
+  1. 既定では試さない。`--alternate` を付けたときだけ使う。
+  2. 断られたときは、3 つの名乗りを使い切ってから試す。ログインの要求と HTTP の誤りでは、名乗りを替えても直らないので、すぐに試す。本文が薄いだけのときは、ページが AMP を指している場合に限る。429 などで待つよう求めるホストには試さない。
+  3. 試すのは 2 つまでにする。順番は AMP、archive.ph、Google 翻訳、同じサイトの印刷用のページである。
+  4. archive.ph と Google 翻訳には、利用者のヘッダも Cookie も指定がなく、ホストが IP アドレスでもポート付きでもないドメイン名のときだけ URL を渡す。社内のドメイン名は見分けられないので、README に書く。
+- 採らなかった案: 既定で試す方法。取れる件数が増えず、待ち時間と相手への要求だけが増える。1 つだけ試す方法。AMP がなければ archive.ph だけで終わり、翻訳の写しに届かない。
+- 根拠: 名乗りを使い切ってから 1 つだけ試す途中の版では、1 ページ当たりの試行が 2.36 回から 2.60 回に増え、代わりの表現で読めたのはビックカメラの 1 件（Google 翻訳）だった。既定で試さない今の版は 2.34 回である。2 つまで試す今の `--alternate` は、110 サイトでは測っていない。
+- 戻し方: 既定で試すには、`src/cli.zig` の `alternate` の既定値を `true` にする。機能ごと外すには、`src/main.zig` の `mayUseAlternate` と、そこから呼ぶ処理を消す。
+
+## D-101 有料の壁を `paywalled` で知らせる（2026-12-28、`main`）
+
+- 問題: 有料の記事は、冒頭だけが届くことがある。`thin` の失敗や短い成功だけでは、取り方が悪いのか、もともと無料では読めないのかを区別できなかった。
+- 決定:
+  1. JSON-LD に `isAccessibleForFree: false` があれば、`--json` と `--fields` の `paywalled` を `true` にする。文字列の `"False"` も同じに扱う。
+  2. 成否の判定は変えない。失敗したときも、それまでの段で見つけた印を出す。
+  3. 印はキャッシュに残し、次に読むときも同じ値を返す。
+- 採らなかった案: 新しい失敗の種類にする方法。印があっても `articleBody` に全文が入っているページがあり、読めた本文を失敗にしてしまう。本文の「会員限定」などの言葉で見分ける方法。言語とサイトごとの規則が要り、記事の中の言葉と取り違える。
+- 限界: JSON-LD に書いていない有料のページは `false` になる。`false` は、無料で読めるという意味ではない。
+- 根拠: 110 サイトの追試では、成功した 4 件に印が付いた。
+- 戻し方: `src/extract.zig` の `saysNotFree` と、`src/cli.zig` の `json_fields` と出力の `paywalled` を外す。

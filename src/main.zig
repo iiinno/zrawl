@@ -668,6 +668,9 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     var untried: std.EnumSet(types.Identity) = if (mayChangeIdentity(opts)) .full else .empty;
 
     var attempts: std.ArrayList(types.Attempt) = .empty;
+    // `attempts` のうち、頼まれた URL そのものへのもの。代替表現の結果を、段の選択と学習に混ぜない。
+    var own_attempts: std.ArrayList(types.Attempt) = .empty;
+    var may_try_alternate = site != null and mayUseAlternate(opts) and !isAlternateUrl(url);
     // 検査を通った Cookie があれば、ブラウザ段を学習したホストでも HTTP で取れる見込みがある。
     // 要素が現れるのを待てるのはブラウザの段だけなので、HTTP の結果では終わらせない。
     var tier: types.Tier = opts.tier orelse if (opts.wait_for != null) .browser else if (clearance != null) .http else judge.startTier(learned, true);
@@ -680,6 +683,8 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     // 失敗したときに、サイトが何と答えたかを伝える。
     var excerpt: ?[]const u8 = null;
     var rate_limited = false;
+    // 上の段が断られても、前の段で読めた印を失わない。
+    var paywalled = false;
     // 制限時間を数え始める時刻。ほかのページが Chrome を使い終わるのを待った分だけ、後ろへずらす。
     var live_since = started;
     var place: Place = .{ .places = engine.places };
@@ -727,7 +732,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         const as: Visitor = .{ .identity = identity, .clearance = clearance };
         if (tier == .http) untried.remove(identity);
         // 断られずに届いたページなら、次からも証しは要らない。
-        const need_clearance = for (attempts.items) |a| {
+        const need_clearance = for (own_attempts.items) |a| {
             if (a.tier == .http and a.defect != .blocked) break false;
         } else true;
         var fetched: Fetched = if (tier == .js) try engine.runScripts(shell.?, budget, as) else try engine.fetch(tier, url, budget, .{ .as = as, .collect = need_clearance, .queued_ms = &queued_ms, .place = &place });
@@ -750,26 +755,81 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
         if (opts.tier == null and !tier.atLeast(.browser) and selected != null and selected.?.len == 0 and fetched.page.extract.defect == .none)
             fetched.page.markThin();
 
-        const decision = judge.decide(.{
+        var decision = judge.decide(.{
             .tier = tier,
             .requested_url = url,
             .outcome = switch (fetched) {
                 .page => |p| .{ .page = .{ .response = p.response, .extract = p.extract, .cleared = p.passedCheck(), .scripts_drew = p.scripts_drew, .js_clean_idle = p.js_clean_idle, .drawn_before = p.drawn_before } },
                 .failed => |f| .{ .failed = .{ .kind = f.kind, .elapsed_ms = elapsed } },
             },
-            .attempts = attempts.items,
+            .attempts = own_attempts.items,
             .learned = learned,
             .scripts_runnable = opts.tier == null and !opts.no_js and fetched == .page and hasScripts(fetched.page),
             .identity_left = untried.count() > 0,
             .remaining_ms = tiers_ms -| elapsedSince(io, live_since),
         });
-        try attempts.append(arena, decision.attempt);
-        if (!tier.atLeast(.browser)) attempts.items[attempts.items.len - 1].identity = identity;
+        var attempt = decision.attempt;
+        if (!tier.atLeast(.browser)) attempt.identity = identity;
+        try attempts.append(arena, attempt);
+        try own_attempts.append(arena, attempt);
         if (decision.action != .accept and fetched == .page) if (try excerptOf(arena, fetched.page.extract)) |text| {
             excerpt = text;
         };
+        if (fetched == .page and fetched.page.extract.paywalled) paywalled = true;
         // スクリプトを動かせば足りるかもしれないので、Cookie が役に立ったかはまだ決めない。
         if (replayed and decision.action != .escalate_js) recordReplay(store.?, site.?, decision.attempt, now);
+
+        var is_alternate = false;
+        if (may_try_alternate and tier == .http and fetched == .page and wantsAlternate(decision)) alternate: {
+            may_try_alternate = false;
+            const page = &fetched.page;
+            const html = if (page.is_html) try utf8Html(arena, page.response) else "";
+            switch (decision.attempt.defect) {
+                // 断られたときは最後の手段。名乗りが残っている間は、段を上げる機会を先に残す。
+                .blocked => if (untried.count() > 0) break :alternate,
+                // 薄いだけなら、ページが自分で軽い表現を指しているときだけ。
+                .thin, .empty => if (try ampUrl(arena, html, page.response.final_url) == null) break :alternate,
+                // ログインの要求と HTTP の誤りは、名乗りを替えても直らない。
+                else => {},
+            }
+            const candidates = try alternateUrls(arena, url, page.response.final_url, html, opts, true);
+            if (candidates.len == 0) break :alternate;
+            const regained = place.take(io);
+            started += regained;
+            live_since += regained;
+            if (turns) |s| engine.pause(try waitForTurn(s, io, site.?, opts, tiers_ms -| elapsedSince(io, live_since)) orelse break :alternate);
+            const asked = nowMs(io);
+            const time_ms = @min(budgetMs(.http, tiers_ms -| elapsedSince(io, live_since), true), max_endpoint_ms);
+            // 2 つまで。翻訳とアーカイブは当たり外れが大きく、片方だけでは届かない。
+            const limit: usize = 2;
+            for (candidates[0..@min(candidates.len, limit)]) |candidate| {
+                var found = try engine.fetchAlternate(url, candidate, time_ms, as) orelse continue;
+                defer if (found == .page) found.page.deinit(gpa);
+                const alternate_ms = elapsedSince(io, asked);
+                if (found == .page) found.page.response.elapsed_ms = alternate_ms;
+                const judged = judge.decide(.{
+                    .tier = .http,
+                    .requested_url = candidate,
+                    .outcome = switch (found) {
+                        .page => |p| .{ .page = .{ .response = p.response, .extract = p.extract } },
+                        .failed => |f| .{ .failed = .{ .kind = f.kind, .elapsed_ms = alternate_ms } },
+                    },
+                    .remaining_ms = 0,
+                });
+                try attempts.append(arena, judged.attempt);
+                attempts.items[attempts.items.len - 1].identity = identity;
+                if (judged.action != .accept) continue;
+                const moved_to = found.page.response.final_url;
+                // `/print/` を知らないサイトは、トップページへ移すことがある。
+                if (!sameDocument(candidate, moved_to) and !sameUrl(moved_to, url)) continue;
+                if (decision.attempt.defect != .blocked and found.page.extract.text_len <= page.extract.text_len) continue;
+                if (store) |s| if (try lostContent(s, arena, url, found.page.extract.markdown)) continue;
+                std.mem.swap(Page, page, &found.page);
+                decision = judged;
+                is_alternate = true;
+                break;
+            }
+        }
 
         const reason = switch (fetched) {
             .failed => |f| f.detail,
@@ -786,6 +846,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                     .attempts = attempts.items,
                     .error_kind = .select_no_match,
                     .error_message = try std.fmt.allocPrint(arena, "--select に合う要素がありません: {s}", .{opts.select.?}),
+                    .paywalled = page.extract.paywalled,
                 };
                 const links = if (opts.view == .links or page.frames.len > 0) try linksOf(arena, page) else null;
                 const facts: cli.Metadata = if (store != null or opts.format == .json or opts.format == .text) try factsOf(arena, page, links) else .{};
@@ -795,7 +856,8 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
                     if (decision.cacheable and !page.cut_short) {
                         s.put(url, cache_format, data) catch |err| warnCache(err);
                         // Cookie が切れれば HTTP では取れなくなるので、段の学習には数えない。
-                        if (host) |h| if (!replayed) {
+                        // 代替表現で取れたことは、頼まれたページを HTTP で取れることを意味しない。
+                        if (host) |h| if (!replayed and !is_alternate) {
                             s.recordSuccess(h, tier, now) catch |err| warnCache(err);
                             if (!tier.atLeast(.browser) and identity != (known_identity orelse .chrome)) s.recordIdentity(h, identity, now) catch |err| warnCache(err);
                         };
@@ -855,7 +917,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             // ページや回線の問題で、段の選び方は間違っていない。
             .invalid_url, .network_error, .http_error, .unsupported_type, .needs_login => {},
             // 429 は混雑を表すだけで、段の選び間違いではない。
-            else => for (attempts.items) |a| if (a.status != 429) s.recordFailure(h, a.tier) catch |err| warnCache(err),
+            else => for (own_attempts.items) |a| if (a.status != 429) s.recordFailure(h, a.tier) catch |err| warnCache(err),
         };
     }
     var report: cli.Report = failed: {
@@ -892,7 +954,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             };
             if (stale) |page| break :failed try cachedReport(arena, opts.url, .stale_cache, page.data, 0);
         }
-        break :failed .{ .url = opts.url, .tier = tier, .status = if (attempts.items.len > 0) statusOrNull(attempts.items[attempts.items.len - 1].status) else null };
+        break :failed .{ .url = opts.url, .tier = tier, .status = if (own_attempts.getLastOrNull()) |last| statusOrNull(last.status) else null };
     };
     report.elapsed_ms = elapsedSince(io, started);
     report.attempts = attempts.items;
@@ -902,6 +964,7 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
     if (!report.ok()) {
         report.rate_limited = rate_limited;
         report.body_excerpt = excerpt;
+        report.paywalled = paywalled;
     }
     return report;
 }
@@ -911,6 +974,143 @@ const max_excerpt_chars = 300;
 const min_archive_ms = 2_000;
 /// 断り続けるサイトがブラウザの段で時間を使い切らないよう、写しのために残す時間。
 const archive_reserve_ms = 8_000;
+
+/// 選ぶ要素、リンク、HTML は、頼まれたページそのもののものを返す。段を固定した取得は、その段の結果を確かめるためのもの。
+fn mayUseAlternate(opts: cli.AutoOptions) bool {
+    if (!opts.alternate) return false;
+    return opts.tier == null and opts.post == null and opts.select == null and opts.wait_for == null and opts.view != .links and opts.format != .html;
+}
+
+/// 本文が薄いか、断られて、ほかの名乗りも残っていないか。要求を減らすよう求めるホストには、もう頼まない。
+fn wantsAlternate(decision: judge.Decision) bool {
+    if (decision.action == .accept or decision.action == .change_identity or decision.rate_limit != null) return false;
+    return switch (decision.attempt.defect) {
+        .thin, .empty, .blocked, .needs_login, .http_error => true,
+        else => false,
+    };
+}
+
+/// 同じ内容の軽い表現がありそうな URL を、確かな順に並べる。`url` 自身と重複は除く。`page_url` は `html` が届いた URL。
+/// `wants_outside` は、手元の控えより外部の写しを先に並べるか。断られたときは、同じホストの推測より写しが当たる。
+fn alternateUrls(arena: Allocator, url: []const u8, page_url: []const u8, html: []const u8, opts: cli.AutoOptions, wants_outside: bool) Allocator.Error![]const []const u8 {
+    const page = std.mem.sliceTo(url, '#');
+    const path_end = std.mem.findScalar(u8, page, '?') orelse page.len;
+    const query_part = page[path_end..];
+    const joint: []const u8 = if (query_part.len == 0) "?" else if (query_part.len == 1 or std.mem.endsWith(u8, query_part, "&")) "" else "&";
+    const slash: []const u8 = if (std.mem.endsWith(u8, page[0..path_end], "/")) "" else "/";
+    const amp = try ampUrl(arena, html, page_url);
+    const outside = mayAskOutside(page, opts);
+    const amp_only: ?[]const u8 = if (amp != null and (http.keepsSecrets(url, amp.?) or (opts.headers.len == 0 and opts.cookie == null and isWithin(hostOf(amp.?).?, siteOf(url))))) amp else null;
+    const output = try std.mem.concat(arena, u8, &.{ page, joint, "output=1" });
+    const print_query = try std.mem.concat(arena, u8, &.{ page, joint, "print=1" });
+    const print_path = try std.mem.concat(arena, u8, &.{ page[0..path_end], slash, "print/", query_part });
+    const translated: ?[]const u8 = if (outside) try translateUrl(arena, page) else null;
+    const archived: ?[]const u8 = if (outside) try std.mem.concat(arena, u8, &.{ "https://archive.ph/newest/", page }) else null;
+    const all: []const ?[]const u8 = if (wants_outside)
+        &[_]?[]const u8{ amp_only, archived, translated, output, print_query, print_path }
+    else
+        &[_]?[]const u8{ amp_only, output, print_query, print_path };
+
+    var urls: std.ArrayList([]const u8) = .empty;
+    next: for (all) |candidate| {
+        const found = candidate orelse continue;
+        if (sameUrl(found, url)) continue;
+        for (urls.items) |known| if (sameUrl(found, known)) continue :next;
+        try urls.append(arena, found);
+    }
+    return urls.items;
+}
+
+/// 外部の写しへ URL を渡してよいか。利用者のヘッダと Cookie が要るページと、手元のネットワークのホストは渡さない。
+fn mayAskOutside(url: []const u8, opts: cli.AutoOptions) bool {
+    if (opts.headers.len > 0 or opts.cookie != null) return false;
+    const host = hostOf(url) orelse return false;
+    const start = (scan.find(url, "://") orelse return false) + "://".len;
+    const end = std.mem.findAnyPos(u8, url, start, "/?") orelse url.len;
+    // ポートとユーザー情報は、翻訳プロキシのホスト名に写せない。
+    if (!std.ascii.eqlIgnoreCase(url[start..end], host)) return false;
+    const dot = std.mem.findScalarLast(u8, host, '.') orelse return false;
+    return dot + 1 < host.len and !std.ascii.isDigit(host[dot + 1]);
+}
+
+/// Google 翻訳のプロキシでの URL。ホストの `.` を `-` に、もとからある `-` を `--` に替える。`url` にフラグメントはない。
+fn translateUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
+    const host = hostOf(url).?;
+    const dashed = try std.mem.replaceOwned(u8, arena, host, "-", "--");
+    std.mem.replaceScalar(u8, dashed, '.', '-');
+    const rest = url[scan.find(url, "://").? + "://".len + host.len ..];
+    const path, const query_part = std.mem.cutScalar(u8, rest, '?') orelse .{ rest, "" };
+    const joint = if (query_part.len == 0 or std.mem.endsWith(u8, query_part, "&")) "" else "&";
+    return arena.print("https://{s}.translate.goog{s}?{s}{s}_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", .{ dashed, if (path.len == 0) "/" else path, query_part, joint });
+}
+
+/// `<link rel="amphtml">` が指す、http か https の絶対 URL。
+fn ampUrl(arena: Allocator, html: []const u8, page_url: []const u8) Allocator.Error!?[]const u8 {
+    if (scan.findIgnoreCasePos(html, 0, "amphtml") == null) return null;
+    const doc = lexbor.Document.parse(html) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    defer doc.deinit();
+    const links = lexbor.findSelectors(arena, doc.root(), "link[rel~=\"amphtml\" i][href]", 1) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    if (links.len == 0) return null;
+    const href = std.mem.trim(u8, links[0].element().?.anyAttr("href").?, " \t\r\n");
+    if (href.len == 0) return null;
+    const base = std.Uri.parse(page_url) catch return null;
+    var buffer = try arena.alloc(u8, href.len + page_url.len + 16);
+    @memcpy(buffer[0..href.len], href);
+    const uri = std.Uri.resolveInPlace(base, href.len, &buffer) catch return null;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return null;
+    const found = try arena.print("{f}", .{uri.fmt(.{ .scheme = true, .authentication = true, .authority = true, .path = true, .query = true })});
+    return if (hostOf(found) != null) found else null;
+}
+
+/// 写しのページが、頼んだ候補そのものか。アーカイブは日時つきの別ホストへ移すので、そこも同じとみなす。
+fn sameDocument(candidate: []const u8, moved_to: []const u8) bool {
+    if (sameUrl(candidate, moved_to)) return true;
+    const from = hostOf(candidate) orelse return false;
+    const to = hostOf(moved_to) orelse return false;
+    return isArchiveHost(from) and isArchiveHost(to);
+}
+
+/// アーカイブのホストか。同じ写しが複数の名前を持つ。
+fn isArchiveHost(host: []const u8) bool {
+    for ([_][]const u8{ "archive.ph", "archive.today", "archive.is", "archive.li", "archive.md", "archive.vn" }) |name| {
+        if (std.ascii.eqlIgnoreCase(host, name) or (host.len > name.len and std.ascii.endsWithIgnoreCase(host, name) and host[host.len - name.len - 1] == '.')) return true;
+    }
+    return false;
+}
+
+/// すでに代替表現を指している URL か。
+fn isAlternateUrl(url: []const u8) bool {
+    const page = std.mem.sliceTo(url, '#');
+    const host = hostOf(page) orelse return false;
+    if (std.ascii.startsWithIgnoreCase(host, "amp.") or isWithin(host, "translate.goog") or isArchiveHost(host)) return true;
+    const path, const query_part = std.mem.cutScalar(u8, page, '?') orelse .{ page, "" };
+    if (std.mem.endsWith(u8, std.mem.trimEnd(u8, path, "/"), "/print")) return true;
+    const stem = std.mem.cutSuffix(u8, path, ".html") orelse path;
+    if (std.mem.endsWith(u8, stem, "-amp") or std.mem.endsWith(u8, stem, ".amp")) return true;
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| if (std.ascii.eqlIgnoreCase(segment, "amp")) return true;
+    var pairs = std.mem.splitScalar(u8, query_part, '&');
+    while (pairs.next()) |pair| {
+        for ([_][]const u8{ "output=1", "print=1", "amp", "amp=1", "outputType=amp" }) |known| if (std.ascii.eqlIgnoreCase(pair, known)) return true;
+    }
+    return false;
+}
+
+/// スキーム、`www.`、末尾の `/`、フラグメントの違いを除いて、同じページを指すか。
+fn sameUrl(a: []const u8, b: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(siteOf(a), siteOf(b))) return false;
+    const a_path, const a_query = pathAndQuery(a);
+    const b_path, const b_query = pathAndQuery(b);
+    return std.mem.eql(u8, a_path, b_path) and std.mem.eql(u8, a_query, b_query);
+}
+
+fn pathAndQuery(url: []const u8) struct { []const u8, []const u8 } {
+    const page = std.mem.sliceTo(url, '#');
+    const start = if (scan.find(page, "://")) |at| at + "://".len else 0;
+    const path_start = std.mem.findAnyPos(u8, page, start, "/?") orelse page.len;
+    const path_end = std.mem.findScalarPos(u8, page, path_start, '?') orelse page.len;
+    return .{ std.mem.trimEnd(u8, page[path_start..path_end], "/"), page[path_end..] };
+}
 
 fn mayUseCopy(opts: cli.AutoOptions) bool {
     return opts.archive_fallback and opts.post == null;
@@ -941,7 +1141,7 @@ fn readLocal(arena: Allocator, gpa: Allocator, io: Io, opts: cli.AutoOptions) !c
         if (page.meta) |m| m.deinit();
         gpa.free(page.author);
     }
-    var report: cli.Report = .{ .url = opts.url, .title = try arena.dupe(u8, page.extract.title), .elapsed_ms = elapsedSince(io, started) };
+    var report: cli.Report = .{ .url = opts.url, .title = try arena.dupe(u8, page.extract.title), .elapsed_ms = elapsedSince(io, started), .paywalled = page.extract.paywalled };
     const defect = page.extract.defect;
     if (page.extract.markdown.len == 0 or defect == .unsupported_type) {
         const kind: types.FailKind = if (defect == .none) .empty else defect;
@@ -986,6 +1186,9 @@ fn localType(path: []const u8, body: []const u8) []const u8 {
     return if (std.unicode.utf8ValidateSlice(body)) "text/plain" else "application/octet-stream";
 }
 
+/// `cache.PageData.metadata` に `cli.Metadata` の項目と並べて保存するもの。
+const Marks = struct { paywalled: bool = false };
+
 fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata, reach: cache.Reach, now: i64) Allocator.Error!cache.PageData {
     return .{
         .title = try arena.dupe(u8, page.extract.title),
@@ -995,7 +1198,23 @@ fn pageData(arena: Allocator, page: Page, tier: types.Tier, facts: cli.Metadata,
         .tier = tier,
         .fetched_at = now,
         .reach = reach,
-        .metadata = try std.json.Stringify.valueAlloc(arena, facts, .{}),
+        .metadata = try savedFacts(arena, facts, .{ .paywalled = page.extract.paywalled }),
+    };
+}
+
+fn savedFacts(arena: Allocator, facts: cli.Metadata, marks: Marks) Allocator.Error![]const u8 {
+    const head = try std.json.Stringify.valueAlloc(arena, facts, .{});
+    const tail = try std.json.Stringify.valueAlloc(arena, marks, .{});
+    // 項目が 1 つも無いと `{}` になる。そのまま繋ぐと先頭に `,` が残る。
+    if (std.mem.eql(u8, head, "{}")) return std.mem.concat(arena, u8, &.{ "{", tail[1..] });
+    return std.mem.concat(arena, u8, &.{ head[0 .. head.len - 1], ",", tail[1..] });
+}
+
+/// 保存した JSON から `T` の項目だけを読む。読めなければ、何も分からないものとする。
+fn readSaved(comptime T: type, arena: Allocator, json: []const u8) Allocator.Error!T {
+    return std.json.parseFromSliceLeaky(T, arena, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{},
     };
 }
 
@@ -1094,10 +1313,6 @@ fn budgetMs(tier: types.Tier, remaining_ms: u64, may_escalate: bool) u32 {
 }
 
 fn cachedReport(arena: Allocator, url: []const u8, source: types.CacheSource, data: cache.PageData, elapsed_ms: u64) Allocator.Error!cli.Report {
-    const facts: cli.Metadata = std.json.parseFromSliceLeaky(cli.Metadata, arena, data.metadata, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => .{},
-    };
     return .{
         .url = url,
         .final_url = data.final_url,
@@ -1107,7 +1322,8 @@ fn cachedReport(arena: Allocator, url: []const u8, source: types.CacheSource, da
         .elapsed_ms = elapsed_ms,
         .title = data.title,
         .markdown = data.markdown,
-        .metadata = facts,
+        .metadata = try readSaved(cli.Metadata, arena, data.metadata),
+        .paywalled = (try readSaved(Marks, arena, data.metadata)).paywalled,
     };
 }
 
@@ -1595,6 +1811,27 @@ const Engine = struct {
         return .{ .page = page };
     }
 
+    /// `page_url` の代替表現を取る。開いてはいけないアドレスなら、頼まずに null を返す。
+    fn fetchAlternate(e: *Engine, page_url: []const u8, url: []const u8, timeout_ms: u32, as: Visitor) Allocator.Error!?Fetched {
+        const response = (if (http.keepsSecrets(page_url, url))
+            e.requestAsUser(url, timeout_ms, as, .{})
+        else
+            e.requestPlain(page_url, url, timeout_ms, .{ .identity = as.identity })) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.BlockedAddress => null,
+            else => .{ .failed = .{ .kind = http.failKind(err), .detail = @errorName(err) } },
+        };
+        errdefer http.freeResponse(e.gpa, response);
+        const extracted = extractResponse(e.gpa, response) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseFailed => {
+                http.freeResponse(e.gpa, response);
+                return .{ .failed = .{ .kind = .empty, .detail = @errorName(err) } };
+            },
+        };
+        return .{ .page = extracted.page(response) };
+    }
+
     /// 本文の薄いページが、フレームワークのデータを同じオリジンの決まった URL から読むなら、それを取る。
     /// 候補は確かなものから 1 回ずつ試し、本文がそろうか `max_endpoint_ms` を過ぎたらやめる。
     fn readDataEndpoints(e: *Engine, page: *Page, page_deadline: i64, identity: types.Identity) Allocator.Error!void {
@@ -1628,6 +1865,8 @@ const Engine = struct {
             error.ParseFailed => return,
         };
         if (found.text_len > page.extract.text_len) {
+            // データには JSON-LD がない。
+            found.paywalled = page.extract.paywalled;
             // 題名は、ページ自身のものがあればそれを使う。
             if (page.extract.title.len > 0) std.mem.swap([]const u8, &found.title, &page.extract.title);
             std.mem.swap(types.ExtractResult, &found, &page.extract);
@@ -1686,6 +1925,7 @@ const Engine = struct {
             try markdown.appendSlice(arena, part.result.markdown);
             joined.text_len += part.result.text_len;
             joined.heading_count += part.result.heading_count;
+            if (part.result.paywalled) joined.paywalled = true;
             if (joined.defect != .none) joined.defect = part.result.defect;
         }
         if (joined.defect != .none) return;
@@ -2552,6 +2792,13 @@ const FakeEngine = struct {
     api: ?Reply = null,
     /// 消えたページの写し。
     archived: ?[]const u8 = null,
+    /// 代替表現が返すもの。null なら、代替表現を開けないことにする。
+    alternate: ?Reply = null,
+    /// 代替表現が移った先。
+    alternate_moved_to: ?[]const u8 = null,
+    /// 最後に頼まれた代替表現の URL。`Fixture.arena` のもの。
+    alternate_url: ?[]const u8 = null,
+    alternate_calls: usize = 0,
     calls: usize = 0,
     /// あれば、ほかの名乗りの HTTP 段は 403 を受け取る。
     welcome: ?types.Identity = null,
@@ -2644,6 +2891,13 @@ const FakeEngine = struct {
         return .{ .page = fetched.page, .at = "2020-01-02T03:04:05Z", .url = "https://web.archive.org/web/20200102030405/" ++ test_url };
     }
 
+    fn fetchAlternate(e: *FakeEngine, _: []const u8, url: []const u8, _: u32, as: Visitor) Allocator.Error!?Fetched {
+        var alternate: FakeEngine = .{ .http = e.alternate orelse return null };
+        e.alternate_url = url;
+        e.alternate_calls += 1;
+        return try alternate.fetch(.http, e.alternate_moved_to orelse url, 0, .{ .as = as });
+    }
+
     fn runScripts(e: *FakeEngine, shell: Page, timeout_ms: u32, as: Visitor) Allocator.Error!Fetched {
         return e.fetch(.js, shell.response.final_url, timeout_ms, .{ .as = as });
     }
@@ -2727,6 +2981,137 @@ test "空の HTTP 応答はブラウザ段へ上がり、次は最初からブ�
     const second = try f.run(.{ .url = test_url, .max_age = .refetch });
     try testing.expectEqual(@as(usize, 1), second.attempts.len);
     try testing.expectEqual(types.Tier.browser, second.attempts[0].tier);
+}
+
+test "代替表現の候補は、amphtml、output、print、/print/、翻訳、アーカイブの順に並び、重複しない" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opts: cli.AutoOptions = .{ .url = "" };
+    const test_translated = "https://example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja";
+    const test_archived = "https://archive.ph/newest/" ++ test_url;
+    const Case = struct { []const u8, []const u8, []const []const u8 };
+    for ([_]Case{
+        .{ "https://www.example.com/a", "<link rel=\"AMPHTML\" href=\"/amp/a?x=1&amp;y=2\">", &.{ "https://www.example.com/amp/a?x=1&y=2", "https://archive.ph/newest/https://www.example.com/a", "https://www-example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://www.example.com/a?output=1", "https://www.example.com/a?print=1", "https://www.example.com/a/print/" } },
+        .{ "https://www.example.com/a", "<link rel=amphtml href=//amp.example.com/a>", &.{ "https://amp.example.com/a", "https://archive.ph/newest/https://www.example.com/a", "https://www-example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://www.example.com/a?output=1", "https://www.example.com/a?print=1", "https://www.example.com/a/print/" } },
+        .{ "https://example.com/a/?q=1#top", "", &.{ "https://archive.ph/newest/https://example.com/a/?q=1", "https://example-com.translate.goog/a/?q=1&_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://example.com/a/?q=1&output=1", "https://example.com/a/?q=1&print=1", "https://example.com/a/print/?q=1" } },
+        .{ "https://example.com", "", &.{ "https://archive.ph/newest/https://example.com", "https://example-com.translate.goog/?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", "https://example.com?output=1", "https://example.com?print=1", "https://example.com/print/" } },
+        // 自分自身、ほかの候補と同じもの、ほかのサイト、開けないもの。
+        .{ test_url, "<link rel=amphtml href=/a>", &.{ test_archived, test_translated, test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
+        // amp の URL が `?print=1` そのものなので、あとの `?print=1` は重複で消える。
+        .{ test_url, "<link rel=amphtml href='/a?print=1'>", &.{ test_url ++ "?print=1", test_archived, test_translated, test_url ++ "?output=1", test_url ++ "/print/" } },
+        .{ test_url, "<link rel=amphtml href=https://other.test/a>", &.{ test_archived, test_translated, test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
+        .{ test_url, "<link rel=amphtml href=javascript:x>", &.{ test_archived, test_translated, test_url ++ "?output=1", test_url ++ "?print=1", test_url ++ "/print/" } },
+    }) |case| {
+        const urls = try alternateUrls(arena, case[0], case[0], case[1], opts, true);
+        try testing.expectEqual(case[2].len, urls.len);
+        for (case[2], urls) |expected, url| try testing.expectEqualStrings(expected, url);
+    }
+    // 利用者の Cookie は、別のホストへ送れない。
+    var private = opts;
+    private.cookie = "a=1";
+    try testing.expectEqual(3, (try alternateUrls(arena, test_url, test_url, "<link rel=amphtml href=https://amp.example.com/a>", private, false)).len);
+
+    // 断られたときは、同じホストの推測より写しを先に置く。
+    const blocked_order = try alternateUrls(arena, "https://www.example.com/a", "https://www.example.com/a", "<link rel=amphtml href=/amp/a>", opts, true);
+    try testing.expectEqualStrings("https://www.example.com/amp/a", blocked_order[0]);
+    try testing.expect(std.ascii.startsWithIgnoreCase(blocked_order[1], "https://archive.ph/newest/"));
+    try testing.expectEqualStrings("https://www-example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", blocked_order[2]);
+    try testing.expectEqualStrings("https://www.example.com/a?output=1", blocked_order[3]);
+
+    // もとの `-` は `--` にして、`.` から替えたものと区別する。
+    try testing.expectEqualStrings("https://my--news-example-com.translate.goog/a?q=1&_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", try translateUrl(arena, "https://my-news.example.com/a?q=1"));
+    // 手元のネットワークのホストと、ポートかユーザー情報の付いた URL は、外部へ渡さない。
+    for ([_][]const u8{ "http://localhost/a", "http://192.168.0.1/a", "http://[::1]/a", "https://example.com:8443/a", "https://u:p@example.com/a" }) |url|
+        try testing.expect(!mayAskOutside(url, opts));
+
+    for ([_][]const u8{ "https://a.test/x?output=1", "https://a.test/x?q=1&print=1", "https://a.test/x/print/", "https://a.test/x/print?q", "https://a.test/amp/x", "https://amp.a.test/x", "https://a.test/x-amp.html", "https://a.test/x?outputType=amp", test_translated, test_archived }) |url|
+        try testing.expect(isAlternateUrl(url));
+    for ([_][]const u8{ test_url, "https://a.test/blueprint/", "https://a.test/lamp?print=10", "https://camp.test/", "https://translate.goog.test/a", "https://myarchive.ph/a" }) |url|
+        try testing.expect(!isAlternateUrl(url));
+}
+
+test "薄いか断られたページは、代替表現を 1 回だけ試し、本文が増えたときだけ使う" {
+    const amp = "<link rel=amphtml href=/amp/a>";
+    const amp_url = "https://example.com/amp/a";
+    const Reply = FakeEngine.Reply;
+    const thin: Reply = .{ .page = .{ .body = amp ++ "<p>短い</p>" } };
+    const denied: Reply = .{ .page = .{ .status = 403, .body = "denied" } };
+    const full: Reply = .{ .page = .{ .body = article } };
+    for ([_]struct { Reply, Reply, ?[]const u8, []const u8, bool, usize }{
+        .{ thin, full, null, amp_url, true, 1 },
+        // 断られたときは、用意した候補を順に試し、通った所で止める。
+        .{ denied, full, null, "https://archive.ph/newest/https://example.com/a", true, 2 },
+        // ログインを求められても、ページが軽い表現を指していれば写しを試す。
+        .{ .{ .page = .{ .status = 401, .body = "Please log in" } }, full, null, "https://archive.ph/newest/https://example.com/a", true, 1 },
+        // 増えないもの、断られたもの、届かないもの、別のページへ移ったもの。
+        .{ thin, thin, null, "https://archive.ph/newest/https://example.com/a", false, 2 },
+        .{ thin, denied, null, "https://archive.ph/newest/https://example.com/a", false, 2 },
+        .{ thin, .{ .failed = .timeout }, null, "https://archive.ph/newest/https://example.com/a", false, 2 },
+        .{ thin, full, "https://example.com/", "https://archive.ph/newest/https://example.com/a", false, 2 },
+    }) |case| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        f.engine.http = case[0];
+        f.engine.alternate = case[1];
+        f.engine.alternate_moved_to = case[2];
+        f.engine.browser = full;
+        const report = try f.run(.{ .url = test_url, .alternate = true });
+        try testing.expect(report.ok());
+        try testing.expect(f.engine.alternate_calls >= 1);
+        try testing.expectEqualStrings(case[3], f.engine.alternate_url.?);
+        try testing.expectEqual(types.CacheSource.live, report.source.?);
+        try testing.expectEqual(@as(types.Tier, if (case[4]) .http else .browser), report.tier.?);
+        try testing.expectEqualStrings(if (case[4]) case[3] else test_url, report.final_url.?);
+        // 起点の次から、試した数だけが並ぶ。最後の 1 件が、いま試した候補。
+        try testing.expectEqual(types.Tier.http, report.attempts[case[5]].tier);
+        // 頼まれたページを HTTP で取れたことにはしない。
+        if (case[4]) try testing.expectEqual(null, try f.store.preferredTier("example.com", unixNow(testing.io)));
+    }
+
+    var f: Fixture = try .init();
+    defer f.deinit();
+    f.engine.alternate = full;
+    // 足りているページ、待つよう求めるホスト、代替表現の URL、利用者が中身を決めた取得では試さない。
+    f.engine.http = full;
+    _ = try f.call(null, .{ .url = test_url, .alternate = true });
+    f.engine.http = thin;
+    f.engine.browser = full;
+    _ = try f.call(null, .{ .url = test_url ++ "?output=1", .alternate = true });
+    _ = try f.call(null, .{ .url = test_url, .tier = .http, .alternate = true });
+    _ = try f.call(null, .{ .url = test_url, .select = "p", .alternate = true });
+    // 既定では、薄いページでも断られたページでも試さない。
+    _ = try f.call(null, .{ .url = test_url });
+    f.engine.http = denied;
+    _ = try f.call(null, .{ .url = test_url });
+    f.engine.http = .{ .page = .{ .status = 429, .body = "slow down" } };
+    _ = try f.call(null, .{ .url = test_url, .timeout_ms = 1_500, .alternate = true });
+    try testing.expectEqual(0, f.engine.alternate_calls);
+}
+
+test "代替表現の URL を実際に取りに行き、別のホストには利用者のヘッダを渡さない" {
+    var web: FakeWeb = undefined;
+    try web.start("127.0.0.1", &.{
+        .{ "/a", "text/html", "<link rel=amphtml href=/amp/a><p>短い</p>" },
+        .{ "/amp/a", "text/html", article },
+    });
+    defer web.stop();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var engine = testEngine(&env);
+    defer engine.deinit();
+    engine.opts.headers = &.{"Authorization: Bearer hdr-secret"};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const url = try web.url(arena.allocator(), "/a");
+    const report = try runAuto(arena.allocator(), testing.allocator, testing.io, null, null, &engine, .{ .url = url, .headers = engine.opts.headers, .alternate = true });
+    try testing.expect(report.ok());
+    try testing.expectEqualStrings(try web.url(arena.allocator(), "/amp/a"), report.final_url.?);
+    try testing.expectEqual(2, report.attempts.len);
+    try testing.expectEqual(2, std.mem.count(u8, web.log.items, "hdr-secret"));
+    // 公開のページが指す内部のアドレスは開かない。
+    try testing.expectEqual(null, try engine.fetchAlternate(test_url, try web.url(arena.allocator(), "/amp/a"), 2_000, .{}));
+    try testing.expectEqual(2, std.mem.count(u8, web.log.items, "GET "));
 }
 
 test "ブラウザ段でも拒否されたら headed 段へ上がる" {
@@ -3186,6 +3571,50 @@ test "失敗したら、サイトが返した文章の先頭と、やり直す�
     const locked = try f.call(null, .{ .url = "https://b.example/" });
     try testing.expectEqual(5, locked.exitCode());
     try testing.expectEqual(1, locked.attempts.len);
+}
+
+test "JSON-LD の有料の印は、成功でも失敗でも JSON に出て、代わりに読んだページではそのページのものになる" {
+    const mark = "<link rel=amphtml href=/amp/a><script type='application/ld+json'>{\"@type\":\"NewsArticle\",\"isAccessibleForFree\":false}</script>";
+    const Reply = FakeEngine.Reply;
+    const free: Reply = .{ .page = .{ .body = article } };
+    const paid: Reply = .{ .page = .{ .body = mark ++ article } };
+    const teaser: Reply = .{ .page = .{ .body = mark ++ "<p>短い</p>" } };
+    const denied: Reply = .{ .page = .{ .status = 403, .body = "denied" } };
+    // HTTP の段、それより上の段、代替表現、写し。
+    for ([_]struct { Reply, Reply, ?Reply, ?[]const u8, ?types.CacheSource, bool }{
+        .{ paid, denied, null, null, .live, true },
+        .{ free, denied, null, null, .live, false },
+        // 上の段が断られても、HTTP の段で見つけた印を伝える。
+        .{ teaser, denied, null, null, null, true },
+        .{ denied, denied, null, null, null, false },
+        .{ teaser, denied, free, null, .live, false },
+        .{ teaser, denied, paid, null, .live, true },
+        .{ teaser, denied, null, article, .archive, false },
+        .{ denied, denied, null, mark ++ article, .archive, true },
+    }) |case| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        f.engine = .{ .http = case[0], .js = case[1], .browser = case[1], .headed = case[1], .alternate = case[2], .archived = case[3] };
+        const opts: cli.AutoOptions = .{ .url = test_url, .format = .json, .alternate = case[2] != null, .archive_fallback = case[3] != null };
+        const first = try f.run(opts);
+        try testing.expectEqual(case[4], first.source);
+        try expectPaywalled(case[5], first);
+        // キャッシュから返すときも同じ。
+        if (first.source == .live) {
+            const second = try f.run(opts);
+            try testing.expectEqual(types.CacheSource.cached, second.source.?);
+            try expectPaywalled(case[5], second);
+        }
+    }
+}
+
+fn expectPaywalled(expected: bool, report: cli.Report) !void {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cli.writeJsonLine(&out.writer, .{ .format = .json }, report);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(expected, parsed.value.object.get("paywalled").?.bool);
 }
 
 test "--archive-fallback は、消えたページの写しを日付付きで返し、保存しない" {
@@ -4079,6 +4508,7 @@ test "スクリプトが描くページを、ブラウザを使わずに取る" 
     const opts: cli.AutoOptions = .{ .url = url, .no_cache = true, .no_daemon = true, .format = .json, .headers = &.{"Authorization: Bearer hdr-secret"} };
     const report, _ = try f.run(opts);
     try testing.expectEqual(types.Tier.js, report.tier.?);
+    // HTTP、スクリプトの順。軽い表現を指していないので、代替は試さない。
     try testing.expectEqual(2, report.attempts.len);
     try testing.expect(scan.find(report.markdown, "スクリプトが描いた") != null);
     try testing.expectEqualStrings("題名", report.title);
@@ -4091,7 +4521,7 @@ test "スクリプトが描くページを、ブラウザを使わずに取る" 
     plain.no_js = true;
     const skipped, _ = try f.run(plain);
     try testing.expect(!skipped.ok());
-    try testing.expectEqual(types.Tier.browser, skipped.attempts[1].tier);
+    try testing.expectEqual(types.Tier.browser, skipped.attempts[skipped.attempts.len - 1].tier);
 }
 
 test "本文の薄いページは、フレームワークのデータを 1 回だけ読む" {

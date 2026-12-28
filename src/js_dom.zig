@@ -1665,6 +1665,30 @@ const prelude: [:0]const u8 =
     \\accessor(Element.prototype, 'tabIndex', () => -1, noop);
     \\// Without it, bundlers fetch every `<link rel=modulepreload>` themselves.
     \\accessor(Element.prototype, 'relList', function () { return ['link', 'a', 'area', 'form'].includes(N.name(this)) ? relListFor(this) : undefined; });
+    \\// Says which GPU draws, as the browser tier does. It cannot draw, and there is no 2D context.
+    \\const debugInfo = { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 };
+    \\const glParameters = new Map([
+    \\  [0x1F00, 'WebKit'],
+    \\  [0x1F02, 'WebGL 1.0 (OpenGL ES 2.0 Chromium)'],
+    \\  [0x8B8C, 'WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)'],
+    \\  [0x9245, 'Google Inc. (AMD)'],
+    \\  [0x9246, 'ANGLE (AMD, AMD Radeon 680M (radeonsi rembrandt ACO), OpenGL ES 3.2)'],
+    \\]);
+    \\function getContext(type) {
+    \\  if (type !== 'webgl' && type !== 'webgl2') return null;
+    \\  const gl = { canvas: this };
+    \\  define(gl, {
+    \\    VENDOR: 0x1F00, VERSION: 0x1F02, SHADING_LANGUAGE_VERSION: 0x8B8C,
+    \\    getParameter: name => name === 0x1F02 && type === 'webgl2' ? 'WebGL 2.0 (OpenGL ES 3.0 Chromium)' : name === 0x8B8C && type === 'webgl2' ? 'WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)' : glParameters.get(name) ?? null,
+    \\    getExtension: name => name === 'WEBGL_debug_renderer_info' ? debugInfo : null,
+    \\    getSupportedExtensions: () => ['WEBGL_debug_renderer_info'],
+    \\  });
+    \\  return gl;
+    \\}
+    \\accessor(Element.prototype, 'getContext', function () { return N.name(this) === 'canvas' ? getContext : undefined; });
+    \\function WebGLRenderingContext() {}
+    \\function WebGL2RenderingContext() {}
+    \\define(window, { WebGLRenderingContext, WebGL2RenderingContext });
     \\const values = new WeakMap(), valued = new Set(['input', 'textarea', 'select', 'option', 'button', 'li', 'param', 'progress']);
     \\accessor(Element.prototype, 'defaultValue', function () { return N.name(this) === 'textarea' ? N.textOf(this) : N.attr(this, 'value') ?? ''; });
     \\accessor(Element.prototype, 'value', function () {
@@ -2434,15 +2458,24 @@ const prelude: [:0]const u8 =
     \\
     \\class Window extends EventTarget {}
     \\Object.setPrototypeOf(window, Window.prototype);
+    \\const pdf = 'Portable Document Format';
+    \\const plugins = [
+    \\  ['PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['Chrome PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['Chromium PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['Microsoft Edge PDF Viewer', 'internal-pdf-viewer', pdf],
+    \\  ['WebKit built-in PDF', 'internal-pdf-viewer', pdf],
+    \\].map(([name, filename, description]) => ({ name, filename, description, length: 2 }));
+    \\const mimeTypes = ['application/pdf', 'text/pdf'].map(type => ({ type, suffixes: 'pdf', description: pdf, enabledPlugin: plugins[0] }));
     \\define(window, {
     \\  window, self: window, top: window, parent: window, frames: window, frameElement: null, opener: null, closed: false, name: '', length: 0,
     \\  document, history, navigator: { userAgent: N.userAgent, appName: 'Netscape', appVersion: N.userAgent.replace(/^Mozilla\//, ''), product: 'Gecko', vendor: 'Google Inc.',
-    \\    platform: 'Linux x86_64', language: 'ja', languages: ['ja', 'en-US', 'en'], onLine: true, cookieEnabled: true, hardwareConcurrency: 4, maxTouchPoints: 0, plugins: [], mimeTypes: [],
+    \\    platform: 'Linux x86_64', language: 'en-US', languages: ['en-US', 'en', 'ja'], onLine: true, cookieEnabled: true, hardwareConcurrency: 16, deviceMemory: 8, maxTouchPoints: 0, plugins, mimeTypes,
     \\    sendBeacon: () => true, javaEnabled: () => false },
     \\  console: Object.fromEntries(['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'table', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'assert', 'count', 'clear'].map(k => [k, noop])),
     \\  localStorage: new Storage(), sessionStorage: new Storage(),
-    \\  innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 720, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0,
-    \\  screen: { width: 1280, height: 720, availWidth: 1280, availHeight: 720, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0 } },
+    \\  innerWidth: 1920, innerHeight: 1080, outerWidth: 1920, outerHeight: 1080, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0,
+    \\  screen: { width: 2560, height: 1440, availWidth: 2560, availHeight: 1440, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0 } },
     \\  scroll: noop, scrollTo: noop, scrollBy: noop, alert: noop, confirm: () => false, prompt: () => null, open: () => null, close: noop, print: noop, stop: noop, focus: noop, blur: noop, getSelection: () => null,
     \\  postMessage: data => { setTimeout(() => fire(window, 'message', { data, origin: page.origin, source: window }), 0); },
     \\  matchMedia: media => ({ media, matches: false, addListener: noop, removeListener: noop, addEventListener: noop, removeEventListener: noop }),
@@ -2673,7 +2706,7 @@ test "fetch, promises and scripts that throw" {
     try testing.expectEqual(1, result.scripts_skipped);
     try testing.expectEqual(1, result.subrequests);
     // The call of a library that was skipped comes first, but it is harmless.
-    try testing.expectEqualStrings("TypeError: not a function", result.first_error.?);
+    try testing.expectEqualStrings("TypeError: cannot read property 'fillRect' of null", result.first_error.?);
     try testing.expect(result.has_fatal_exception);
     // Two elements with text in each product, and the price beside the name.
     try testing.expectEqual(8, result.nodes_added);
@@ -2992,6 +3025,65 @@ test "selectors" {
         \\SyntaxError
         \\SyntaxError
         \\1,23,4
+    );
+}
+
+test "navigator languages match the Accept-Language header" {
+    try expectOutput("", "out(navigator.language, JSON.stringify(navigator.languages));",
+        \\en-US ["en-US","en","ja"]
+    );
+}
+
+test "navigator reports the plugins and hardware of desktop Chrome" {
+    try expectOutput("",
+        \\out(navigator.plugins.length, navigator.mimeTypes.length, navigator.hardwareConcurrency, navigator.deviceMemory, navigator.maxTouchPoints);
+        \\for (const p of navigator.plugins) out([p.name, p.filename, p.description, p.length].join('|'));
+        \\for (const m of navigator.mimeTypes) out([m.type, m.suffixes, m.description, m.enabledPlugin === navigator.plugins[0]].join('|'));
+    ,
+        \\5 2 16 8 0
+        \\PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\Chrome PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\Chromium PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\Microsoft Edge PDF Viewer|internal-pdf-viewer|Portable Document Format|2
+        \\WebKit built-in PDF|internal-pdf-viewer|Portable Document Format|2
+        \\application/pdf|pdf|Portable Document Format|true
+        \\text/pdf|pdf|Portable Document Format|true
+    );
+}
+
+test "a canvas has WebGL that names the GPU, and no 2D context" {
+    try expectOutput("",
+        \\const canvas = () => document.createElement('canvas');
+        \\for (const type of ['webgl', 'webgl2']) {
+        \\  const gl = canvas().getContext(type), info = gl.getExtension('WEBGL_debug_renderer_info');
+        \\  out(type, info.UNMASKED_VENDOR_WEBGL === 0x9245, info.UNMASKED_RENDERER_WEBGL === 0x9246, gl.getSupportedExtensions().join());
+        \\  for (const name of [info.UNMASKED_VENDOR_WEBGL, info.UNMASKED_RENDERER_WEBGL, gl.VERSION, gl.SHADING_LANGUAGE_VERSION, gl.VENDOR, 1]) out(gl.getParameter(name));
+        \\  out(gl.getExtension('none'));
+        \\}
+        \\const c = canvas();
+        \\out(!!(c.getContext && c.getContext('2d')), typeof document.createElement('div').getContext);
+        \\try { c.getContext('2d').fillRect(0, 0, 1, 1); } catch (e) { out(e.name); }
+        \\out(WebGL2RenderingContext.name);
+    ,
+        \\webgl true true WEBGL_debug_renderer_info
+        \\Google Inc. (AMD)
+        \\ANGLE (AMD, AMD Radeon 680M (radeonsi rembrandt ACO), OpenGL ES 3.2)
+        \\WebGL 1.0 (OpenGL ES 2.0 Chromium)
+        \\WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)
+        \\WebKit
+        \\null
+        \\null
+        \\webgl2 true true WEBGL_debug_renderer_info
+        \\Google Inc. (AMD)
+        \\ANGLE (AMD, AMD Radeon 680M (radeonsi rembrandt ACO), OpenGL ES 3.2)
+        \\WebGL 2.0 (OpenGL ES 3.0 Chromium)
+        \\WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)
+        \\WebKit
+        \\null
+        \\null
+        \\false undefined
+        \\TypeError
+        \\WebGL2RenderingContext
     );
 }
 

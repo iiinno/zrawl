@@ -208,7 +208,7 @@ pub const Browser = struct {
         errdefer profile.delete(gpa, io);
 
         var child_env = try childEnv(arena, env, profile.path, options.screen);
-        const argv = try launchArgs(arena, exe, profile.path, options.screen, if (proxy) |p| p.port else null);
+        const argv = try launchArgs(arena, exe, profile.path, options.screen, hasRenderNode(io), if (proxy) |p| p.port else null);
         var process = Process.spawn(arena, io, argv, &child_env) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
@@ -619,6 +619,10 @@ fn childEnv(arena: Allocator, env: *const Environ.Map, profile_dir: []const u8, 
     return map;
 }
 
+/// 3 つの層で同じ言語を名乗る。`HeaderLines.accept_language` と `js_dom.zig` も同じ値。
+/// CDP の `acceptLanguage` は、Brave が自前の `;q=` を足すので品質を書かない。
+const accept_language_cdp = "en-US,en,ja";
+
 const base_flags = [_][]const u8{
     "--remote-debugging-port=0",
     "--no-first-run",
@@ -649,6 +653,10 @@ const base_flags = [_][]const u8{
     // コンテナの小さな /dev/shm があふれると、レンダラが落ちる。
     "--disable-dev-shm-usage",
     "--window-size=1920,1080",
+    "--force-device-scale-factor=1",
+    "--lang=en-US",
+    // 起動フラグだけでは、UA を上書きしたときに消える。`userAgentParams` も同じ値を渡す。
+    "--accept-lang=en-US,en;q=0.9,ja;q=0.8",
     // WebRTC の UDP はプロキシの対象外なので止める。プロキシは取得ごとにも付くので、常に要る。
     // 古い Chromium では後者の名前だった。
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -667,7 +675,14 @@ fn isHeadless(screen: Screen) bool {
     return screen == .headless or (screen == .unseen and sys.os != .linux);
 }
 
-fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen: Screen, proxy_port: ?u16) Allocator.Error![]const []const u8 {
+/// 画面なしの Linux で、GPU に描かせられるか。
+fn hasRenderNode(io: Io) bool {
+    if (sys.os != .linux) return false;
+    Io.Dir.cwd().access(io, "/dev/dri/renderD128", .{ .read = true, .write = true }) catch return false;
+    return true;
+}
+
+fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen: Screen, render_node: bool, proxy_port: ?u16) Allocator.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, &.{
         exe,
@@ -682,6 +697,12 @@ fn launchArgs(arena: Allocator, exe: []const u8, profile_dir: []const u8, screen
         .unseen => if (sys.os == .linux) &.{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" } else &.{"--headless=new"},
         .window => if (sys.os == .linux) &.{"--ozone-platform-hint=auto"} else &.{},
     });
+    // 既定の `gl` は X を要し、SwiftShader に落ちる。`gl-egl` は画面がなくても GPU で描く。
+    // GPU がないときに付けると、Mesa のソフトウェア描画になり、Chrome がそれを断って WebGL がなくなる。
+    // ノードがあっても同じことが起きうるので、断らせない。
+    if (sys.os == .linux and screen == .unseen and render_node) {
+        try args.appendSlice(arena, &.{ "--use-angle=gl-egl", "--ignore-gpu-blocklist" });
+    }
     if (proxy_port) |port| {
         try args.append(arena, try std.fmt.allocPrint(arena, "--proxy-server=http://127.0.0.1:{d}", .{port}));
         try args.appendSlice(arena, &proxy_flags);
@@ -1694,6 +1715,9 @@ const Session = struct {
     /// `navigator.userAgentData` が空になり、User-Agent と食い違う。
     fn userAgentParams(user_agent: []const u8) struct {
         userAgent: []const u8,
+        /// `--accept-lang` は起動フラグなので、ここで上書きすると消える。Brave はこの値に自前の
+        /// `;q=0.9` を足すので、ここでは品質を書かない。
+        acceptLanguage: []const u8 = accept_language_cdp,
         userAgentMetadata: struct {
             platform: []const u8 = "Linux",
             platformVersion: []const u8 = "",
@@ -1705,6 +1729,17 @@ const Session = struct {
     } {
         return .{ .userAgent = user_agent };
     }
+
+    /// `--window-size` と `--force-device-scale-factor` に合わせる。フラグだけでは、`screen` が実行環境の値になる。
+    const device_metrics = .{
+        .width = 1920,
+        .height = 1080,
+        .deviceScaleFactor = 1,
+        .mobile = false,
+        .screenWidth = 2560,
+        .screenHeight = 1440,
+        .screenOrientation = .{ .type = "landscapePrimary", .angle = 0 },
+    };
 
     /// `proxy_port` があれば、このコンテキストだけ起動時のプロキシの代わりにそこへ通す。
     fn createContext(s: *Session, proxy_port: ?u16) FetchError![]const u8 {
@@ -1728,6 +1763,7 @@ const Session = struct {
         _ = try s.call(s.page, "Page.enable", .{});
         _ = try s.call(s.page, "Page.setLifecycleEventsEnabled", .{ .enabled = true });
         _ = try s.call(s.page, "Inspector.enable", .{});
+        _ = try s.call(s.page, "Emulation.setDeviceMetricsOverride", device_metrics);
         if (s.user_agent) |ua| _ = try s.call(s.page, "Emulation.setUserAgentOverride", userAgentParams(ua));
         _ = try s.call(s.page, "Target.setAutoAttach", auto_attach);
         const patterns: []const FetchPattern = if (s.extra_headers.len > 0) &all_requests else if (s.filter == .smart) &page_requests else return;
@@ -2341,14 +2377,14 @@ test "プロキシを使うときだけ、迂回を塞ぐフラグを付ける" 
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const guarded = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, 4321));
+    const guarded = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, true, 4321));
     for ([_][]const u8{
         "--proxy-server=http://127.0.0.1:4321",                "--proxy-bypass-list=<-loopback>",
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     }) |flag| try testing.expect(std.mem.find(u8, guarded, flag) != null);
     // 名前解決を止めるフラグは、プロキシと併用すると何も開けなくなる。
     try testing.expect(std.mem.find(u8, guarded, "--host-resolver-rules") == null);
-    const direct = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, null));
+    const direct = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", .headless, true, null));
     try testing.expect(std.mem.find(u8, direct, "proxy") == null);
     // 取得ごとの上流プロキシを、WebRTC が迂回しない。
     try testing.expect(std.mem.find(u8, direct, "--webrtc-ip-handling-policy=disable_non_proxied_udp") != null);
@@ -2358,11 +2394,30 @@ test "headed 段は窓を出さず、WebGL を失わない" {
     if (comptime sys.os != .linux) return error.SkipZigTest;
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
-    const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", .unseen, null));
+    const headed = try std.mem.join(scratch.allocator(), "\n", try launchArgs(scratch.allocator(), "/c", "/p", .unseen, false, null));
     for ([_][]const u8{ "--ozone-platform=headless", "--enable-unsafe-swiftshader" }) |flag| {
         try testing.expect(std.mem.find(u8, headed, flag) != null);
     }
     try testing.expect(std.mem.find(u8, headed, "--headless") == null);
+}
+
+test "GPU で描くのは、画面を出さない headed 段で描画ノードがあるときだけ" {
+    if (comptime sys.os != .linux) return error.SkipZigTest;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    for ([_]struct { Screen, bool, bool }{
+        .{ .unseen, true, true },
+        .{ .unseen, false, false },
+        .{ .window, true, false },
+        .{ .headless, true, false },
+    }) |case| {
+        const screen, const render_node, const want = case;
+        const args = try std.mem.join(arena, "\n", try launchArgs(arena, "/c", "/p", screen, render_node, null));
+        for ([_][]const u8{ "--use-angle=gl-egl", "--ignore-gpu-blocklist" }) |flag| {
+            try testing.expectEqual(want, std.mem.find(u8, args, flag) != null);
+        }
+    }
 }
 
 test "Chrome は明示・環境変数・PATH の順に探し、明示が無効なら失敗する" {
@@ -2514,7 +2569,7 @@ const FakeChrome = struct {
         defer command.deinit();
         const method = command.value.method;
         if (!std.mem.eql(u8, method, "Runtime.evaluate")) try f.log.print(gpa, "{s}\n", .{method});
-        for ([_][]const u8{ "Network.setCookie", "Storage.setCookies", "Fetch.continueRequest", "Target.createBrowserContext" }) |logged| {
+        for ([_][]const u8{ "Network.setCookie", "Storage.setCookies", "Fetch.continueRequest", "Target.createBrowserContext", "Emulation.setDeviceMetricsOverride" }) |logged| {
             if (std.mem.eql(u8, method, logged)) try f.log.print(gpa, "{f}\n", .{std.json.fmt(command.value.params, .{})});
         }
 
@@ -2679,6 +2734,24 @@ test "取得の一巡: 画像を止め、Network は有効にせず、コンテ�
     // 接続を切ると Chrome が捨てる。
     try testing.expect(std.mem.find(u8, fake.log.items, "\"disposeOnDetach\":true") != null);
     try testing.expectEqual(@as(usize, 1), b.slots.permits);
+}
+
+test "開く前に、画面の値を 1 度だけ固定する" {
+    const io = testing.io;
+    var fake: FakeChrome = try .start();
+    defer fake.deinit();
+    var task = try io.concurrent(FakeChrome.run, .{ &fake, io });
+    var b = fake.browser();
+    var page = try b.fetch(testing.allocator, "https://a.example/", .{ .timeout_ms = 5_000 });
+    defer page.deinit();
+    try task.await(io);
+
+    const log = fake.log.items;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "Emulation.setDeviceMetricsOverride\n"));
+    const sent = std.mem.find(u8, log, "Emulation.setDeviceMetricsOverride\n" ++
+        \\{"width":1920,"height":1080,"deviceScaleFactor":1,"mobile":false,"screenWidth":2560,"screenHeight":1440,"screenOrientation":{"type":"landscapePrimary","angle":0}}
+    ++ "\n").?;
+    try testing.expect(sent < std.mem.find(u8, log, "Page.navigate\n").?);
 }
 
 test "先に作ったページは、遷移だけで使い、1 回で捨てる" {

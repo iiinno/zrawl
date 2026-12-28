@@ -54,16 +54,16 @@ fn profileOf(identity: types.Identity) [:0]const u8 {
     };
 }
 
-/// `profileOf` が送る User-Agent。ページの `navigator.userAgent` を作る側は、これに合わせる。
+/// `identity` で送る User-Agent。ページの `navigator.userAgent` を作る側は、これに合わせる。
 pub fn userAgentOf(identity: types.Identity) [:0]const u8 {
     return switch (identity) {
         .chrome => default_user_agent,
-        .firefox => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0",
+        .firefox => "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
         .safari_ios => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
     };
 }
 
-pub const default_user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
+pub const default_user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
 /// 本文がこれを超えたら、上限までの場所を一度に取る。
 const large_body = 1024 * 1024;
 
@@ -291,7 +291,9 @@ pub const HttpClient = struct {
         const cookie_z = try joinCookies(self.gpa, options);
         defer if (cookie_z) |cookie| freeSecret(self.gpa, cookie);
 
-        const user_agent_z: ?[:0]u8 = if (findHeader(options.extra_headers, "User-Agent") orelse options.user_agent_override) |user_agent| blk: {
+        // 同梱の Chrome と Firefox の既定値は別の OS を名乗る。Safari は既定値のままでよく、上書きすると HTTP/1.1 でのヘッダ名の大文字と小文字が変わる。
+        const own_user_agent: ?[]const u8 = if (options.identity == .safari_ios) null else userAgentOf(options.identity);
+        const user_agent_z: ?[:0]u8 = if (findHeader(options.extra_headers, "User-Agent") orelse options.user_agent_override orelse own_user_agent) |user_agent| blk: {
             if (user_agent.len == 0 or hasControlByte(user_agent)) return error.InvalidHeader;
             break :blk try self.gpa.dupeSentinel(u8, user_agent, 0);
         } else null;
@@ -694,13 +696,15 @@ const HeaderLines = struct {
 
     const type_name = "Content-Type: ";
     const accept_name = "Accept: ";
+    /// `js_dom.zig` の `navigator` と `chrome.zig` の起動フラグも、同じ言語を名乗る。
+    const accept_language = "Accept-Language: en-US,en;q=0.9,ja;q=0.8";
 
     fn init(gpa: std.mem.Allocator, extra: []const []const u8, accept: ?[]const u8, hints: ?ClientHints, post: ?Post) Error!HeaderLines {
-        var text_len = type_name.len + (if (post) |p| p.content_type.len else 0) + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1;
+        var text_len = type_name.len + (if (post) |p| p.content_type.len else 0) + 1 + accept_name.len + (if (accept) |value| value.len else 0) + 1 + accept_language.len + 1;
         for (extra) |line| text_len += line.len + 1;
         const hint_lines: []const []const u8 = if (hints) |*found| &found.lines else &.{};
         for (hint_lines) |line| text_len += line.len + 1;
-        const nodes = try gpa.alloc(HeaderList, extra.len + hint_lines.len + 2);
+        const nodes = try gpa.alloc(HeaderList, extra.len + hint_lines.len + 3);
         errdefer gpa.free(nodes);
         var lines: HeaderLines = .{ .nodes = nodes, .text = try gpa.alloc(u8, text_len) };
         var w: std.Io.Writer = .fixed(lines.text);
@@ -714,6 +718,7 @@ const HeaderLines = struct {
         for (hint_lines) |line| lines.add(&w, &.{line}, "");
         if (post) |p| if (findHeader(extra, "Content-Type") == null) lines.add(&w, &.{ type_name, p.content_type }, "");
         if (accept) |value| if (findHeader(extra, "Accept") == null) lines.add(&w, &.{ accept_name, value }, "");
+        if (findHeader(extra, "Accept-Language") == null) lines.add(&w, &.{accept_language}, "");
         return lines;
     }
 
@@ -1168,7 +1173,7 @@ test "UA を Chrome の別の版に替えると、Sec-CH-UA の版と OS もそ�
         .{},
     }, [_][3][]const u8{
         .{ "User-Agent: " ++ linux_ua, "sec-ch-ua: \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"", "sec-ch-ua-platform: \"Linux\"" },
-        .{ "User-Agent: " ++ default_user_agent, "\"Google Chrome\";v=\"154\"", "sec-ch-ua-platform: \"macOS\"" },
+        .{ "User-Agent: " ++ default_user_agent, "\"Google Chrome\";v=\"154\"", "sec-ch-ua-platform: \"Linux\"" },
     }) |options, expected| {
         var buffer: [64]u8 = undefined;
         freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), options));
@@ -1441,6 +1446,30 @@ fn expectSent(request: []const u8, line: []const u8) !void {
 
 fn expectNotSent(request: []const u8, text: []const u8) !void {
     try testing.expect(std.mem.find(u8, request, text) == null);
+}
+
+test "言語を指定しなければ、既定の Accept-Language を 1 回だけ送る" {
+    var server: TestServer = undefined;
+    try server.start(&.{ok_response});
+    defer server.stop();
+    var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    var buffer: [64]u8 = undefined;
+    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), .{}));
+    try expectSent(server.request, "Accept-Language: en-US,en;q=0.9,ja;q=0.8\r\n");
+    try testing.expectEqual(1, headerCount(server.request, "Accept-Language"));
+}
+
+test "利用者が Accept-Language を渡すと、その値だけを送る" {
+    var server: TestServer = undefined;
+    try server.start(&.{ok_response});
+    defer server.stop();
+    var client = try HttpClient.init(testing.allocator, .{ .public_only = false });
+    defer client.deinit();
+    var buffer: [64]u8 = undefined;
+    freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), .{ .extra_headers = &.{"accept-language: fr"} }));
+    try expectSent(server.request, "accept-language: fr\r\n");
+    try testing.expectEqual(1, headerCount(server.request, "Accept-Language"));
 }
 
 test "追加ヘッダと Cookie を送り、同じ名前なら利用者の指定を使い、次の fetch には持ち越さない" {

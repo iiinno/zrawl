@@ -110,9 +110,9 @@ function f1(lang: Lang): Copy['results']['f1'] {
 const kindsJa = { blocked: '確認画面などで断られた', thin: '本文がほとんどなかった' };
 const kindsEn = { blocked: 'Refused, for example by a challenge page', thin: 'Almost no text on the page' };
 
-const archive = 'zrawl-v0.1.0-linux-x86_64';
+const archive = 'zrawl-v0.1.1-linux-x86_64';
 const install = (repoUrl: string) => ({
-  get: `curl -LO ${repoUrl}/releases/download/v0.1.0/${archive}.tar.gz`,
+  get: `curl -LO ${repoUrl}/releases/download/v0.1.1/${archive}.tar.gz`,
   unpack: `tar xzf ${archive}.tar.gz\ncd ${archive}`,
   run: './zrawl auto https://example.com/',
 });

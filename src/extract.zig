@@ -92,6 +92,7 @@ pub fn extract(gpa: Allocator, html: []const u8, options: Options) Error!types.E
         .heading_count = best.headings,
         .repeated_words = best.repeated_words,
         .used_rsc = used_data,
+        .paywalled = data.paywalled,
         .defect = if (isAccessWall(options.url, if (dom.title.len > 0) dom.title else best.title, best))
             .blocked
         else if (best.is_remnant)
@@ -279,6 +280,7 @@ const PageData = struct {
     json_ld: std.ArrayList([]const u8) = .empty,
     /// Number of executable scripts.
     scripts: usize = 0,
+    paywalled: bool = false,
 };
 
 const Rendered = struct {
@@ -1354,6 +1356,20 @@ const Page = struct {
         for ([_][]const u8{ "Article\"", "\"BlogPosting\"" }) |kind| {
             if (scan.find(json, kind) != null) self.is_article = true;
         }
+        if (saysNotFree(json)) self.data.paywalled = true;
+    }
+
+    /// Whether any `isAccessibleForFree` is false. Many sites write it as the string "False".
+    fn saysNotFree(json: []const u8) bool {
+        const key = "\"isAccessibleForFree\"";
+        var rest = json;
+        while (scan.find(rest, key)) |at| {
+            rest = std.mem.trimStart(u8, rest[at + key.len ..], " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, ":")) continue;
+            const value = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+            if (std.mem.startsWith(u8, value, "false") or std.ascii.startsWithIgnoreCase(value, "\"false\"")) return true;
+        }
+        return false;
     }
 
     fn countText(self: *Page, node: *Node) Error!void {
@@ -4310,6 +4326,27 @@ test "JSON-LD and __NEXT_DATA__ replace a teaser" {
         try testing.expectEqualStrings("# Rain\n\n" ++ body ++ "\n", result.markdown);
         try testing.expectEqualStrings("Rain", result.title);
         try testing.expect(result.used_rsc);
+    }
+}
+
+test "JSON-LD tells a paywalled page, whose articleBody is still the content" {
+    const body = "The first sentence of the story is here, and it goes on. The rest of the story follows, with all of its details and names. " ++
+        "A closing remark ends it, after which there is nothing more to say about any of this, however long one looks.";
+    const teaser = "The first sentence of the story is here ...";
+    const with_body = ",\"articleBody\":\"" ++ body ++ "\"";
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ ",\"isAccessibleForFree\":false" ++ with_body, "# Rain\n\n" ++ body ++ "\n", true },
+        .{ ",\"isAccessibleForFree\" : \"False\"" ++ with_body, "# Rain\n\n" ++ body ++ "\n", true },
+        .{ ",\"isAccessibleForFree\":true,\"hasPart\":{\"isAccessibleForFree\":false}" ++ with_body, "# Rain\n\n" ++ body ++ "\n", true },
+        .{ ",\"isAccessibleForFree\":true" ++ with_body, "# Rain\n\n" ++ body ++ "\n", false },
+        .{ with_body, "# Rain\n\n" ++ body ++ "\n", false },
+        .{ ",\"isAccessibleForFree\":false", teaser ++ "\n", true },
+    };
+    inline for (cases) |case| {
+        const result = try extract(testing.allocator, "<script type='application/ld+json'>{\"@type\":\"NewsArticle\",\"headline\":\"Rain\"" ++ case[0] ++ "}</script><main><p>" ++ teaser ++ "</p></main>", .{});
+        defer deinit(testing.allocator, result);
+        try testing.expectEqualStrings(case[1], result.markdown);
+        try testing.expectEqual(case[2], result.paywalled);
     }
 }
 
