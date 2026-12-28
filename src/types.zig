@@ -88,6 +88,8 @@ pub const ExtractResult = struct {
     /// Words of the pictures left out because a link next to them says the same.
     repeated_words: usize = 0,
     used_rsc: bool,
+    /// The JSON-LD of the page says that it is not free to read.
+    paywalled: bool = false,
     /// `.none` when the content is usable.
     defect: FailKind,
 };
