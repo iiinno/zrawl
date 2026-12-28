@@ -54,16 +54,16 @@ fn profileOf(identity: types.Identity) [:0]const u8 {
     };
 }
 
-/// `profileOf` が送る User-Agent。ページの `navigator.userAgent` を作る側は、これに合わせる。
+/// `identity` で送る User-Agent。ページの `navigator.userAgent` を作る側は、これに合わせる。
 pub fn userAgentOf(identity: types.Identity) [:0]const u8 {
     return switch (identity) {
         .chrome => default_user_agent,
-        .firefox => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0",
+        .firefox => "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
         .safari_ios => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
     };
 }
 
-pub const default_user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
+pub const default_user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
 /// 本文がこれを超えたら、上限までの場所を一度に取る。
 const large_body = 1024 * 1024;
 
@@ -291,7 +291,9 @@ pub const HttpClient = struct {
         const cookie_z = try joinCookies(self.gpa, options);
         defer if (cookie_z) |cookie| freeSecret(self.gpa, cookie);
 
-        const user_agent_z: ?[:0]u8 = if (findHeader(options.extra_headers, "User-Agent") orelse options.user_agent_override) |user_agent| blk: {
+        // 同梱の Chrome と Firefox の既定値は別の OS を名乗る。Safari は既定値のままでよく、上書きすると HTTP/1.1 でのヘッダ名の大文字と小文字が変わる。
+        const own_user_agent: ?[]const u8 = if (options.identity == .safari_ios) null else userAgentOf(options.identity);
+        const user_agent_z: ?[:0]u8 = if (findHeader(options.extra_headers, "User-Agent") orelse options.user_agent_override orelse own_user_agent) |user_agent| blk: {
             if (user_agent.len == 0 or hasControlByte(user_agent)) return error.InvalidHeader;
             break :blk try self.gpa.dupeSentinel(u8, user_agent, 0);
         } else null;
@@ -1171,7 +1173,7 @@ test "UA を Chrome の別の版に替えると、Sec-CH-UA の版と OS もそ�
         .{},
     }, [_][3][]const u8{
         .{ "User-Agent: " ++ linux_ua, "sec-ch-ua: \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"", "sec-ch-ua-platform: \"Linux\"" },
-        .{ "User-Agent: " ++ default_user_agent, "\"Google Chrome\";v=\"154\"", "sec-ch-ua-platform: \"macOS\"" },
+        .{ "User-Agent: " ++ default_user_agent, "\"Google Chrome\";v=\"154\"", "sec-ch-ua-platform: \"Linux\"" },
     }) |options, expected| {
         var buffer: [64]u8 = undefined;
         freeResponse(testing.allocator, try client.fetch(server.url(&buffer, "/"), options));
