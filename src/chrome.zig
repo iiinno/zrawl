@@ -620,7 +620,8 @@ fn childEnv(arena: Allocator, env: *const Environ.Map, profile_dir: []const u8, 
 }
 
 /// 3 つの層で同じ言語を名乗る。`HeaderLines.accept_language` と `js_dom.zig` も同じ値。
-const accept_language = "en-US,en;q=0.9,ja;q=0.8";
+/// CDP の `acceptLanguage` は、Brave が自前の `;q=` を足すので品質を書かない。
+const accept_language_cdp = "en-US,en,ja";
 
 const base_flags = [_][]const u8{
     "--remote-debugging-port=0",
@@ -652,7 +653,7 @@ const base_flags = [_][]const u8{
     // コンテナの小さな /dev/shm があふれると、レンダラが落ちる。
     "--disable-dev-shm-usage",
     "--window-size=1920,1080",
-    "--lang=ja",
+    "--lang=en-US",
     // 起動フラグだけでは、UA を上書きしたときに消える。`userAgentParams` も同じ値を渡す。
     "--accept-lang=en-US,en;q=0.9,ja;q=0.8",
     // WebRTC の UDP はプロキシの対象外なので止める。プロキシは取得ごとにも付くので、常に要る。
@@ -1702,7 +1703,7 @@ const Session = struct {
         userAgent: []const u8,
         /// `--accept-lang` は起動フラグなので、ここで上書きすると消える。Brave はこの値に自前の
         /// `;q=0.9` を足すので、ここでは品質を書かない。
-        acceptLanguage: []const u8 = "en-US,en,ja",
+        acceptLanguage: []const u8 = accept_language_cdp,
         userAgentMetadata: struct {
             platform: []const u8 = "Linux",
             platformVersion: []const u8 = "",
