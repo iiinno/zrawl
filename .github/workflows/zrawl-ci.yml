@@ -38,8 +38,14 @@ jobs:
           git diff --exit-code -- SBOM.cdx.json
 
   zig:
-    name: Zig / Ubuntu 24.04
-    runs-on: ubuntu-24.04
+    name: Zig / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04, arch: x86_64, machine: X86-64, loader: 'ld-linux-x86-64\.so\.2' }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, arch: aarch64, machine: AArch64, loader: 'ld-linux-aarch64\.so\.1' }
+    runs-on: ${{ matrix.runner }}
     # 依存のキャッシュがないときは BoringSSL と curl のビルドから始まる。
     timeout-minutes: 90
     steps:
@@ -76,17 +82,18 @@ jobs:
         run: zig build test --summary all --test-timeout 120s
       - name: Build the release binary
         run: |
-          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.17 --summary all
+          zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.arch }}-linux-gnu.2.17 --summary all
           ./zig-out/bin/zrawl --help
       - name: Check that the release binary is portable and clean
         run: |
           bin=zig-out/bin/zrawl
+          LC_ALL=C readelf -h "$bin" | grep -F '${{ matrix.machine }}'
           fail() { echo "::error::$1"; exit 1; }
 
           needed="$(LC_ALL=C readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
           echo "$needed"
           grep -qxF libc.so.6 <<< "$needed" || fail "readelf listed no libc"
-          extra="$(grep -vxE 'libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|ld-linux-x86-64\.so\.2' <<< "$needed" || true)"
+          extra="$(grep -vxE 'libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|${{ matrix.loader }}' <<< "$needed" || true)"
           [ -z "$extra" ] || fail "unexpected shared libraries: $extra"
 
           newest="$(LC_ALL=C readelf --version-info "$bin" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)"
@@ -103,10 +110,10 @@ jobs:
       - name: Run the release binary on glibc 2.17
         run: python3 tests/container_smoke.py
       - name: Package
-        run: python3 scripts/package.py linux-x86_64
+        run: python3 scripts/package.py ${{ matrix.platform }}
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-x86_64
+          name: ${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
 
@@ -184,7 +191,7 @@ jobs:
       - name: Check that every platform is there
         run: |
           cd dist
-          for platform in linux-x86_64.tar.gz macos-arm64.tar.gz macos-x86_64.tar.gz windows-x86_64.zip; do
+          for platform in linux-x86_64.tar.gz linux-arm64.tar.gz macos-arm64.tar.gz macos-x86_64.tar.gz windows-x86_64.zip; do
             test -s "zrawl-${GITHUB_REF_NAME}-$platform"
           done
           sha256sum zrawl-* > SHA256SUMS

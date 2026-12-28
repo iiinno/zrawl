@@ -73,7 +73,7 @@ macOS と Windows では、裏で Chrome を共有しません。ブラウザの
 
 ### ソースから組む
 
-Linux x86_64 では、次のものが要ります。
+Linux x86_64 と arm64（aarch64）では、次のものが要ります。
 
 - Zig 0.17.1（`~/.local/bin/zig` に置くか、場所を `ZIG_BIN` で渡す）
 - `git`、`curl`、`cmake`、`make`、`cc`、`ninja`、`perl`、`patch`、`unzip`、`bzip2`、`openssl`、`flock`、`nm`、`objcopy`
