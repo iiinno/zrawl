@@ -653,6 +653,7 @@ const base_flags = [_][]const u8{
     // コンテナの小さな /dev/shm があふれると、レンダラが落ちる。
     "--disable-dev-shm-usage",
     "--window-size=1920,1080",
+    "--force-device-scale-factor=1",
     "--lang=en-US",
     // 起動フラグだけでは、UA を上書きしたときに消える。`userAgentParams` も同じ値を渡す。
     "--accept-lang=en-US,en;q=0.9,ja;q=0.8",
@@ -1716,6 +1717,17 @@ const Session = struct {
         return .{ .userAgent = user_agent };
     }
 
+    /// `--window-size` と `--force-device-scale-factor` に合わせる。フラグだけでは、`screen` が実行環境の値になる。
+    const device_metrics = .{
+        .width = 1920,
+        .height = 1080,
+        .deviceScaleFactor = 1,
+        .mobile = false,
+        .screenWidth = 2560,
+        .screenHeight = 1440,
+        .screenOrientation = .{ .type = "landscapePrimary", .angle = 0 },
+    };
+
     /// `proxy_port` があれば、このコンテキストだけ起動時のプロキシの代わりにそこへ通す。
     fn createContext(s: *Session, proxy_port: ?u16) FetchError![]const u8 {
         var buf: [32]u8 = undefined;
@@ -1738,6 +1750,7 @@ const Session = struct {
         _ = try s.call(s.page, "Page.enable", .{});
         _ = try s.call(s.page, "Page.setLifecycleEventsEnabled", .{ .enabled = true });
         _ = try s.call(s.page, "Inspector.enable", .{});
+        _ = try s.call(s.page, "Emulation.setDeviceMetricsOverride", device_metrics);
         if (s.user_agent) |ua| _ = try s.call(s.page, "Emulation.setUserAgentOverride", userAgentParams(ua));
         _ = try s.call(s.page, "Target.setAutoAttach", auto_attach);
         const patterns: []const FetchPattern = if (s.extra_headers.len > 0) &all_requests else if (s.filter == .smart) &page_requests else return;
@@ -2524,7 +2537,7 @@ const FakeChrome = struct {
         defer command.deinit();
         const method = command.value.method;
         if (!std.mem.eql(u8, method, "Runtime.evaluate")) try f.log.print(gpa, "{s}\n", .{method});
-        for ([_][]const u8{ "Network.setCookie", "Storage.setCookies", "Fetch.continueRequest", "Target.createBrowserContext" }) |logged| {
+        for ([_][]const u8{ "Network.setCookie", "Storage.setCookies", "Fetch.continueRequest", "Target.createBrowserContext", "Emulation.setDeviceMetricsOverride" }) |logged| {
             if (std.mem.eql(u8, method, logged)) try f.log.print(gpa, "{f}\n", .{std.json.fmt(command.value.params, .{})});
         }
 
@@ -2689,6 +2702,24 @@ test "取得の一巡: 画像を止め、Network は有効にせず、コンテ�
     // 接続を切ると Chrome が捨てる。
     try testing.expect(std.mem.find(u8, fake.log.items, "\"disposeOnDetach\":true") != null);
     try testing.expectEqual(@as(usize, 1), b.slots.permits);
+}
+
+test "開く前に、画面の値を 1 度だけ固定する" {
+    const io = testing.io;
+    var fake: FakeChrome = try .start();
+    defer fake.deinit();
+    var task = try io.concurrent(FakeChrome.run, .{ &fake, io });
+    var b = fake.browser();
+    var page = try b.fetch(testing.allocator, "https://a.example/", .{ .timeout_ms = 5_000 });
+    defer page.deinit();
+    try task.await(io);
+
+    const log = fake.log.items;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "Emulation.setDeviceMetricsOverride\n"));
+    const sent = std.mem.find(u8, log, "Emulation.setDeviceMetricsOverride\n" ++
+        \\{"width":1920,"height":1080,"deviceScaleFactor":1,"mobile":false,"screenWidth":2560,"screenHeight":1440,"screenOrientation":{"type":"landscapePrimary","angle":0}}
+    ++ "\n").?;
+    try testing.expect(sent < std.mem.find(u8, log, "Page.navigate\n").?);
 }
 
 test "先に作ったページは、遷移だけで使い、1 回で捨てる" {
