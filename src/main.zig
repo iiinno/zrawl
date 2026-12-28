@@ -3047,14 +3047,18 @@ test "薄いか断られたページは、代替表現を 1 回だけ試し、�
     f.engine.alternate = full;
     // 足りているページ、待つよう求めるホスト、代替表現の URL、利用者が中身を決めた取得では試さない。
     f.engine.http = full;
-    _ = try f.call(null, .{ .url = test_url });
+    _ = try f.call(null, .{ .url = test_url, .alternate = true });
     f.engine.http = thin;
     f.engine.browser = full;
-    _ = try f.call(null, .{ .url = test_url ++ "?output=1" });
-    _ = try f.call(null, .{ .url = test_url, .tier = .http });
-    _ = try f.call(null, .{ .url = test_url, .select = "p" });
+    _ = try f.call(null, .{ .url = test_url ++ "?output=1", .alternate = true });
+    _ = try f.call(null, .{ .url = test_url, .tier = .http, .alternate = true });
+    _ = try f.call(null, .{ .url = test_url, .select = "p", .alternate = true });
+    // 既定では、薄いページでも断られたページでも試さない。
+    _ = try f.call(null, .{ .url = test_url });
+    f.engine.http = denied;
+    _ = try f.call(null, .{ .url = test_url });
     f.engine.http = .{ .page = .{ .status = 429, .body = "slow down" } };
-    _ = try f.call(null, .{ .url = test_url, .timeout_ms = 1_500 });
+    _ = try f.call(null, .{ .url = test_url, .timeout_ms = 1_500, .alternate = true });
     try testing.expectEqual(0, f.engine.alternate_calls);
 }
 

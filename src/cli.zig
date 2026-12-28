@@ -75,8 +75,8 @@ pub const usage =
     \\                         先に公開版の全文を探す。URL を archive.org、openalex.org、crossref.org に送る。
     \\                         写しの日付か、読んだ場所を必ず付ける
     \\  --by-hand              Chrome の窓を開き、本人が確認画面を済ませるのを待ってから読む(既定で 180 秒まで)。
-    \\  --alternate            断られたら、amp・印刷用・翻訳・アーカイブの写しも試す(1 回だけ)
     \\                         通った証しは残るので、同じサイトの次の取得は窓を開かずに済む
+    \\  --alternate            断られたら、amp・印刷用・翻訳・アーカイブの写しも試す(1 回だけ)
     \\  --no-js                ページのスクリプトを、ブラウザを使わずに実行する段を飛ばす
     \\  --no-daemon            常駐している Chrome を使わず、取得のたびに起動する
     \\
@@ -1674,6 +1674,13 @@ test "引数の誤り" {
     try expectParseError(error.MissingUrl, "", &.{"auto"});
     try expectParseError(error.InvalidUrl, "file:///etc/passwd", &.{ "auto", "file:///etc/passwd" });
     try expectParseError(error.ConflictingOptions, "--no-cache", &.{ "auto", url, "--no-cache", "--max-age-hours", "-1" });
+}
+
+test "--alternate は、付けたときだけ代替表現を許す" {
+    var diag: Diagnostic = .{};
+    const url = "https://example.com/";
+    try testing.expect(!(try parsePlain(&.{ "auto", url }, &diag)).auto.alternate);
+    try testing.expect((try parsePlain(&.{ "auto", url, "--alternate" }, &diag)).auto.alternate);
 }
 
 test "--by-hand は窓を開く段だけを使い、待つ時間を延ばす" {
