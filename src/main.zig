@@ -781,10 +781,14 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             may_try_alternate = false;
             const page = &fetched.page;
             const html = if (page.is_html) try utf8Html(arena, page.response) else "";
-            // 薄いだけのときは、ページが自分で軽い表現を指しているときだけ試す。推測で 2 秒使わない。
-            const refused = decision.attempt.defect != .thin and decision.attempt.defect != .empty;
-            if (!refused and try ampUrl(arena, html, page.response.final_url) == null) break :alternate;
-            const candidates = try alternateUrls(arena, url, page.response.final_url, html, opts, refused);
+            if (decision.attempt.defect == .blocked) {
+                // 断られたときは最後の手段。名乗りが残っている間は、段を上げる機会を先に残す。
+                if (untried.count() > 0) break :alternate;
+            } else if (try ampUrl(arena, html, page.response.final_url) == null) {
+                // 断られていないなら、ページが自分で軽い表現を指しているときだけ。
+                break :alternate;
+            }
+            const candidates = try alternateUrls(arena, url, page.response.final_url, html, opts, true);
             if (candidates.len == 0) break :alternate;
             const regained = place.take(io);
             started += regained;
@@ -792,8 +796,8 @@ fn runAuto(arena: Allocator, gpa: Allocator, io: Io, store: ?cache.CacheStore, t
             if (turns) |s| engine.pause(try waitForTurn(s, io, site.?, opts, tiers_ms -| elapsedSince(io, live_since)) orelse break :alternate);
             const asked = nowMs(io);
             const time_ms = @min(budgetMs(.http, tiers_ms -| elapsedSince(io, live_since), true), max_endpoint_ms);
-            // 断られたときは写しまで、薄いだけなら 2 つまで。
-            const limit: usize = if (decision.attempt.defect == .blocked) 3 else 2;
+            // 1 つだけ。写しが当たる割合は低く、増やすほど段を上げる時間を食う。
+            const limit: usize = 1;
             for (candidates[0..@min(candidates.len, limit)]) |candidate| {
                 var found = try engine.fetchAlternate(url, candidate, time_ms, as) orelse continue;
                 defer if (found == .page) found.page.deinit(gpa);
@@ -3013,10 +3017,10 @@ test "薄いか断られたページは、代替表現を 1 回だけ試し、�
         // 断られたときは、用意した候補を順に試し、通った所で止める。
         .{ denied, full, null, "https://example-com.translate.goog/a?_x_tr_sl=auto&_x_tr_tl=ja&_x_tr_hl=ja", true, 1 },
         // 増えないもの、断られたもの、届かないもの、別のページへ移ったもの。
-        .{ thin, thin, null, test_url ++ "?output=1", false, 2 },
-        .{ thin, denied, null, test_url ++ "?output=1", false, 2 },
-        .{ thin, .{ .failed = .timeout }, null, test_url ++ "?output=1", false, 2 },
-        .{ thin, full, "https://example.com/", test_url ++ "?output=1", false, 2 },
+        .{ thin, thin, null, amp_url, false, 1 },
+        .{ thin, denied, null, amp_url, false, 1 },
+        .{ thin, .{ .failed = .timeout }, null, amp_url, false, 1 },
+        .{ thin, full, "https://example.com/", amp_url, false, 1 },
     }) |case| {
         var f: Fixture = try .init();
         defer f.deinit();
