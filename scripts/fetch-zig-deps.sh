@@ -11,7 +11,7 @@
 # GPL-2.0-or-later)が静的に入っている。手元の開発と試験にだけ使う。
 # 配布するバイナリには --build-no-idn2 で作ったものを使う。
 #
-# ここまでは Linux x86_64 の話である。macOS と Windows では、配布物が初めから libidn2 を含まないので、
+# ここまでは Linux x86_64 / aarch64 の話である。macOS と Windows では、配布物が初めから libidn2 を含まないので、
 # --build-no-idn2 を付けても付けなくても、配布物をそのまま使う。lexbor は cmake を使わず zig でまとめる。
 # Windows では Git Bash から動かす。
 #
@@ -64,13 +64,15 @@ os=other
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) os=linux; CURL_ASSET=x86_64-linux-gnu
     CURL_SHA256=8bc741efc6f69b3b695f0ae96301ce49e21ff80762de431db0fa75adb93c92be ;;
+  Linux-aarch64) os=linux; CURL_ASSET=aarch64-linux-gnu
+    CURL_SHA256=280b927136ebd8496941a545c2ba3de1150ad064c1d2efe100b796df82845097 ;;
   Darwin-arm64) CURL_ASSET=arm64-macos
     CURL_SHA256=4ff4df4624f86faa3c50936d097b0ca141c47edeaf2943b095ddd836c6fdb106 ;;
   Darwin-x86_64) CURL_ASSET=x86_64-macos
     CURL_SHA256=785605188fed2918cf02f9e32a8167f60d7e131e61db6fa46b360e8df874710e ;;
   MINGW64*-x86_64|MSYS*-x86_64) os=windows; CURL_ASSET=x86_64-win32
     CURL_SHA256=255e8ba7a39f001480e5d0d24b1e999fe2a2ecad21e766eafdeaea8091c58e1b ;;
-  *) die "Linux x86_64、macOS、Windows x86_64 だけに対応している" ;;
+  *) die "Linux x86_64 / aarch64、macOS、Windows x86_64 だけに対応している" ;;
 esac
 
 # check_sha256 <ハッシュ> <ファイル>
@@ -228,7 +230,7 @@ fetch_curl() {
   echo "注意: この libcurl-impersonate は libidn2 を含む。配布には --build-no-idn2 を使う" >&2
 }
 
-# 上流の .github/workflows/build.yml の x86_64-linux-gnu と同じ手順で、USE_LIBIDN2 だけを切る。
+# 上流の .github/workflows/build.yml の Linux と同じ手順で、USE_LIBIDN2 だけを切る。
 build_curl() {
   local src="$work/curl-src" prefix="$work/prefix" out="$work/curl" lib runtime=()
   local zig_bin
@@ -239,12 +241,12 @@ build_curl() {
   # BoringSSL は __FILE__ をバイナリに残すので、手元の絶対パスを消しておく。
   mkdir "$work/bin"
   ln -s "$(readlink -f "$zig_bin")" "$work/bin/zig"
-  export PATH="$work/bin:$PATH" ZIG_FLAGS="-target x86_64-linux-gnu.2.17.0 -ffile-prefix-map=$work=."
+  export PATH="$work/bin:$PATH" ZIG_FLAGS="-target ${CURL_ASSET}.2.17.0 -ffile-prefix-map=$work=."
   export CC="$src/zigshim/cc" CXX="$src/zigshim/cxx" AR="$src/zigshim/ar"
 
   # 子のビルドの並列数は JOBS ではなく SUBJOBS が決め、既定は全コアになる。
   local args="-G Ninja -DCMAKE_INSTALL_PREFIX=$prefix -DUSE_LIBIDN2=OFF -DSUBJOBS=$JOBS"
-  args+=" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64"
+  args+=" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${CURL_ASSET%%-*}"
   args+=" -DCURL_CA_PATH=/etc/ssl/certs -DCURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"
   limited make -C "$src" build BUILD_DIR=build JOBS=1 CMAKE_CONFIGURE_ARGS="$args"
   make -C "$src" checkbuild BUILD_DIR=build CHECK_IDN=0

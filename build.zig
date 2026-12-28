@@ -25,7 +25,7 @@ const all_deps: Deps = .{ .curl = true, .lexbor = true, .sqlite = true, .quickjs
 
 /// The same glibc floor as the C libraries from scripts/fetch-zig-deps.sh.
 const portable_target: std.Target.Query = .{
-    .cpu_arch = .x86_64,
+    .cpu_arch = @import("builtin").cpu.arch,
     .os_tag = .linux,
     .abi = .gnu,
     .glibc_version = .{ .major = 2, .minor = 17, .patch = 0 },

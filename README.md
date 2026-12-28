@@ -71,7 +71,7 @@ Pages that need a browser use Chrome, Chromium, Brave or Edge, whichever is inst
 
 ### Build from source
 
-On Linux x86_64 you need:
+On Linux x86_64 or arm64 (aarch64) you need:
 
 - Zig 0.17.1 at `~/.local/bin/zig`, or its path in `ZIG_BIN`
 - `git`, `curl`, `cmake`, `make`, `cc`, `ninja`, `perl`, `patch`, `unzip`, `bzip2`, `openssl`, `flock`, `nm` and `objcopy`
