@@ -11,7 +11,7 @@ npm ci
 npm run dev       # 書きながら見る
 npm run build     # dist/ に作る
 npm run serve     # dist/ を GitHub Pages と同じ base で配る（http://127.0.0.1:4321/zrawl/）
-npm run check     # 5 つの幅と日英で、はみ出し・リンク切れ・エラーを調べる（build のあとに実行する）
+npm run check     # 6 つの幅と日英で、はみ出し・リンク切れ・エラーを調べる（build のあとに実行する）
 ```
 
 `npm run check -- --shots` を付けると、`shots/` に 1440px と 390px の全体の画像も作ります。`check` は Brave か Chromium を使います。別の場所にあるときは `CHROME_PATH` で渡します。

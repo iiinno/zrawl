@@ -59,7 +59,7 @@ export interface Copy {
     copied: string;
     docs: { title: string; links: { label: string; path: string }[] };
   };
-  footer: { license: string; sections: string; credit: string; fonts: string };
+  footer: { license: string; sections: string; credit: string; fonts: string; author: string };
 }
 
 const rest = numbers.pages_total - numbers.pages_read;
@@ -69,20 +69,20 @@ const leads = numbers.article_f1 !== null && numbers.article_f1_next !== null &&
 function rows(lang: Lang): Copy['results']['rows'] {
   const ja = lang === 'ja';
   const all: { value: string | null; unit: string; label: string | null }[] = [
-    { value: fact('median_s'), unit: ja ? '秒' : 's', label: ja ? '1 ページの時間の中央値' : 'median time per page' },
-    { value: fact('median_mib'), unit: 'MiB', label: ja ? 'メモリの中央値' : 'median memory' },
+    { value: fact('median_s'), unit: ja ? '秒' : 's', label: ja ? '1 ページの処理時間（中央値）' : 'median time per page' },
+    { value: fact('median_mib'), unit: 'MiB', label: ja ? 'メモリ使用量（中央値）' : 'median memory' },
     {
       value: fact('pages_read'),
       unit: say`/ ${'pages_total'}` ?? '',
-      label: ja ? '日常のページを読めた数' : 'everyday pages read',
+      label: ja ? '日常的に使うページの取得成功数' : 'everyday pages read',
     },
     { value: fact('false_success'), unit: ja ? '件' : '', label: ja ? '偽の成功' : 'false successes' },
     {
       value: fact('batch_s'),
       unit: ja ? '秒' : 's',
-      label: ja ? say`${'batch_urls'} 件の URL を 1 回で渡したとき` : say`for ${'batch_urls'} URLs in one run`,
+      label: ja ? say`${'batch_urls'} 件の URL を一括取得した時間` : say`for ${'batch_urls'} URLs in one run`,
     },
-    { value: fact('binary_mib'), unit: 'MiB', label: ja ? '実行ファイルの大きさ' : 'size of the binary' },
+    { value: fact('binary_mib'), unit: 'MiB', label: ja ? '実行ファイルのサイズ' : 'size of the binary' },
   ];
   return all.filter((r): r is Copy['results']['rows'][number] => r.value !== null && r.label !== null);
 }
@@ -95,19 +95,19 @@ function f1(lang: Lang): Copy['results']['f1'] {
   const bars = [{ name: 'Zrawl', value: own, share: numbers.article_f1! }];
   if (leads && next) bars.push({ name: next, value: fact('article_f1_next')!, share: numbers.article_f1_next! });
   const base = ja
-    ? 'article-extraction-benchmark の 181 記事で採点した F1 です。1 が満点です。'
+    ? 'article-extraction-benchmark の 181 記事で評価した F1 スコアです（最大値は 1）。'
     : 'F1 score on the 181 articles of article-extraction-benchmark. A perfect score is 1.';
   const compared = ja
-    ? `${base}比べた中で次に高いのは ${next} でした。`
+    ? `${base}比較対象の中で次に高い値は ${next} でした。`
     : `${base} ${next} was the next best we compared.`;
   return {
-    title: ja ? '本文の取り出しの/正確さ' : 'Main-text extraction',
+    title: ja ? '本文抽出の/精度' : 'Main-text extraction',
     note: bars.length > 1 ? compared : base,
     bars,
   };
 }
 
-const kindsJa = { blocked: '確認画面などで断られた', thin: '本文がほとんどなかった' };
+const kindsJa = { blocked: 'Bot 確認画面などで拒否された', thin: '本文がほとんどない' };
 const kindsEn = { blocked: 'Refused, for example by a challenge page', thin: 'Almost no text on the page' };
 
 const archive = 'zrawl-v0.1.1-linux-x86_64';
@@ -133,20 +133,20 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       meta: {
         title: 'Zrawl: URL を Markdown にするコマンド',
         description:
-          'Web ページ、PDF、Office のファイル、X や Reddit の投稿を、Markdown、テキスト、JSON にするコマンド。ログインも API キーもいりません。',
+          'Web ページ、PDF、Office 文書、X や Reddit の投稿を、Markdown・テキスト・JSON で出力するコマンドラインツール。ログインや API キーは不要です。',
         ogAlt: 'URL を渡すと本文だけ返ってくる。Zrawl',
       },
-      nav: { label: 'メイン', skip: '本文へ移動', other: 'English', home: 'Zrawl の最初の画面' },
+      nav: { label: 'メイン', skip: '本文へ移動', other: 'English', home: 'Zrawl のトップ' },
       hero: {
         title: ['URL を', '渡すと', '本文だけ', '返ってくる'],
-        lead: 'Zrawl は、Web ページや PDF を Markdown にするコマンドです。たいていのページは、ブラウザを開かずに読みます。',
+        lead: 'Zrawl は、Web ページや PDF を Markdown にするコマンドラインツールです。ほとんどのページをブラウザなしで取得できます。',
         start: '使い始める',
         source: 'GitHub で見る',
         press: '本文だけにする',
         release: '元のページに戻す',
         parts: { head: 'ページの設定', menu: 'メニュー', toc: '目次', footer: 'フッター', script: 'スクリプト' },
         credit: {
-          before: '出典: React の公式文書',
+          before: '出典: React の公式ドキュメント',
           title: 'コンポーネントを純粋に保つ',
           after: '（CC BY 4.0）。Zrawl が返した Markdown の先頭です。',
         },
@@ -155,96 +155,97 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       film: { title: 'ZigXNG と Zrawl の動画', open: '動画を見る' },
       steps: {
         title: '軽い方法から/順に試す',
-        text: '本文が全部取れたら、そこで止まります。足りないときだけ次の方法へ進むので、ブラウザを使うページは少なくて済みます。',
-        ask: '渡すページを選ぶと、止まる段が変わります',
+        text: '本文がそろった段階で停止します。足りないときだけ次の段階へ進むので、ほとんどのページではブラウザを起動しません。',
+        ask: 'ページの種類を選ぶと、停止する段階が変わります',
         names: [
-          { name: '公開 API' },
+          { name: '公開API' },
           { name: 'HTTP' },
           { name: 'JavaScript', detail: '組み込みの QuickJS-NG' },
           { name: 'ブラウザ' },
-          { name: '画面付きのブラウザ' },
+          { name: '画面付きブラウザ' },
         ],
         cases: [
-          { label: 'X のポスト', stop: 1, note: '公開 API で読めたので、ここで終わり。' },
-          { label: 'PDF', stop: 2, note: 'HTTP で受け取って本文にする。ここで終わり。' },
-          { label: 'スクリプトが本文を描くページ', stop: 3, note: 'ページのスクリプトを、ブラウザなしで動かして読む。' },
-          { label: 'ブラウザが要るページ', stop: 4, note: 'ここで初めて Chrome を使う。' },
+          { label: 'X の投稿', stop: 1, note: '公開API から取得して、ここで停止します。' },
+          { label: 'PDF', stop: 2, note: 'HTTP で取得し、本文に変換して停止します。' },
+          { label: 'JavaScript で本文を描画するページ', stop: 3, note: 'ページのスクリプトを、ブラウザなしで実行します。' },
+          { label: 'ブラウザが必要なページ', stop: 4, note: 'ここで初めてヘッドレス Chrome を起動します。' },
         ],
-        count: say`日常の ${'pages_total'} ページのうち、Chrome を使ったのは ${'chrome_pages'} ページでした。`,
+        count: say`日常的に使う ${'pages_total'} ページのうち、Chrome を起動したのは ${'chrome_pages'} ページでした。`,
       },
       reads: {
-        title: 'ログインも /API\u00a0キーもなしで/読めるもの',
+        title: 'ログインも /API\u00a0キーもなしで/取得できるもの',
         rows: ['Web ページ', 'PDF', 'Word、Excel、/PowerPoint', 'X、Bluesky、/Reddit', 'YouTube、/Stack\u00a0Exchange'],
       },
       failure: {
-        title: '読めなかったときは/失敗として返す',
-        text: '確認画面や空の本文を「成功」として返すと、AI エージェントはそれを本文だと思って読みます。Zrawl は種類を付けて、失敗として返します。',
-        came: '届いたページ',
-        returned: 'Zrawl が返すもの',
+        title: '失敗を/成功として/扱わない',
+        text: 'Bot 確認画面や空の本文を「成功」として返すと、AI エージェントはそれを本文として読んでしまいます。Zrawl は種別付きのエラーを返します。',
+        came: 'サイトの応答',
+        returned: 'Zrawl の結果',
         rows: [
           { kind: 'blocked', page: '確認中です。/しばらくお待ちください', meaning: kindsJa.blocked },
           { kind: 'thin', page: '読み込んでいます', meaning: kindsJa.thin },
         ],
         count:
           rest > 0
-            ? say`${'pages_total'} ページのうち ${'pages_read'} ページを読み、残りは種類の付いた失敗でした。偽の成功は ${'false_success'} 件です。`
-            : say`${'pages_total'} ページのうち ${'pages_read'} ページを読みました。偽の成功は ${'false_success'} 件です。`,
+            ? say`${'pages_total'} ページのうち ${'pages_read'} ページを取得し、残りは種別付きエラーでした。偽の成功は ${'false_success'} 件です。`
+            : say`${'pages_total'} ページのうち ${'pages_read'} ページを取得しました。偽の成功は ${'false_success'} 件です。`,
       },
       part: {
-        title: '長いページは/必要な所だけ/取り出せる',
-        ask: '指定を選ぶと、返ってくる所が変わります',
+        title: '長いページから/必要な箇所だけ/取り出せる',
+        ask: 'オプションを選ぶと、出力が変わります',
         options: [
-          { id: 'outline', flag: '--outline', use: '見出しの一覧だけを返す' },
-          { id: 'section', flag: '--section 3', use: '番号で選んだ節を返す' },
-          { id: 'query', flag: '--query "純関数"', use: '言葉に関係する節を返す' },
-          { id: 'select', flag: '--select "main pre"', use: 'CSS セレクターに合う要素を返す' },
+          { id: 'outline', flag: '--outline', use: '見出しの一覧を出力' },
+          { id: 'section', flag: '--section 3', use: '番号で指定したセクションを抽出' },
+          { id: 'query', flag: '--query "純関数"', use: 'キーワードに関連する箇所を抽出' },
+          { id: 'select', flag: '--select "main pre"', use: 'CSS セレクターに一致する要素を抽出' },
         ],
-        credit: '最初の画面と同じ、React の公式文書（CC BY 4.0）を読んだ結果です。長い節は途中まで載せています。',
+        credit: 'ページ冒頭と同じ、React の公式ドキュメント（CC BY 4.0）の取得結果です。長いセクションは途中で省略しています。',
       },
       guard: {
-        title: '手元の/ネットワークには/触らせない',
-        text: '検索結果や AI エージェントから来た URL は、行き先が分かりません。`--public-only` を付けると、手元のネットワークへの接続を断ります。',
-        from: '外から来た URL',
+        title: 'プライベート/ネットワークへの/接続を遮断',
+        text: '検索結果や AI エージェントから受け取った URL は、接続先が安全とは限りません。`--public-only` を付けると、プライベートネットワークへの接続を遮断します。',
+        from: '外部から受け取った URL',
       },
-      results: { title: '自分の PC で/測った結果', note: 'Linux の PC 1 台で測りました。', rows: rows('ja'), f1: f1('ja') },
+      results: { title: '1 台の PC での/計測結果', note: 'Linux の PC 1 台で計測しました。', rows: rows('ja'), f1: f1('ja') },
       pipe: {
-        title: '読むページは /ZigXNG で探せる',
-        text: 'URL がまだ決まっていないときは、ZigXNG の検索結果をそのまま渡せます。',
+        title: '検索は ZigXNG、/本文の取得は Zrawl',
+        text: 'ZigXNG が見つけた URL を、パイプでそのまま Zrawl に渡せます。検索から本文の取得まで 1 行で済みます。',
         button: 'ZigXNG を見る',
         urls: 'ZigXNG が見つけた URL',
-        texts: 'Zrawl が読んだページ',
+        texts: 'Zrawl が取得したページ',
       },
       start: {
-        title: '落として/すぐ使える',
-        text: 'Zig で書いた実行ファイルを配っています。右は Linux の例です。macOS と Windows の手順は README にあります。',
+        title: 'ダウンロードして/すぐ使える',
+        text: 'Zig 製の実行ファイルを配布しています。コマンドは Linux の例です。macOS と Windows の手順は README にあります。',
         needs: {
-          title: '用意するもの',
+          title: '動作環境',
           items: [
-            'Linux x86_64、macOS 13 以降、Windows 10 以降のどれか',
-            'ブラウザが必要なページのために、Chrome、Chromium、Brave、Edge のどれか',
+            'Linux x86_64、macOS 13 以降、Windows 10 以降のいずれか',
+            'ブラウザが必要なページでは、Chrome、Chromium、Brave、Edge のいずれか',
           ],
         },
         steps: [
-          { title: '落とす', code: cmd.get },
-          { title: '展開する', code: cmd.unpack },
-          { title: '読む', code: cmd.run },
+          { title: 'ダウンロード', code: cmd.get },
+          { title: '展開', code: cmd.unpack },
+          { title: '実行', code: cmd.run },
         ],
         copy: 'コピー',
         copied: 'コピーしました',
         docs: {
-          title: '文書',
+          title: 'ドキュメント',
           links: [
             { label: '使い方（README）', path: 'README.ja.md' },
-            { label: '設計と測定の文書', path: 'docs/README.md' },
-            { label: '守っているものと報告先（英語）', path: 'SECURITY.md' },
+            { label: '設計と計測結果', path: 'docs/README.md' },
+            { label: 'セキュリティ方針と脆弱性の報告（英語）', path: 'SECURITY.md' },
           ],
         },
       },
       footer: {
         license: 'ライセンスは BSD-3-Clause です。',
-        sections: '節へのリンク',
-        credit: 'SQLite の文書はパブリックドメインです。',
-        fonts: '書体（OFL-1.1）:',
+        sections: 'セクションへのリンク',
+        credit: 'SQLite のドキュメントはパブリックドメインです。',
+        fonts: 'フォント（OFL-1.1）:',
+        author: '作者のポートフォリオ',
       },
     });
   }
@@ -252,13 +253,13 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
     meta: {
       title: 'Zrawl: turn a URL into Markdown',
       description:
-        'A command that turns web pages, PDFs, Office files and posts on X or Reddit into Markdown, text or JSON. No login, no API key.',
+        'A command-line tool that turns web pages, PDFs, Office files and posts on X or Reddit into Markdown, text or JSON. No login, no API key.',
       ogAlt: 'Give it a URL, get the text back. Zrawl',
     },
     nav: { label: 'Main', skip: 'Skip to content', other: '日本語', home: 'Zrawl, top of page' },
     hero: {
       title: ['Give it', 'a URL,', 'get the', 'text back'],
-      lead: 'Zrawl is a command that turns web pages and PDFs into Markdown. It reads most pages without opening a browser.',
+      lead: 'Zrawl is a command-line tool that turns web pages and PDFs into Markdown. It fetches most pages without a browser.',
       start: 'Set it up',
       source: 'View on GitHub',
       press: 'Keep only the text',
@@ -273,7 +274,7 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
     },
     film: { title: 'A film about ZigXNG and Zrawl', open: 'Watch the film' },
     steps: {
-      title: 'It tries the light way first',
+      title: 'It tries the lightest way first',
       text: 'Zrawl stops as soon as it has the whole body. It moves to the next step only when something is missing, so most pages never start a browser.',
       ask: 'Pick a page to see where Zrawl stops',
       names: [
@@ -287,7 +288,7 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
         { label: 'A post on X', stop: 1, note: 'The public API has the post, so Zrawl stops here.' },
         { label: 'A PDF', stop: 2, note: 'Zrawl fetches the file over HTTP, reads it and stops.' },
         { label: 'A page drawn by scripts', stop: 3, note: 'Zrawl runs the page’s own scripts without a browser.' },
-        { label: 'A page that needs a browser', stop: 4, note: 'Only now does Zrawl use Chrome.' },
+        { label: 'A page that needs a browser', stop: 4, note: 'Only now does Zrawl start headless Chrome.' },
       ],
       count: say`Chrome ran for ${'chrome_pages'} of ${'pages_total'} everyday pages.`,
     },
@@ -296,8 +297,8 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       rows: ['Web pages', 'PDF', 'Word, Excel, PowerPoint', 'X, Bluesky, Reddit', 'YouTube, Stack\u00a0Exchange'],
     },
     failure: {
-      title: 'When it cannot read a page, it tells you why',
-      text: 'If a challenge page or an empty body comes back as a success, an AI agent will read it as the article. Zrawl returns a failure with a type.',
+      title: 'Never reports a failure as a success',
+      text: 'If a challenge page or an empty body comes back as a success, an AI agent will read it as the article. Zrawl returns a typed failure instead.',
       came: 'What arrived',
       returned: 'What Zrawl returns',
       rows: [
@@ -321,14 +322,14 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       credit: 'Output for the same page of the React docs (CC BY 4.0) as at the top. Long sections are cut short here.',
     },
     guard: {
-      title: 'Keep unknown URLs out of your network',
-      text: 'You do not know where a URL from a search or an agent leads. With `--public-only`, Zrawl refuses to connect to your local network.',
+      title: 'Block access to your private network',
+      text: 'You do not know where a URL from a search or an agent leads. With `--public-only`, Zrawl refuses to connect to private networks.',
       from: 'URLs from outside',
     },
     results: { title: 'Measured on one PC', note: 'Measured on one Linux PC.', rows: rows('en'), f1: f1('en') },
     pipe: {
-      title: 'Find the pages with ZigXNG',
-      text: 'If you do not have the URLs yet, pipe in the search results from ZigXNG.',
+      title: 'ZigXNG finds the pages. Zrawl reads them.',
+      text: 'Pipe the URLs ZigXNG finds straight into Zrawl. One line takes you from a search to the text.',
       button: 'See ZigXNG',
       urls: 'URLs that ZigXNG found',
       texts: 'Pages that Zrawl read',
@@ -346,7 +347,7 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       steps: [
         { title: 'Download', code: cmd.get },
         { title: 'Unpack', code: cmd.unpack },
-        { title: 'Read a page', code: cmd.run },
+        { title: 'Run', code: cmd.run },
       ],
       copy: 'Copy',
       copied: 'Copied',
@@ -364,6 +365,7 @@ export function copy(lang: Lang, repoUrl: string, repo: string): Copy {
       sections: 'Sections',
       credit: 'The SQLite documentation is in the public domain.',
       fonts: 'Typefaces (OFL-1.1):',
+      author: 'Author’s portfolio',
     },
   };
 }

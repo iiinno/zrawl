@@ -52,12 +52,13 @@ const code = (body: Line[]) => body.find((l) => l.kind === 'code');
   li > * { display: none; }
   .row { font-size: .875rem; line-height: 1.5; padding: var(--s-2) var(--s-5); overflow-wrap: anywhere; }
   .full, .cut, .pre { padding: var(--s-4) var(--s-5) var(--s-4) var(--s-7); }
-  li :global(.l) { position: relative; }
+  li :global(.l) { position: relative; max-width: 34em; }
+  li :global(.l:lang(ja)) { max-width: 38em; }
   li :global(.l + .l) { margin-top: var(--s-3); }
   li :global(.l-li + .l-li) { margin-top: var(--s-1); }
   li :global(.l-h2) { font-weight: 750; font-size: var(--t-1); line-height: 1.4; }
   li .full :global(.l-h2) { font-size: var(--t-3); }
-  li :global(.md) { color: var(--muted); font-family: var(--font-mono); font-size: max(.8em, 13px); font-weight: 500; font-stretch: 75%; overflow-wrap: anywhere; }
+  li :global(.md) { color: var(--muted); font-family: var(--font-mono); font-size: max(.8em, var(--t-s)); font-weight: 500; font-stretch: 75%; overflow-wrap: anywhere; }
   li :global(.md-lead) { position: absolute; right: 100%; margin-right: .5em; white-space: nowrap; }
   li .cut :global(.l-p) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   li .cut :global(.l + .l) { margin-top: var(--s-1); }

@@ -10,15 +10,15 @@ const { t, lang, url, command, html, lines, more, home, otherHref } = Astro.prop
 const other = lang === 'ja' ? 'en' : 'ja';
 const partner = lang === 'ja' ? siblingSite : `${siblingSite}en/`;
 
-// a は縮んだ後の厚み（印の 5 本と同じ 64、45、32、23、16）、h は縮む前の厚み（a + 20px の行が何本か + 8）
+// a は縮んだ後の厚み（上の 3 本は印と同じ 64、45、32。下の 2 本は 14px の名前が読める 24、20 で止める）、h は縮む前の厚み（a + 20px の行が何本か + 8）
 const above = [
   { key: 'head', a: 64, h: 172 },
   { key: 'menu', a: 45, h: 153 },
   { key: 'toc', a: 32, h: 220 },
 ] as const;
 const below = [
-  { key: 'footer', a: 23, h: 131 },
-  { key: 'script', a: 16, h: 164 },
+  { key: 'footer', a: 24, h: 132 },
+  { key: 'script', a: 20, h: 168 },
 ] as const;
 // 縮む前に見えるのは数行だけなので、いちばん広い画面で埋まる長さで切る（1 行 20px、160 字まで）
 const peek = ({ key, a, h }: { key: string; a: number; h: number }) => html[key].slice(0, Math.ceil((h - a - 8) / 20) * 160);
@@ -83,7 +83,8 @@ const peek = ({ key, a, h }: { key: string; a: number; h: number }) => html[key]
   nav a { display: flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; font-weight: 600; text-decoration: none; }
   nav a:hover { text-decoration: underline; text-decoration-thickness: 3px; text-underline-offset: 6px; }
 
-  .say { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; padding: var(--s-6) var(--s-7) var(--s-8) 0; }
+  /* 右の列が画面より長くなっても、ボタンは最初の画面の下端に置く */
+  .say { grid-column: 2; grid-row: 2; align-self: start; min-height: calc(max(100svh, 720px) - 72px); display: flex; flex-direction: column; padding: var(--s-6) var(--s-7) var(--s-8) 0; }
   h1 { font-size: min(6.3vw, 5.6875rem, 11.2svh); }
   h1:lang(ja) { line-height: 1.12; }
   :lang(en) h1 { font-size: min(5.2vw, 4.75rem, 10.6svh); }
@@ -103,11 +104,12 @@ const peek = ({ key, a, h }: { key: string; a: number; h: number }) => html[key]
   .rest { flex: 1; display: flex; flex-direction: column; gap: var(--gap); }
   .slab { position: relative; height: var(--a); flex: none; background: var(--ink); color: var(--sora); }
   .slab p { height: var(--a); display: flex; align-items: center; padding-left: var(--in); font-weight: 700; line-height: 1; }
-  .slab[style*="--a:23px"] p, .slab[style*="--a:16px"] p { font-size: var(--t-s); }
+  .slab[style*="--a:24px"] p, .slab[style*="--a:20px"] p { font-size: var(--t-s); }
   .src { position: absolute; top: var(--a); left: 0; right: 0; height: calc(var(--h) - var(--a) - 8px); overflow: hidden; padding: 0 var(--edge) 0 var(--in); font-size: var(--t-s); line-height: 20px; word-break: break-all; }
 
   .paper { flex: 1; display: flex; flex-direction: column; background: var(--paper); padding: var(--s-6) var(--edge) var(--s-4) var(--in); }
-  .in { max-width: 41em; }
+  .in { max-width: 34em; }
+  .in:lang(ja) { max-width: 38em; }
   .paper .note { margin-top: auto; padding-top: var(--s-4); color: var(--muted); }
   .more { display: none; }
   .paper :global(.l) { position: relative; }
@@ -117,9 +119,9 @@ const peek = ({ key, a, h }: { key: string; a: number; h: number }) => html[key]
   .paper :global(.l-h1:lang(ja)) { font-weight: 800; font-feature-settings: "palt"; }
   .paper :global(.l-h2) { font-size: var(--t-1); font-weight: 750; line-height: 1.4; }
   .paper :global(.l.l-h2) { margin-top: var(--s-5); }
-  .paper :global(.md) { color: var(--muted); font-family: var(--font-mono); font-size: max(.8em, 13px); font-weight: 500; font-stretch: 75%; letter-spacing: 0; }
+  .paper :global(.md) { color: var(--muted); font-family: var(--font-mono); font-size: max(.8em, var(--t-s)); font-weight: 500; font-stretch: 75%; letter-spacing: 0; }
   .paper :global(.md-lead) { position: absolute; right: 100%; margin-right: .5em; line-height: inherit; white-space: nowrap; }
-  .paper :global(.l-h2 .md-lead) { font-size: max(.72em, 13px); margin-top: .3em; }
+  .paper :global(.l-h2 .md-lead) { font-size: max(.72em, var(--t-s)); margin-top: .3em; }
 
   /* 縮む前。塊の高さは動かさず、下の塊を送り出し、隠していた中身を見せる */
   .slab::before { content: ""; position: absolute; top: 100%; left: 0; right: 0; height: calc(var(--h) - var(--a)); background: inherit; }
@@ -136,12 +138,14 @@ const peek = ({ key, a, h }: { key: string; a: number; h: number }) => html[key]
   @media (min-width: 961px) and (min-height: 1000px) { .more { display: block; margin-top: var(--s-5); } }
   @media (min-width: 961px) and (max-width: 1240px) {
     .cmd { flex-direction: column; align-items: flex-start; gap: var(--s-3); }
+    .say { padding-right: var(--s-5); }
+    .lead { font-size: var(--t-0); }
   }
   @media (max-width: 960px) {
     .hero { display: block; min-height: 0; }
     .bar { padding: var(--s-2) var(--edge); }
     nav { --text: var(--ink); color: var(--ink); gap: var(--s-5); }
-    .say { padding: var(--s-4) var(--edge) var(--s-5); }
+    .say { min-height: 0; padding: var(--s-4) var(--edge) var(--s-5); }
     h1 { font-size: min(17vw, 6.75rem); }
     :lang(en) h1 { font-size: min(14.4vw, 6.75rem); }
     .foot { padding-top: var(--s-5); max-width: 34em; }
@@ -162,5 +166,5 @@ const peek = ({ key, a, h }: { key: string; a: number; h: number }) => html[key]
     .paper :global(.l-h2) { font-size: 1.0625rem; }
     .paper .note { padding-top: var(--s-5); }
   }
-  @media (max-width: 360px) { .cmd code { font-size: .8125rem; } .logo :global(svg) { height: 24px; } nav { gap: var(--s-4); } }
+  @media (max-width: 360px) { .logo :global(svg) { height: 24px; } nav { gap: var(--s-4); } }
 </style>

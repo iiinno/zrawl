@@ -37,11 +37,12 @@ const { t } = Astro.props;
   .unit { grid-column: 2; grid-row: 1; font-size: var(--t-3); font-weight: 700; white-space: nowrap; }
   .f1 { grid-column: 2 / 4; margin-top: var(--s-8); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4142fr); column-gap: 0; }
   .f1 h3 { font-size: var(--t-4); }
-  .f1 > p:not(.axis) { max-width: 34em; }
+  .f1 > p:not(.axis) { max-width: 32em; }
   .f1 ul { grid-column: 1 / -1; margin-top: var(--s-5); display: grid; gap: var(--s-3); }
   .f1 li { width: calc(var(--share) * 100%); height: var(--bar-4); display: flex; align-items: center; justify-content: space-between; padding: 0 var(--s-5); font-size: var(--t-3); font-weight: 750; font-variant-numeric: tabular-nums; background: var(--paper); }
   .f1 li:first-child { background: var(--ink); color: var(--sora); }
   .axis { grid-column: 1 / -1; display: flex; justify-content: space-between; margin-top: var(--s-2); font-weight: 600; }
+  @media (max-width: 1240px) { .f1 h3 { font-size: var(--t-3); } }
   @media (max-width: 960px) {
     .h2, .text, .numbers, .f1 { grid-column: 2; }
     .text { margin-top: var(--s-4) !important; }

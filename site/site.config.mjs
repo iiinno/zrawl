@@ -13,3 +13,5 @@ export const blob = (path) => `${repoUrl}/blob/${branch}/${path}`;
 export const tree = (path) => `${repoUrl}/tree/${branch}/${path}`;
 /** 相方の公式サイト。日本語は直下、英語は en/ */
 export const siblingSite = `${site}/${siblingRepo}/`;
+/** 作者のポートフォリオ */
+export const authorSite = 'https://portfolio.inoino.workers.dev';

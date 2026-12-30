@@ -58,6 +58,7 @@ const start = 1;
 
   .count { grid-column: 2 / 4; font-size: var(--t-3); font-weight: 600; line-height: 1.5; max-width: 30em; }
 
+  @media (max-width: 1240px) { .say { padding-left: var(--s-6); } }
   @media (max-width: 960px) {
     .bars li:nth-child(3) { --f: var(--t-4); } .bars li:nth-child(4) { --f: var(--t-6); } .bars li:nth-child(5) { --f: var(--t-7); }
     .say { grid-column: 2; grid-row: auto; padding-left: 0; }

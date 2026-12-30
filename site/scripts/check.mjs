@@ -1,5 +1,5 @@
 // 本番ビルドを base つきで配り、実際のブラウザで確かめる: npm run check
-// 5 つの幅 × 日英: 横のはみ出し、切れた文字、小さい押す所、コンソールのエラー、外部への通信、リンク切れ、絞った書体にない文字
+// 6 つの幅 × 日英: 横のはみ出し、切れた文字、小さい押す所、コンソールのエラー、外部への通信、リンク切れ、絞った書体にない文字
 // --shots を付けると、shots/ に 1440px と 390px の全体を撮る
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -40,7 +40,7 @@ const known = new Set(readFileSync(path.join(dir, 'src/fonts/chars.txt'), 'utf8'
 const shots = process.argv.includes('--shots');
 if (shots) mkdirSync(path.join(dir, 'shots'), { recursive: true });
 let failed = 0;
-const jobs = ['ja', 'en', '404'].flatMap((lang) => [320, 390, 768, 1440, 1920].map((width) => ({ lang, width })));
+const jobs = ['ja', 'en', '404'].flatMap((lang) => [320, 390, 768, 1024, 1440, 1920].map((width) => ({ lang, width })));
 await Promise.all(Array.from({ length: 5 }, async () => {
   for (let job = jobs.shift(); job; job = jobs.shift()) {
     const { lang, width } = job;
